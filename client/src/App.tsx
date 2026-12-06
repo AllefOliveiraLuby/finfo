@@ -1,0 +1,5230 @@
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { FIELDS } from "./fields";
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+import type { LiveKitHealth, ScreenShareSession } from "./livekit";
+
+// O SDK do LiveKit (Go Live) pesa ~1 MB e só faz sentido para quem entra na
+// voz ou transmite tela: ele é carregado sob demanda, e o bundle inicial do
+// FinFo continua leve. O import() vira um chunk separado no build.
+let lkModulePromise: Promise<typeof import("./livekit")> | null = null;
+function loadLiveKit() {
+  if (!lkModulePromise) lkModulePromise = import("./livekit");
+  return lkModulePromise;
+}
+
+
+type State = ApiResponse<typeof api, "getState">;
+type Group = State["groups"][number];
+type Member = Group["members"][number];
+type Participant = ApiResponse<typeof api, "voiceParticipants">["participants"][number];
+type AccountInfo = NonNullable<ApiResponse<typeof api, "getSession">["account"]>;
+
+const SESSION_KEY = "tracfe_session_token";
+
+// ---------------------------------------------------------------------------
+// Reference data (mirrors the server catalog in server/src/actions.ts)
+// ---------------------------------------------------------------------------
+const MAGICS = [
+  { id: "neon", name: "Magia Nick Neon", price: 450, icon: "🌈", desc: "Deixa seu nome com gradiente animado no chat e na lista de membros.", previewClass: "magic-neon" },
+  { id: "gold", name: "Magia Aura Dourada", price: 700, icon: "👑", desc: "Brilho dourado exclusivo no nome e destaque nas salas privadas.", previewClass: "magic-gold" },
+  { id: "crimson", name: "Magia Rubi Carmesim", price: 500, icon: "🔥", desc: "Texto e nick com brilho rubi intenso.", previewClass: "magic-crimson" },
+  { id: "emerald", name: "Magia Esmeralda", price: 500, icon: "💎", desc: "Aura esmeralda cristalina em todas as mensagens.", previewClass: "magic-emerald" },
+  { id: "voicehd", name: "Magia Voz & Tela HD", price: 850, icon: "🎙️", desc: "Prioridade de transmissão de tela e destaque visual na chamada de voz.", previewClass: "magic-neon" },
+  { id: "dragon", name: "Magia Peão Dragão", price: 1100, icon: "🐉", desc: "Substitui seu peão padrão por um emblema lendário de dragão.", previewClass: "magic-gold" },
+];
+
+const TAG_STYLES: Record<string, string> = {
+  emerald: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  sky: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  amber: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  rose: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+  purple: "bg-purple-500/15 text-purple-300 border-purple-500/30",
+};
+
+const SMILIES: Record<string, string> = {
+  "(smile)": "😄",
+  "(fire)": "🔥",
+  "(gem)": "💎",
+  "(crown)": "👑",
+  "(magic)": "✨",
+  "(trade)": "🤝",
+  "(d)": "😁",
+  "(yum)": "😋",
+  "(angel)": "😇",
+  "(six)": "😈",
+  "(wink)": "😉",
+  "(cool)": "😎",
+  "(cry)": "😢",
+  "(inlove)": "😍",
+  "(sleepy)": "😴",
+  "(flower)": "🌸",
+};
+
+// ---------------------------------------------------------------------------
+// Power codes in chat messages: (power), (smile#r), (hat#...), #allpowers.
+// The server authorizes the codes per message (message.usedPowers holds the
+// requirement ids the sender was entitled to); anything not authorized stays
+// as plain text, exactly like the xat rule "só usa quem tem o power".
+// ---------------------------------------------------------------------------
+type PowerCatalogItem = { id: string; name: string; icon: string };
+
+const MODIFIER_POWERS: Record<string, string> = {
+  r: "red",
+  g: "green",
+  b: "blue",
+  s: "square",
+  h: "heart",
+  m: "mirror",
+  i: "invert",
+  f: "fade",
+  d: "diamond",
+  o: "octogram",
+  y: "cycle",
+  x: "hexagon",
+  c: "clear",
+};
+
+// ---------------------------------------------------------------------------
+// Combinações de smilies estilo xat (camadas com #):
+// o PRIMEIRO código é o rosto/base e cada # seguinte é UMA camada aplicada
+// na ordem, igual às combinações da comunidade no xatools:
+//   (six#hat)                                  → diabinho Six com o chapéu NA CABEÇA
+//   (six#flame#pulsefxback)                    → chama e FX ATRÁS do Six
+//   (angel#c#six#flip#left#heartburst#dhat#ff0000) → Six sobre o Angel, fundo
+//        heartburst, chapéu dhat na cabeça pintado de vermelho pelo #ff0000
+//   (yum#c#dhat#9932cc#da70d6)                 → Yum com dhat colorido na cabeça
+//   (smile#flower)                             → fundo (back) atrás do rosto
+// Regras das camadas:
+//  - CHAPÉU (HEAD_LAYERS): desenhado no TOPO da cabeça do smilie base.
+//  - FUNDO (back): qualquer outro smilie/power depois do # vai ATRÁS do rosto.
+//  - COR: um hex (#ff0000) ou #r/#g/#b logo depois de uma camada pinta
+//    AQUELA camada (o #ff0000 depois do dhat pinta o chapéu, não o rosto).
+//    Cor mirando o ROSTO pinta o boneco em si (filtro de matiz sobre o
+//    glifo) — nunca vira um fundo colorido atrás do emotion.
+//  - EFEITO DE ROSTO: #six troca o rosto pelo diabinho; #flip espelha.
+//  - #c, #left e #right são separadores/posições das combinações do xat e
+//    não exigem power.
+// ---------------------------------------------------------------------------
+const HEAD_LAYERS: Record<string, string> = {
+  hat: "🎩",
+  dhat: "🧢",
+  magichat: "🎩",
+  crown: "👑",
+  bunnyears: "🐰",
+  partyhat: "🎉",
+  jester: "🃏",
+  grad: "🎓",
+  pirate: "🏴‍☠️",
+  cowboy: "🤠",
+};
+// "halo" é camada de cabeça desenhada como um anel dourado sobre o smilie.
+const BACK_LAYERS: Record<string, string> = {
+  flame: "🔥",
+  fire: "🔥",
+  heartburst: "💖",
+  capefx: "✨",
+  angel: "🪽",
+  wings: "🪽",
+  valentine: "💘",
+  halloween: "🎃",
+  farm: "🌾",
+  snow: "❄️",
+};
+// Animação de cada power/efeito (estilo xat): no xat os powers são ANIMADOS
+// — a chama tremula, o coração pulsa, o glitter brilha, a espiral gira, o
+// slime quica, a energia crepita. Cada id mapeia para a classe de movimento
+// (theme.css, bloco pw-anim-*) usada na camada de fundo, no rosto-power, no
+// peão FX e no ícone da loja. Powers sem entrada usam o "respirar" suave.
+const POWER_ANIMS: Record<string, string> = {
+  flame: "pw-anim-fire", fire: "pw-anim-fire", firefx: "pw-anim-fire", lavafx: "pw-anim-fire",
+  heartburst: "pw-anim-heart", heartfx: "pw-anim-heart", valentine: "pw-anim-heart", love: "pw-anim-heart", heart: "pw-anim-heart",
+  pulsefx: "pw-anim-pulse", nuclear: "pw-anim-pulse", blastban: "pw-anim-pulse", blastkick: "pw-anim-pulse",
+  glitterfx: "pw-anim-twinkle", starfx: "pw-anim-twinkle", magicfx: "pw-anim-twinkle", capefx: "pw-anim-twinkle", fairy: "pw-anim-twinkle",
+  spiralfx: "pw-anim-spin-slow", vortexfx: "pw-anim-spin-slow", whirlfx: "pw-anim-spin-slow", clockfx: "pw-anim-spin-slow", portalfx: "pw-anim-spin-slow",
+  slimefx: "pw-anim-squish",
+  energyfx: "pw-anim-zap", gamefx: "pw-anim-zap", gamefx2: "pw-anim-zap",
+  cycle: "pw-anim-hue", namegrad: "pw-anim-hue", namewave: "pw-anim-hue",
+  phasefx: "pw-anim-ghost", horror: "pw-anim-ghost", fade: "pw-anim-ghost", invisible: "pw-anim-ghost",
+  angel: "pw-anim-floaty", wings: "pw-anim-floaty", snow: "pw-anim-floaty", winter: "pw-anim-floaty",
+  flower: "pw-anim-sway", halloween: "pw-anim-bob", ballfx: "pw-anim-bob", circlefx: "pw-anim-spin-slow", illusionfx: "pw-anim-ghost", bitefx: "pw-anim-wiggle",
+  burningheart: "pw-anim-heart", ruby: "pw-anim-twinkle", nameflag: "pw-anim-sway", stick: "pw-anim-bob",
+  hands: "pw-anim-wiggle", hairm: "pw-anim-sway", hairf: "pw-anim-sway", hair2f: "pw-anim-sway", costumes: "pw-anim-bob",
+};
+const FACE_ANIMS: Record<string, string> = {
+  six: "pw-anim-wiggle", angel: "pw-anim-floaty", inlove: "pw-anim-heart", sleepy: "pw-anim-floaty", cool: "pw-anim-bob",
+};
+
+const FREE_FACE_BASES = new Set(["smile", "d", "yum", "angel", "six", "wink", "cool", "cry", "inlove", "sleepy", "stick", "hehe", "look", "beat", "confused", "moon", "star", "l"]);
+// Bases livres extras do xat usadas nas combinações reais da comunidade.
+Object.assign(SMILIES, { "(stick)": "🕴️", "(hehe)": "😆", "(look)": "👀", "(beat)": "💓", "(confused)": "😕", "(moon)": "🌙", "(star)": "⭐", "(l)": "😀" });
+
+function layerPowerId(seg: string, powerIds: Set<string>): string | null {
+  if (powerIds.has(seg)) return seg;
+  // (six#flame#pulsefxback): o nome do fundo FX termina em "back" no xat.
+  if (seg.endsWith("fxback")) {
+    const stripped = seg.slice(0, -4);
+    if (powerIds.has(stripped)) return stripped;
+  }
+  return null;
+}
+
+function tokenRequirements(inner: string, powerIds: Set<string>): string[] {
+  const parts = inner.split("#");
+  const base = (parts[0] ?? "").trim().toLowerCase();
+  const reqs = new Set<string>();
+  if (base === "hat") {
+    reqs.add("hat");
+    for (const seg of parts.slice(1)) {
+      const s = seg.trim().toLowerCase();
+      if (powerIds.has(s)) reqs.add(s);
+      else if (s === "e") reqs.add("allpowers");
+      else if (s.length === 3 && s.startsWith("e")) reqs.add("everypower");
+    }
+    return [...reqs];
+  }
+  if (base === "superfx") reqs.add("superfx");
+  else if (base === "powers") reqs.add("powers");
+  else if (powerIds.has(base)) reqs.add(base);
+  for (const seg of parts.slice(1)) {
+    const s = seg.trim().toLowerCase();
+    const mod = MODIFIER_POWERS[s];
+    if (mod) reqs.add(mod);
+    else if (/^-+$/.test(s) || /^\++$/.test(s)) reqs.add("light");
+    else if (s === "allpowers" || s === "w1") reqs.add("allpowers");
+    else {
+      const pid = layerPowerId(s, powerIds);
+      if (pid) reqs.add(pid); // camada de chapéu/fundo/FX: (six#hat), (smile#flower)
+    }
+  }
+  return [...reqs];
+}
+
+const LAYER_COLORS: Record<string, string> = { r: "#ef4444", g: "#22c55e", b: "#3b82f6" };
+
+// Pinta o glifo do rosto com a cor pedida (fonte de cor do xat): o filtro
+// CSS tingue o próprio boneco — sepia fixa a base amarelada do emoji,
+// saturate intensifica e hue-rotate gira até a matiz alvo, com o brilho
+// ajustado pela luminosidade da cor. A cor NUNCA vira fundo atrás do rosto.
+function faceTintFilter(hex: string): string {
+  let h = hex.replace("#", "");
+  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+  const num = parseInt(h, 16);
+  const r = ((num >> 16) & 255) / 255;
+  const g = ((num >> 8) & 255) / 255;
+  const b = (num & 255) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const light = (max + min) / 2;
+  let hue = 0;
+  if (max !== min) {
+    const d = max - min;
+    if (max === r) hue = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    else if (max === g) hue = ((b - r) / d + 2) * 60;
+    else hue = ((r - g) / d + 4) * 60;
+  }
+  // sepia(1) deixa o glifo numa matiz base de ~45° (o amarelo dos smilies);
+  // giramos só a diferença até a matiz pedida.
+  const rotate = Math.round(hue - 45);
+  const bright = (0.72 + light * 0.65).toFixed(2);
+  return `sepia(1) saturate(4) hue-rotate(${rotate}deg) brightness(${bright})`;
+}
+
+function renderPowerToken(inner: string, used: Set<string>, powers: PowerCatalogItem[], key: number, rawOverride?: string): ReactNode {
+  const raw = rawOverride ?? `(${inner})`;
+  const parts = inner.split("#").map((s) => s.trim().toLowerCase());
+  const base = parts[0] ?? "";
+  const segs = parts.slice(1);
+  const powerIds = new Set(powers.map((p) => p.id));
+  const reqs = tokenRequirements(inner, powerIds);
+  if (!reqs.every((r) => used.has(r))) return <span key={key}>{raw}</span>;
+
+  if (base === "hat") {
+    // Peão com chapéu: (hat#h#slimefx), (hat#e), (hat#Ekr)…
+    const pawnSeg = segs.find((s) => powerIds.has(s));
+    const pawnPower = pawnSeg ? powers.find((p) => p.id === pawnSeg) : undefined;
+    const isEgg = segs.includes("e");
+    const everySeg = segs.find((s) => s.length === 3 && s.startsWith("e"));
+    return (
+      <span key={key} className="relative inline-flex items-center justify-center align-middle mx-0.5 w-9 h-9" title={raw}>
+        <span className={`text-2xl leading-none ${pawnSeg ? (POWER_ANIMS[pawnSeg] ?? "pw-anim-bob") : "pw-anim-bob"}`}>{pawnPower ? pawnPower.icon : isEgg ? "🥚" : "👤"}</span>
+        <span className={`absolute left-1/2 -translate-x-1/2 -top-1 text-[13px] leading-none -rotate-6 ${everySeg ? "pw-anim-twinkle" : "pw-anim-sway"}`}>{everySeg ? "💎" : "🎩"}</span>
+      </span>
+    );
+  }
+  if (base === "powers") {
+    return (
+      <span key={key} className="inline-flex items-center justify-center align-middle mx-0.5 w-9 h-9 text-2xl leading-none" title={raw}>
+        <span className="pw-anim-twinkle">⭐</span>
+      </span>
+    );
+  }
+
+  // Rosto base: smilie livre, power ou — se a base é um chapéu solto como
+  // (dhat)/(halo) — um rosto com aquele chapéu já na cabeça.
+  let face: string | null = SMILIES[`(${base})`] ?? null;
+  let label = raw;
+  if (!face) {
+    const pw = powers.find((p) => p.id === base);
+    if (pw) {
+      face = pw.icon;
+      label = `${pw.name} ${raw}`;
+    }
+  }
+  let hatSeg: string | null = null;
+  if (!face && (HEAD_LAYERS[base] || base === "halo")) {
+    face = "😄";
+    hatSeg = base;
+  }
+  if (!face) return <span key={key}>{raw}</span>;
+
+  let back: { emoji: string; color: string | null; anim: string } | null = null;
+  let hat: { seg: string; color: string | null } | null = hatSeg ? { seg: hatSeg, color: null } : null;
+  let top: { emoji: string; anim: string } | null = null;
+  let numText: string | null = null;
+  let numPending = false;
+  let cycleFace = false;
+  let faceColor: string | null = null;
+  let faceBase = base;
+  let transform = "";
+  let filter = "";
+  let badge: { emoji: string; anim: string } | null = null;
+  let square = false;
+  let spinFace = false;
+  let spinBack = false;
+  let lastLayer: "face" | "back" | "hat" = "face";
+  const paint = (color: string) => {
+    if (lastLayer === "hat" && hat) hat.color = color;
+    else if (lastLayer === "back" && back) back.color = color;
+    else faceColor = color;
+  };
+  for (const m of segs) {
+    if (!m || m === "c" || m === "left" || m === "right") continue; // separadores do xat
+    if (m === base) continue; // nome repetido = cor da MÃO na camada de topo: (hehe#r#hehe#b)
+    if (m === "flip") { transform += " scaleX(-1)"; continue; }
+    if (/^[0-9a-f]{6}$/.test(m) || /^[0-9a-f]{3}$/.test(m)) { paint(`#${m}`); continue; }
+    if (HEAD_LAYERS[m] || m === "halo") { hat = { seg: m, color: null }; lastLayer = "hat"; continue; }
+    if (m === "six" && base !== "six") { face = "😈"; faceBase = "six"; lastLayer = "face"; continue; }
+    if (m === "r" || m === "g" || m === "b") {
+      // #r/#g/#b pintam a camada atual — no rosto, pintam o boneco em si.
+      paint(LAYER_COLORS[m] ?? "#ffffff");
+      continue;
+    }
+    if (m === "s") { square = true; continue; }
+    if (m === "h") { if (!back) back = { emoji: "❤️", color: null, anim: "pw-anim-heart" }; continue; }
+    if (m === "m") { transform += " scaleX(-1)"; continue; }
+    if (m === "i") { transform += " rotate(180deg)"; continue; }
+    if (m === "f") { filter = "opacity(0.55)"; continue; }
+    if (m === "d") { badge = { emoji: "💠", anim: "pw-anim-twinkle" }; continue; }
+    if (m === "o") { badge = { emoji: "✳️", anim: "pw-anim-spin-slow" }; continue; }
+    if (/^-+$/.test(m)) { filter = "brightness(1.6)"; continue; }
+    if (/^\++$/.test(m)) { filter = "brightness(0.5)"; continue; }
+    if (m === "allpowers") { badge = { emoji: "🚀", anim: "pw-anim-rocket" }; continue; }
+    if (m === "w1") { badge = { emoji: "💍", anim: "pw-anim-ring" }; continue; }
+    if (m === "spin") { spinFace = true; continue; }
+    if (m === "topspin") { spinBack = true; continue; }
+    if (m === "y") { cycleFace = true; continue; } // Cycle: o rosto gira as cores do arco-íris
+    if (m === "x") { badge = { emoji: "⬡", anim: "pw-anim-pulse" }; continue; } // Hexagon
+    if (m === "num") { numPending = true; continue; }
+    if (numPending && /^num[mis]$/.test(m)) { continue; }
+    if (numPending) { numText = m.slice(0, 3).toUpperCase(); numPending = false; continue; }
+    // Camada de TOPO (por cima do rosto): anjo, mãos, cabelos, fantasias —
+    // no xat essas camadas vão SOBRE o smilie, não atrás dele.
+    if (m === "angel") { top = { emoji: "🪽", anim: "pw-anim-floaty" }; continue; }
+    if (m === "both" || m === "left" || m === "right" || m === "wrist" || m === "thumbsup" || m === "rockon" || m === "loser") { top = { emoji: m === "thumbsup" ? "👍" : m === "loser" ? "🤟" : "🙌", anim: "pw-anim-wiggle" }; continue; }
+    if (m === "hairm" || m === "hairf" || m === "hair2f" || m.startsWith("hair2f") || m.startsWith("hairf") || m === "emo") { top = { emoji: "💇", anim: "pw-anim-sway" }; continue; }
+    if (m === "jester") { hat = { seg: "jester", color: null }; lastLayer = "hat"; continue; }
+    // Fundo (back): FX, power ou smilie atrás do rosto.
+    const pid = layerPowerId(m, powerIds);
+    const backPower = pid ? powers.find((p) => p.id === pid) : undefined;
+    const backEmoji = backPower ? backPower.icon : (BACK_LAYERS[m] ?? SMILIES[`(${m})`] ?? null);
+    if (backEmoji) {
+      back = { emoji: backEmoji, color: null, anim: POWER_ANIMS[pid ?? m] ?? "pw-anim-bob" };
+      lastLayer = "back";
+    }
+  }
+  const hatEmoji = hat ? (HEAD_LAYERS[hat.seg] ?? "🎩") : null;
+  // A cor do rosto entra como filtro SOBRE o glifo (o boneco fica pintado),
+  // combinada com os efeitos de rosto (#f, #---, #+++). Sem fundo colorido.
+  const faceFilter = [faceColor ? faceTintFilter(faceColor) : "", filter].filter(Boolean).join(" ");
+  // Animação do rosto: cada rosto/power tem seu movimento (Six balança, Angel
+  // flutua, coração pulsa…). Se o rosto já gira (Spin) ou está espelhado/
+  // invertido por transform, a animação de transform não entra para não
+  // brigar com o efeito pedido.
+  const faceAnim = cycleFace ? "pw-anim-hue" : spinFace || transform.trim() ? "" : (FACE_ANIMS[faceBase] ?? POWER_ANIMS[faceBase] ?? "pw-anim-breathe");
+  return (
+    <span
+      key={key}
+      className={`relative inline-flex items-center justify-center align-middle mx-0.5 mt-1 w-9 h-9 ${square ? "rounded-md" : "rounded-full"}`}
+      title={label}
+    >
+      {back && (
+        <span
+          className={`absolute inset-0 flex items-center justify-center text-[32px] leading-none opacity-75 ${spinBack ? "animate-spin" : back.anim}`}
+          style={{ ...(back.color ? { filter: `drop-shadow(0 0 4px ${back.color}) saturate(1.6)` } : {}), ...(spinBack ? { animationDuration: "3.5s" } : {}) }}
+          aria-hidden="true"
+        >
+          {back.emoji}
+        </span>
+      )}
+      <span className={`relative text-[22px] leading-none ${spinFace ? "animate-spin" : faceAnim}`} style={{ transform: transform.trim() || undefined, filter: faceFilter || undefined, ...(spinFace ? { animationDuration: "2.5s" } : {}) }}>
+        {face}
+      </span>
+      {top && (
+        <span className={`absolute -top-[7px] -right-[7px] text-[13px] leading-none pointer-events-none ${top.anim}`} aria-hidden="true">
+          {top.emoji}
+        </span>
+      )}
+      {numText && (
+        <span className="absolute inset-0 flex items-center justify-center text-[9px] font-black text-zinc-900 pointer-events-none" style={{ textShadow: "0 0 3px #fff, 0 0 3px #fff" }} aria-hidden="true">
+          {numText}
+        </span>
+      )}
+      {hat &&
+        (hat.seg === "halo" ? (
+          <span
+            className="pw-anim-halo absolute left-1/2 -translate-x-1/2 -top-[5px] w-5 h-[7px] rounded-full border-[3px] border-yellow-300 pointer-events-none"
+            style={{ boxShadow: "0 0 6px rgba(253,224,71,.8)", borderColor: hat.color ?? undefined }}
+            aria-hidden="true"
+          />
+        ) : (
+          <span
+            className="pw-anim-sway absolute left-1/2 -translate-x-1/2 -top-[7px] text-[15px] leading-none -rotate-6 pointer-events-none"
+            style={hat.color ? { filter: `drop-shadow(0 0 3px ${hat.color}) saturate(1.8)` } : undefined}
+            aria-hidden="true"
+          >
+            {hatEmoji}
+            {hat.seg === "magichat" && <span className="pw-anim-twinkle absolute -right-2 -top-1 text-[8px]">✨</span>}
+          </span>
+        ))}
+      {badge && <span className={`absolute -bottom-1 -right-1.5 text-[10px] leading-none ${badge.anim}`}>{badge.emoji}</span>}
+    </span>
+  );
+}
+
+// Exemplos REAIS de combinações da comunidade do xat (xatools), adaptados
+// só onde o FinFo não tem o power do fundo original.
+const SMILEY_COMBOS: { code: string; desc: string }[] = [
+  { code: "(six#hat)", desc: "O seu exemplo: o diabinho Six com o chapéu do Hat NA CABEÇA dele." },
+  { code: "(smile#hat)", desc: "Qualquer rosto pode vestir o chapéu: a camada #hat vai sempre no topo da cabeça." },
+  { code: "(six#flame#pulsefxback)", desc: "Exemplo real do xatools: chama e efeito FX como FUNDO, atrás do Six." },
+  { code: "(angel#c#six#flip#left#heartburst#dhat#ff0000)", desc: "Exemplo real do xatools: Angel vira Six, fundo heartburst e dhat VERMELHO (#ff0000 pinta o chapéu)." },
+  { code: "(yum#c#dhat#9932cc)", desc: "Exemplo real do xatools: Yum com o dhat na cabeça, pintado pela cor seguinte." },
+  { code: "(smile#flower)", desc: "O clássico fundo (back): a flor fica ATRÁS do rosto, não na frente." },
+  { code: "(d#six)", desc: "Efeito de rosto: o #six transforma o rosto no diabinho." },
+  { code: "(yum#halo#ffffff)", desc: "Halo branco sobre a cabeça: a camada de cabeça aceita a cor logo depois dela." },
+  { code: "(six#ff0000)", desc: "Fonte de cor no rosto: a cor logo depois da base PINTA o boneco (o Six fica vermelho) — não é um fundo atrás dele." },
+  { code: "(smile#00c853)", desc: "O mesmo vale para qualquer rosto e qualquer cor: (smile#00c853) deixa o smilie verde, sem fundo colorido." },
+  { code: "(smile#glitterfx#hat)", desc: "Powers ANIMADOS: o fundo glitterfx cintila sem parar atrás do rosto e o chapéu balança na cabeça." },
+  { code: "(six#firefx)", desc: "Fundo de fogo ANIMADO: a chama do Firefx tremula atrás do Six, igual ao xat." },
+  { code: "(d#burningheart)", desc: "Exemplo do guia oficial de testes do xat: a chama do Burningheart vai ATRÁS do smilie (camada behind)." },
+  { code: "(hehe#r#hehe#b)", desc: "Regra das MÃOS do guia oficial: repetir o nome do smilie pinta a MÃO de outra cor — rosto vermelho, mão azul." },
+  { code: "(smile#angel)", desc: "Camada de TOPO (guia oficial de testes): anjo, mãos, cabelos e fantasias vão POR CIMA do rosto — como os óculos gmshades do exemplo (smile#gmshades) no xat." },
+  { code: "(stick#magicfx#ffffff)", desc: "Combinação cruzada real: Stick (base) + Magicfx brilhando atrás — quase todo power combina com outro power diferente." },
+  { code: "(stick#num#numM#ffffff)", desc: "Num escreve DENTRO do smilie: #numM põe o texto no meio do Stick." },
+  { code: "(butterfly#angel)", desc: "Fairy × Angel: a camada de anjo vai por cima. (butterfly é do power Fairy; aqui a prévia usa o Angel sobre o rosto.)" },
+  { code: "(smile#y)", desc: "Cycle (#y): o rosto gira as cores do arco-íris sem parar, animado." },
+  { code: "(six#c#f#halo)", desc: "Inspirado no combo clássico do Six (xatools): Clear + Fade + halo na cabeça — várias camadas de powers diferentes no mesmo smilie." },
+];
+
+// Prévia de uma combinação mostrando o efeito completo (como fica para quem
+// tem todos os powers da combinação) — usada na paleta e no Laboratório.
+function SmileyPreview({ code, powers }: { code: string; powers: PowerCatalogItem[] }) {
+  const inner = code.replace(/^\(|\)$/g, "");
+  const powerIds = new Set(powers.map((p) => p.id));
+  const used = new Set(tokenRequirements(inner, powerIds));
+  return <>{renderPowerToken(inner, used, powers, 0)}</>;
+}
+
+function bareComboInner(word: string, powerIds: Set<string>): string | null {
+  const m = /^([a-zA-Z][a-zA-Z0-9]*)#([a-zA-Z0-9#+.-]+)$/.exec(word);
+  if (!m) return null;
+  const base = (m[1] ?? "").toLowerCase();
+  if (!FREE_FACE_BASES.has(base) && !powerIds.has(base)) return null;
+  return word.toLowerCase();
+}
+
+function PowerText({ text, usedPowers, powers }: { text: string; usedPowers: string[]; powers: PowerCatalogItem[] }) {
+  const used = new Set(usedPowers);
+  const powerIds = new Set(powers.map((p) => p.id));
+  const chunks = text.split(/(\([^()]*\))/g);
+  return (
+    <>
+      {chunks.map((chunk, i) => {
+        const m = /^\(([^()]*)\)$/.exec(chunk);
+        if (m && (m[1] ?? "").trim()) return renderPowerToken(m[1] ?? "", used, powers, i);
+        if (!chunk) return null;
+        // Combinação solta, sem parênteses — como o usuário escreve: Six#hat
+        const words = chunk.split(/(\s+)/g);
+        if (!words.some((w) => bareComboInner(w.replace(/[.,!?;:]+$/, ""), powerIds))) return <span key={i}>{chunk}</span>;
+        return (
+          <span key={i}>
+            {words.map((w, j) => {
+              const trail = /[.,!?;:]+$/.exec(w)?.[0] ?? "";
+              const core = trail ? w.slice(0, -trail.length) : w;
+              const inner = bareComboInner(core, powerIds);
+              if (!inner) return <span key={j}>{w}</span>;
+              return (
+                <span key={j}>
+                  {renderPowerToken(inner, used, powers, j, core)}
+                  {trail}
+                </span>
+              );
+            })}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Nick estilo xat: o nome de exibição carrega a combinação —
+// "Nick (glow#0#grad#...#r90#o1) (hat#Ekr)". parseNickCode transforma o
+// código salvo no perfil em estilo CSS de verdade (brilho, cor sólida,
+// gradiente, onda Namewave) + chapéu/peão para o avatar.
+// ---------------------------------------------------------------------------
+type NickStyle = {
+  glow: string | null;
+  textColor: string | null;
+  grad: string[] | null;
+  gradAngle: number;
+  wave: string;
+  waveSpeed: string;
+  flag: string | null;
+  jewel: string[] | null;
+  hatBase: string | null;
+  hatColor: string | null;
+  hatPawn: string | null;
+  everyPrefix: string | null;
+};
+
+// Cores das bandeiras mais usadas no Nameflag (textura do nome). Países sem
+// entrada usam listras genéricas; o código de 2 letras segue a wiki do xat.
+const FLAG_COLORS: Record<string, string[]> = {
+  br: ["#009739", "#fedf00", "#012169"],
+  gb: ["#012169", "#ffffff", "#c8102e"],
+  au: ["#012169", "#ffffff", "#e4002b"],
+  so: ["#4189dd", "#ffffff"],
+  us: ["#b22234", "#ffffff", "#3c3b6e"],
+  lc: ["#0072c6", "#fcd116", "#000000", "#ffffff"],
+  pt: ["#046a38", "#da291c", "#ffe900"],
+  es: ["#aa151b", "#f1bf00", "#aa151b"],
+  fr: ["#0055a4", "#ffffff", "#ef4135"],
+  de: ["#000000", "#dd0000", "#ffcc00"],
+  it: ["#009246", "#ffffff", "#ce2b37"],
+  ar: ["#74acdf", "#ffffff", "#f6b40e"],
+  mx: ["#006847", "#ffffff", "#ce1126"],
+  nfl: ["#013369", "#d50a0a", "#ffffff"],
+  x: ["#111111", "#f43f5e", "#111111"],
+};
+
+function resolveXatColor(token: string): string | null {
+  const t = token.trim().toLowerCase();
+  if (!t || t === "0") return null;
+  if (/^[0-9a-f]{6}$/.test(t)) return `#${t}`;
+  if (/^[0-9a-f]{3}$/.test(t)) return `#${t.split("").map((c) => c + c).join("")}`;
+  // Letter mixes: r/g/b averaged, w = white, each + lightens, each - darkens.
+  let r = 0, g = 0, b = 0, n = 0, plus = 0, minus = 0, has = false;
+  for (const ch of t) {
+    if (ch === "r") { r += 255; n += 1; has = true; }
+    else if (ch === "g") { g += 255; n += 1; has = true; }
+    else if (ch === "b") { b += 255; n += 1; has = true; }
+    else if (ch === "w") { r += 255; g += 255; b += 255; n += 1; has = true; }
+    else if (ch === "+") plus += 1;
+    else if (ch === "-") minus += 1;
+  }
+  if (!has) return null;
+  const avg = (v: number) => Math.round(v / n);
+  let cr = avg(r), cg = avg(g), cb = avg(b);
+  for (let i = 0; i < plus; i += 1) { cr += Math.round((255 - cr) / 3); cg += Math.round((255 - cg) / 3); cb += Math.round((255 - cb) / 3); }
+  for (let i = 0; i < minus; i += 1) { cr = Math.round(cr * 0.7); cg = Math.round(cg * 0.7); cb = Math.round(cb * 0.7); }
+  return `rgb(${cr}, ${cg}, ${cb})`;
+}
+
+function parseNickCode(code: string | null | undefined): NickStyle {
+  const out: NickStyle = { glow: null, textColor: null, grad: null, gradAngle: 90, wave: "", waveSpeed: "", flag: null, jewel: null, hatBase: null, hatColor: null, hatPawn: null, everyPrefix: null };
+  if (!code) return out;
+  for (const match of code.matchAll(/\((glow|hat)(#[^()]*)?\)/gi)) {
+    const base = (match[1] ?? "").toLowerCase();
+    const parts = `${base}${match[2] ?? ""}`.split("#").map((s) => s.trim());
+    if (base === "glow") {
+      out.glow = resolveXatColor(parts[1] ?? "");
+      const second = (parts[2] ?? "").toLowerCase();
+      if (second === "flag") {
+        // (glow#GLOW#flag#xx#efeitos) ou (glow#GLOW#flag#jewel#COR)
+        const third = (parts[3] ?? "").toLowerCase();
+        if (third === "jewel") {
+          const colors: string[] = [];
+          for (const seg of parts.slice(4)) {
+            const c = resolveXatColor(seg);
+            if (c) colors.push(c);
+          }
+          out.jewel = colors.length > 0 ? colors : ["#ffffff"];
+          out.flag = "x";
+        } else {
+          out.flag = third || "br";
+        }
+      } else if (second === "jewel") {
+        // Ruby/Jewel: (glow#GLOW#jewel#COR1#COR2#efeitos)
+        const colors: string[] = [];
+        for (const seg of parts.slice(3)) {
+          const s = seg.trim().toLowerCase();
+          if (/^[refducg][0-9]*$/.test(s) && !/^[0-9a-f]{3,6}$/.test(s)) continue; // efeitos, não cores
+          const c = resolveXatColor(s);
+          if (c) colors.push(c);
+        }
+        out.jewel = colors.length > 0 ? colors : ["#e11d48"];
+      } else if (second === "grad") {
+        const colors: string[] = [];
+        for (const seg of parts.slice(3)) {
+          const s = seg.trim().toLowerCase();
+          const rot = /^r(-?\d+)$/.exec(s);
+          if (rot) { out.gradAngle = Number(rot[1]); continue; }
+          if (/^o[0-3]$/.test(s)) { out.wave = s; continue; }
+          if (/^f[134]$/.test(s)) { out.waveSpeed = s; continue; }
+          if (/^s\d+$/.test(s)) continue;
+          const c = resolveXatColor(s);
+          if (c) colors.push(c);
+        }
+        if (colors.length > 0) out.grad = colors;
+      } else if (second) {
+        out.textColor = resolveXatColor(second);
+      }
+    } else if (base === "hat") {
+      const segs = parts.slice(1);
+      const first = segs[0] ?? "";
+      if (first.length === 3 && /^e/i.test(first)) {
+        out.everyPrefix = first;
+        out.hatBase = first.slice(2) || "h";
+      } else if (first.toLowerCase() === "e") {
+        out.hatBase = "e";
+      } else {
+        out.hatBase = first || "h";
+      }
+      for (const seg of segs.slice(1)) {
+        const s = seg.trim();
+        if (/^[0-9a-f]{6}$/i.test(s)) out.hatColor = `#${s.toLowerCase()}`;
+        else if (s) out.hatPawn = s.toLowerCase();
+      }
+    }
+  }
+  return out;
+}
+
+function nickCss(style: NickStyle): { style: CSSProperties; className: string } {
+  const css: CSSProperties = {};
+  let className = "";
+  if (style.jewel && style.jewel.length > 0) {
+    // Gema facetada: gradiente cônico repetido nas cores da gema, girando.
+    const cols = style.jewel;
+    const facets = [...cols, ...cols.map((c) => c), "#ffffff", ...cols].join(", ");
+    css.backgroundImage = `conic-gradient(from 20deg, ${facets})`;
+    className = "nick-jewel";
+    if (style.glow) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
+    return { style: css, className };
+  }
+  if (style.flag) {
+    const cols = FLAG_COLORS[style.flag.toLowerCase()] ?? ["#38bdf8", "#ffffff", "#f43f5e"];
+    css.backgroundImage = `linear-gradient(100deg, ${[...cols, cols[0] ?? "#fff"].join(", ")})`;
+    className = "nick-flag";
+    if (style.glow) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
+    return { style: css, className };
+  }
+  if (style.grad && style.grad.length > 0) {
+    const colors = style.grad.length === 1 ? [style.grad[0] ?? "#fff", style.grad[0] ?? "#fff"] : style.grad;
+    // Com Namewave, o xat corta o ângulo do gradiente para −45°…+45°.
+    const angle = style.wave && style.wave !== "o0" ? Math.max(-45, Math.min(45, style.gradAngle)) : style.gradAngle;
+    css.backgroundImage = `linear-gradient(${angle}deg, ${colors.join(", ")})`;
+    css.WebkitBackgroundClip = "text";
+    css.backgroundClip = "text";
+    css.color = "transparent";
+    if (style.wave && style.wave !== "o0") {
+      className = "nick-wave";
+      css.backgroundSize = "220% 100%";
+      css.animationDuration = style.waveSpeed === "f1" ? "1s" : style.waveSpeed === "f3" ? "2s" : "4s";
+    }
+    if (style.glow) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
+  } else {
+    if (style.textColor) css.color = style.textColor;
+    if (style.glow) css.textShadow = `0 0 6px ${style.glow}, 0 0 14px ${style.glow}, 0 0 22px ${style.glow}`;
+  }
+  return { style: css, className };
+}
+
+const HAT_EMOJI: Record<string, string> = {
+  e: "🥚", C: "👑", S: "🕶️", P: "🏴‍☠️", W: "👒", H: "🌾", O: "🤠", G: "🎓", F: "🍬", J: "🃏",
+  c: "👑", r: "🎩", t: "🎩", w: "🎩", x: "🎩", a: "🧢", b: "🧢", f: "🎩", g: "🎩", p: "🎩", u: "🎩", h: "🎩",
+};
+const EVERY_GEM_COLORS: Record<string, string> = { h: "#22c55e", k: "#ec4899", b: "#3b82f6", p: "#a855f7", g: "#f59e0b", r: "#ef4444", v: "#38bdf8" };
+
+const PAWN_FX_STYLES: Record<string, { bg: string; border: string; shadow: string; badge: string; label: string; aura: string; badgeAnim: string }> = {
+  purple: { bg: "bg-purple-500/35", border: "#a855f7", shadow: "0 0 12px rgba(168,85,247,.55)", badge: "🟣", label: "Purple", aura: "rgba(168,85,247,.55)", badgeAnim: "pw-anim-pulse" },
+  pink: { bg: "bg-pink-500/30", border: "#ec4899", shadow: "0 0 12px rgba(236,72,153,.5)", badge: "🌸", label: "Pink", aura: "rgba(236,72,153,.5)", badgeAnim: "pw-anim-heart" },
+  blueman: { bg: "bg-blue-600/35", border: "#2563eb", shadow: "0 0 12px rgba(37,99,235,.55)", badge: "🔵", label: "Blueman", aura: "rgba(37,99,235,.55)", badgeAnim: "pw-anim-bob" },
+  gold: { bg: "bg-amber-400/30", border: "#f59e0b", shadow: "0 0 14px rgba(245,158,11,.6)", badge: "🥇", label: "Gold", aura: "rgba(245,158,11,.6)", badgeAnim: "pw-anim-twinkle" },
+  allpowers: { bg: "bg-orange-500/25", border: "#fb923c", shadow: "0 0 14px rgba(251,146,60,.55)", badge: "🚀", label: "AllPowers", aura: "rgba(251,146,60,.55)", badgeAnim: "pw-anim-rocket" },
+  everypower: { bg: "bg-emerald-500/25", border: "#10b981", shadow: "0 0 14px rgba(16,185,129,.6)", badge: "💚", label: "EveryPower", aura: "rgba(16,185,129,.6)", badgeAnim: "pw-anim-heart" },
+};
+
+// Power Zoom (xat): quem tem o power amplia o avatar/peão de qualquer
+// usuário ao passar o mouse (ou tocar) sobre ele. O App publica no contexto
+// se o Zoom está ativo para o usuário atual (power próprio ou Grupo Supremo);
+// o PawnBadge mostra a versão ampliada num cartão flutuante.
+const ZoomContext = createContext(false);
+
+function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, big }: { pawn: string; nickCode?: string | null; pawnFx?: string | null; avatarUrl?: string | null; big?: boolean }) {
+  const zoom = useContext(ZoomContext);
+  const st = parseNickCode(nickCode);
+  const size = big ? "w-14 h-14 text-3xl" : "w-8 h-8 text-base";
+  const hatEmoji = st.hatBase ? (HAT_EMOJI[st.hatBase] ?? "🎩") : null;
+  const gemColor = st.everyPrefix ? (EVERY_GEM_COLORS[st.everyPrefix.charAt(1).toLowerCase()] ?? "#22c55e") : null;
+  const fx = pawnFx ? PAWN_FX_STYLES[pawnFx] : undefined;
+  const zoomable = zoom && !big;
+  return (
+    <span
+      className={`relative inline-flex items-center justify-center ${size} rounded-xl ${fx ? `${fx.bg} pawn-aura-anim` : "bg-[var(--surface-2)]"} border shrink-0 overflow-visible ${zoomable ? "group cursor-zoom-in" : ""}`}
+      style={{ borderColor: fx ? fx.border : gemColor ?? undefined, boxShadow: fx ? fx.shadow : gemColor ? `0 0 10px ${gemColor}66` : undefined, ...(fx ? ({ "--pawn-aura": fx.aura } as CSSProperties) : {}) }}
+      title={fx ? `Peão ${fx.label}` : zoomable ? "Zoom: avatar ampliado ao passar o mouse" : undefined}
+      tabIndex={zoomable ? 0 : undefined}
+    >
+      {avatarUrl ? (
+        <img src={avatarUrl} alt="" className="w-full h-full object-cover rounded-[10px]" />
+      ) : (
+        <span className={`leading-none ${fx || hatEmoji || gemColor ? "pw-anim-bob" : ""}`}>{pawn}</span>
+      )}
+      {st.hatPawn && <span className={`pw-anim-twinkle absolute inset-0 flex items-center justify-center ${big ? "text-4xl" : "text-xl"} opacity-45 leading-none pointer-events-none`} aria-hidden="true">✨</span>}
+      {hatEmoji && <span className={`pw-anim-sway absolute -top-1.5 -right-1.5 ${big ? "text-lg" : "text-[11px]"} leading-none`} style={st.hatColor ? { filter: `drop-shadow(0 0 3px ${st.hatColor})` } : undefined} aria-hidden="true">{hatEmoji}</span>}
+      {gemColor && <span className={`pw-anim-twinkle absolute -bottom-1 -left-1 ${big ? "text-sm" : "text-[9px]"} leading-none`} aria-hidden="true">💎</span>}
+      {fx && <span className={`absolute -bottom-1.5 -right-1.5 ${big ? "text-base" : "text-[10px]"} leading-none ${fx.badgeAnim}`} aria-hidden="true">{fx.badge}</span>}
+      {zoomable && (
+        <span
+          className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 z-50 w-28 h-28 rounded-2xl bg-[var(--surface-3)] border border-[var(--border-strong)] shadow-2xl flex items-center justify-center overflow-hidden opacity-0 scale-90 pointer-events-none transition duration-150 group-hover:opacity-100 group-hover:scale-100 group-focus:opacity-100 group-focus:scale-100"
+          aria-hidden="true"
+        >
+          {avatarUrl ? (
+            <img src={avatarUrl} alt="" className="w-full h-full object-cover" />
+          ) : (
+            <span className="pw-anim-bob text-6xl leading-none">{pawn}</span>
+          )}
+          {hatEmoji && <span className="pw-anim-sway absolute top-1 right-1 text-2xl leading-none">{hatEmoji}</span>}
+          <span className="absolute bottom-1 right-1.5 text-[10px] leading-none">🔍</span>
+        </span>
+      )}
+    </span>
+  );
+}
+
+function StyledName({ name, nickCode, fallbackClass, className }: { name: string; nickCode?: string | null; fallbackClass?: string; className?: string }) {
+  const st = parseNickCode(nickCode);
+  const hasFx = !!(st.glow || st.textColor || st.grad || st.flag || st.jewel);
+  if (!hasFx) return <span className={`${fallbackClass ?? ""} ${className ?? ""}`}>{name}</span>;
+  const { style, className: waveCls } = nickCss(st);
+  return (
+    <span className={`${waveCls} ${className ?? ""}`} style={style}>
+      {name}
+    </span>
+  );
+}
+
+// Status estilo xat: o texto salvo pode carregar a sintaxe
+// "TEXTO#GLOW#COR" (Statusglow + Statuscolor) e "#fx:efeito" (Statusfx).
+// parseStatus separa as partes; StyledStatus renderiza com brilho, cor e
+// a animação do efeito escolhido.
+function parseStatus(raw: string | null | undefined): { text: string; glow: string | null; color: string | null; fx: string } {
+  if (!raw) return { text: "", glow: null, color: null, fx: "" };
+  let fx = "";
+  const fxMatch = /#fx:([a-z-]+)/i.exec(raw);
+  if (fxMatch) fx = (fxMatch[1] ?? "").toLowerCase();
+  const clean = raw.replace(/#fx:[a-z-]+/i, "");
+  const parts = clean.split("#");
+  const text = (parts[0] ?? "").trim();
+  const glow = parts[1] ? resolveXatColor(parts[1]) : null;
+  const color = parts[2] ? resolveXatColor(parts[2]) : null;
+  return { text, glow, color, fx };
+}
+
+const STATUS_FX_CLASSES: Record<string, string> = {
+  "scroll-left": "sfx-scroll-left",
+  bounce: "sfx-bounce",
+  shake: "sfx-shake",
+  "fade-out": "sfx-fade-out",
+  wave: "sfx-wave",
+  typing: "sfx-typing",
+};
+
+function StyledStatus({ raw, className }: { raw: string | null | undefined; className?: string }) {
+  const st = parseStatus(raw);
+  if (!st.text) return null;
+  const style: CSSProperties = {};
+  if (st.color) style.color = st.color;
+  if (st.glow) style.textShadow = `0 0 6px ${st.glow}, 0 0 14px ${st.glow}`;
+  return (
+    <span className={`${STATUS_FX_CLASSES[st.fx] ?? ""} ${className ?? ""}`} style={style}>
+      {st.text}
+    </span>
+  );
+}
+
+const NAME_CLASSES: Record<string, string> = {
+  nameglow: "magic-neon",
+  namecolor: "magic-gold",
+  namegrad: "magic-neon",
+  namewave: "magic-neon",
+  statusglow: "magic-gold",
+  red: "magic-crimson",
+  green: "magic-emerald",
+  heart: "magic-crimson",
+  goldpawn: "magic-gold",
+  blastban: "magic-crimson",
+  blastpro: "magic-gold",
+};
+
+function magicNameClass(magicId: string | null, isSupreme: boolean, lifetimeActive: boolean): string {
+  if (!magicId) return isSupreme ? "magic-gold" : "";
+  if (!lifetimeActive && !isSupreme) return "";
+  return NAME_CLASSES[magicId] ?? MAGICS.find((m) => m.id === magicId)?.previewClass ?? "";
+}
+
+function canAccessRoom(group: Group, room: Group["rooms"][number]): boolean {
+  if (!room.restricted || room.allowedTagIds.length === 0) return true;
+  const self = group.members.find((m) => m.isSelf) ?? group.members[0];
+  if (!self) return false;
+  return room.allowedTagIds.some((t) => self.tagIds.includes(t));
+}
+
+function myPeerId(): string {
+  const key = "tracfe_peer_id";
+  let id = sessionStorage.getItem(key);
+  if (!id) {
+    id = `peer-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+    sessionStorage.setItem(key, id);
+  }
+  return id;
+}
+
+// ---------------------------------------------------------------------------
+// Real voice: WebRTC mesh + server presence/signaling
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Screen share quality ladder: adaptive, lightweight, low-latency.
+// Capture starts light (720p30) and steps up/down from real connection stats
+// (RTT, packet loss, available bandwidth, encoder quality limitation).
+// ---------------------------------------------------------------------------
+const SHARE_TIERS = [
+  { label: "1080p30", width: 1920, height: 1080, fps: 30, bitrate: 2_500_000 },
+  { label: "720p30", width: 1280, height: 720, fps: 30, bitrate: 1_200_000 },
+  { label: "720p15", width: 1280, height: 720, fps: 15, bitrate: 700_000 },
+  { label: "480p15", width: 854, height: 480, fps: 15, bitrate: 400_000 },
+  { label: "360p10", width: 640, height: 360, fps: 10, bitrate: 220_000 },
+] as const;
+const SHARE_START_TIER = 1; // 720p30: leve por padrão
+
+type PeerConn = {
+  pc: RTCPeerConnection;
+  audioEl: HTMLAudioElement;
+  makingOffer: boolean;
+  polite: boolean;
+  videoSender: RTCRtpSender | null;
+  analyser: AnalyserNode | null;
+  remoteStream: MediaStream;
+};
+
+type VoiceApi = {
+  peerId: string;
+  voiceRoomId: string | null;
+  participants: Participant[];
+  muted: boolean;
+  deafened: boolean;
+  sharing: boolean;
+  speaking: Set<string>;
+  localScreenStream: MediaStream | null;
+  remoteScreen: { peerId: string; stream: MediaStream } | null;
+  shareQuality: { tier: string; rttMs: number | null } | null;
+  micError: string | null;
+  micDetail: string | null;
+  micDevices: { deviceId: string; label: string }[];
+  selectedMicId: string;
+  selectMic: (deviceId: string) => void;
+  refreshMicDevices: () => Promise<{ deviceId: string; label: string }[]>;
+  joining: boolean;
+  clearMicError: () => void;
+  join: (roomId: string) => Promise<void>;
+  leave: () => Promise<void>;
+  toggleMute: () => void;
+  toggleDeafen: () => void;
+  toggleShare: () => Promise<void>;
+  registerAudioHost: (el: HTMLDivElement | null) => void;
+};
+
+// Maps a getUserMedia failure to what the user can actually do about it, in
+// plain PT-BR. It takes Chrome's own permission state into account: when the
+// permission is already "granted" but capture still fails with
+// NotAllowedError, the problem is NOT the site permission (telling the user
+// to re-grant it loops forever) — Chrome refused to open the capture device
+// itself, so the fix is picking a working microphone, which the voice bar
+// now offers, or fixing the system-level block.
+function describeMicError(e: unknown, permState: string | null): string {
+  const name = (e as { name?: string } | null)?.name ?? "";
+  switch (name) {
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+    case "SecurityError":
+      if (permState === "granted") {
+        return "O Chrome informa que a permissão do microfone JÁ está liberada para este site, mas a captura foi recusada ao abrir o dispositivo. Isso acontece quando o microfone padrão do Chrome está indisponível (fone Bluetooth desligado, microfone virtual ou desconectado) ou quando o sistema bloqueia o Chrome. Faça isto: 1) escolha outro microfone no seletor ao lado do botão de entrar na voz; 2) em chrome://settings/content/microphone, confira qual microfone está marcado como Padrão; 3) no Windows, Configurações → Privacidade e segurança → Microfone → ative 'Permitir que os aplicativos acessem seu microfone' e 'Permitir que os aplicativos de área de trabalho acessem seu microfone'; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone → libere o Chrome. Depois clique em Tentar de novo.";
+      }
+      return "A permissão do microfone foi negada ou bloqueada. Para liberar: clique no ícone de cadeado/microfone na barra de endereços do navegador e defina Microfone como Permitir para este site; no Windows, confira Configurações → Privacidade e segurança → Microfone; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone (libere o navegador ou o app Muse). Depois clique em Tentar de novo. Se nenhum aviso de permissão aparecer nesta janela, abra o FinFo direto no Chrome ou no Edge.";
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+      return "Nenhum microfone foi encontrado neste computador. Conecte um fone de ouvido ou microfone, confira se ele está selecionado como dispositivo de entrada do sistema e tente de novo.";
+    case "NotReadableError":
+    case "TrackStartError":
+      return "O microfone está ocupado ou travado por outro programa (como Discord, Teams, Zoom ou outra aba). Feche o outro uso do microfone e tente de novo.";
+    case "OverconstrainedError":
+      return "O microfone conectado não aceitou as configurações de áudio pedidas. Reconecte o microfone ou tente outro dispositivo de entrada.";
+    case "AbortError":
+      return "O pedido de microfone foi interrompido antes de concluir. Clique em Tentar de novo.";
+    default:
+      return "Não foi possível acessar o microfone neste navegador. Use o Chrome ou o Edge atualizados no desktop e tente de novo.";
+  }
+}
+
+function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => void): VoiceApi {
+  const peerId = useRef(myPeerId()).current;
+  const [voiceRoomId, setVoiceRoomId] = useState<string | null>(null);
+  const [participants, setParticipants] = useState<Participant[]>([]);
+  const [muted, setMuted] = useState(false);
+  const [deafened, setDeafened] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [speaking, setSpeaking] = useState<Set<string>>(new Set());
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
+  const [remoteScreen, setRemoteScreen] = useState<{ peerId: string; stream: MediaStream } | null>(null);
+  const [shareQuality, setShareQuality] = useState<{ tier: string; rttMs: number | null } | null>(null);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [micDetail, setMicDetail] = useState<string | null>(null);
+  const [micDevices, setMicDevices] = useState<{ deviceId: string; label: string }[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState<string>(() => {
+    try {
+      return localStorage.getItem("tracfe_mic_device") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [joining, setJoining] = useState(false);
+
+  const roomRef = useRef<string | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const pcsRef = useRef<Map<string, PeerConn>>(new Map());
+  const lastSignalRef = useRef(0);
+  const mutedRef = useRef(false);
+  const sharingRef = useRef(false);
+  const deafenedRef = useRef(false);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const shareTierRef = useRef(SHARE_START_TIER);
+  const shareGoodStreakRef = useRef(0);
+  const shareStatsRef = useRef<Map<string, { sent: number; lost: number }>>(new Map());
+  // Go Live via SFU (LiveKit): uma sala de tela por sala de voz. Sem LiveKit
+  // configurado no servidor, estes refs ficam vazios e tudo segue no P2P.
+  const lkRef = useRef<ScreenShareSession | null>(null);
+  const lkConfigRef = useRef<LiveKitHealth>({ configured: false, url: null });
+  const lkWatchJoiningRef = useRef(false);
+  const analysersRef = useRef<Map<string, AnalyserNode>>(new Map());
+  const audioHostRef = useRef<HTMLDivElement | null>(null);
+  const selectedMicRef = useRef(selectedMicId);
+  const joinInFlightRef = useRef(false);
+
+  const ensureAudioCtx = () => {
+    if (!audioCtxRef.current) {
+      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (Ctx) audioCtxRef.current = new Ctx();
+    }
+    // Browsers start the context suspended until a user gesture; without a
+    // resume, remote audio and the speaking indicator stay silent/dead.
+    if (audioCtxRef.current?.state === "suspended") {
+      void audioCtxRef.current.resume().catch(() => undefined);
+    }
+    return audioCtxRef.current;
+  };
+
+  const attachAnalyser = useCallback((key: string, stream: MediaStream) => {
+    const ctx = ensureAudioCtx();
+    if (!ctx || stream.getAudioTracks().length === 0) return;
+    try {
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      analysersRef.current.set(key, analyser);
+    } catch {
+      /* analyser is cosmetic */
+    }
+  }, []);
+
+  // Lists the real audio input devices Chrome can see. Labels only come
+  // populated once the origin has mic permission; before that we still get
+  // stable deviceIds, so the selector can offer "Microfone 1/2" and the
+  // capture sweep can try each physical device instead of only the default.
+  const refreshMicDevices = useCallback(async (): Promise<{ deviceId: string; label: string }[]> => {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const seen = new Set<string>();
+      const list: { deviceId: string; label: string }[] = [];
+      let unnamed = 0;
+      for (const d of all) {
+        if (d.kind !== "audioinput" || !d.deviceId || seen.has(d.deviceId)) continue;
+        seen.add(d.deviceId);
+        if (d.deviceId === "default") {
+          list.unshift({ deviceId: d.deviceId, label: d.label || "Microfone padrão do sistema" });
+        } else if (d.label) {
+          list.push({ deviceId: d.deviceId, label: d.label });
+        } else {
+          unnamed += 1;
+          list.push({ deviceId: d.deviceId, label: `Microfone ${unnamed}` });
+        }
+      }
+      setMicDevices(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const selectMic = useCallback((deviceId: string) => {
+    selectedMicRef.current = deviceId;
+    setSelectedMicId(deviceId);
+    setMicError(null);
+    setMicDetail(null);
+    try {
+      if (deviceId) localStorage.setItem("tracfe_mic_device", deviceId);
+      else localStorage.removeItem("tracfe_mic_device");
+    } catch {
+      /* storage is best-effort */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLiveKit()
+      .then((m) => m.fetchLiveKitHealth())
+      .then((h) => {
+        lkConfigRef.current = h;
+      })
+      .catch(() => {
+        /* sem SFU: a tela segue no P2P */
+      });
+  }, []);
+
+  useEffect(() => {
+    void refreshMicDevices();
+    if (!navigator.mediaDevices?.addEventListener) return;
+    const onChange = () => void refreshMicDevices();
+    navigator.mediaDevices.addEventListener("devicechange", onChange);
+    return () => navigator.mediaDevices.removeEventListener("devicechange", onChange);
+  }, [refreshMicDevices]);
+
+  // Applies one ladder tier: caps the capture itself (less CPU to encode)
+  // and the sender (bitrate/FPS ceiling, frames win over resolution).
+  const applyShareTier = useCallback(async (tierIdx: number) => {
+    const tier = SHARE_TIERS[tierIdx] ?? SHARE_TIERS[SHARE_START_TIER];
+    shareTierRef.current = tierIdx;
+    const track = screenStreamRef.current?.getVideoTracks()[0];
+    if (track) {
+      try {
+        await track.applyConstraints({
+          width: { max: tier.width },
+          height: { max: tier.height },
+          frameRate: { max: tier.fps },
+        });
+      } catch {
+        /* browser keeps current capture settings */
+      }
+    }
+    for (const entry of pcsRef.current.values()) {
+      if (!entry.videoSender) continue;
+      try {
+        const params = entry.videoSender.getParameters();
+        params.degradationPreference = "maintain-framerate";
+        params.encodings = [
+          {
+            ...(params.encodings?.[0] ?? {}),
+            maxBitrate: tier.bitrate,
+            maxFramerate: tier.fps,
+            scaleResolutionDownBy: 1,
+          },
+        ];
+        await entry.videoSender.setParameters(params);
+      } catch {
+        /* sender params are best-effort */
+      }
+    }
+    setShareQuality((cur) => ({ tier: tier.label, rttMs: cur?.rttMs ?? null }));
+  }, []);
+
+  // Entra na sala de tela do SFU (ou confirma que já estamos nela).
+  // Devolve false quando o SFU não está configurado ou a entrada falhou —
+  // nesse caso o chamador cai para o P2P de antes.
+  const ensureLkRoom = useCallback(async (): Promise<boolean> => {
+    if (!lkConfigRef.current.configured) return false;
+    if (lkRef.current?.connected) return true;
+    if (lkWatchJoiningRef.current) return false;
+    let sessionToken = "";
+    try {
+      sessionToken = localStorage.getItem(SESSION_KEY) ?? "";
+    } catch {
+      sessionToken = "";
+    }
+    if (!sessionToken || !roomRef.current) return false;
+    lkWatchJoiningRef.current = true;
+    try {
+      const { ScreenShareSession } = await loadLiveKit();
+      const session = new ScreenShareSession({
+        onRemoteScreen: (remotePeerId, stream) => setRemoteScreen({ peerId: remotePeerId, stream }),
+        onRemoteScreenGone: (remotePeerId) =>
+          setRemoteScreen((cur) => (cur && cur.peerId === remotePeerId ? null : cur)),
+        onQuality: (label) =>
+          setShareQuality((cur) => (cur ? { ...cur, tier: `SFU · ${label}` } : cur)),
+      });
+      await session.join(roomRef.current, sessionToken, peerId);
+      lkRef.current = session;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      lkWatchJoiningRef.current = false;
+    }
+  }, [peerId]);
+
+  // Quem está na sala e vê alguém transmitindo entra na sala SFU só para
+  // assistir (sem publicar nada). Quem transmite já entrou em toggleShare.
+  const maybeJoinLkWatch = useCallback(
+    (list: Participant[]) => {
+      if (!lkConfigRef.current.configured) return;
+      if (sharingRef.current) return;
+      if (lkRef.current?.connected) return;
+      if (!list.some((pt) => pt.peerId !== peerId && pt.sharing)) return;
+      void ensureLkRoom();
+    },
+    [ensureLkRoom, peerId],
+  );
+
+  const closePeer = useCallback((remoteId: string) => {
+    const entry = pcsRef.current.get(remoteId);
+    if (entry) {
+      entry.pc.close();
+      entry.audioEl.remove();
+      pcsRef.current.delete(remoteId);
+    }
+    analysersRef.current.delete(remoteId);
+    setRemoteScreen((cur) => (cur && cur.peerId === remoteId ? null : cur));
+  }, []);
+
+  const createPeer = useCallback(
+    (remoteId: string): PeerConn => {
+      const existing = pcsRef.current.get(remoteId);
+      if (existing) return existing;
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+      });
+      const audioEl = document.createElement("audio");
+      audioEl.autoplay = true;
+      audioEl.muted = deafenedRef.current;
+      if (audioHostRef.current) audioHostRef.current.appendChild(audioEl);
+      const entry: PeerConn = {
+        pc,
+        audioEl,
+        makingOffer: false,
+        polite: peerId > remoteId,
+        videoSender: null,
+        analyser: null,
+        remoteStream: new MediaStream(),
+      };
+      pcsRef.current.set(remoteId, entry);
+
+      const local = localStreamRef.current;
+      if (local) {
+        for (const track of local.getAudioTracks()) pc.addTrack(track, local);
+      }
+      if (screenStreamRef.current) {
+        const vt = screenStreamRef.current.getVideoTracks()[0];
+        if (vt) {
+          entry.videoSender = pc.addTrack(vt, screenStreamRef.current);
+          const sender = entry.videoSender;
+          const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
+          queueMicrotask(() => {
+            try {
+              const params = sender.getParameters();
+              params.degradationPreference = "maintain-framerate";
+              params.encodings = [{ maxBitrate: tier.bitrate, maxFramerate: tier.fps, scaleResolutionDownBy: 1 }];
+              void sender.setParameters(params);
+            } catch {
+              /* best-effort */
+            }
+          });
+        }
+      }
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && roomRef.current) {
+          void api.signalSend({
+            roomId: roomRef.current,
+            fromPeer: peerId,
+            toPeer: remoteId,
+            kind: "ice",
+            payload: JSON.stringify(ev.candidate.toJSON()),
+          });
+        }
+      };
+      pc.ontrack = (ev) => {
+        const track = ev.track;
+        // Low latency on the receiving side: don't buffer for smoothness.
+        try {
+          const receiver = ev.receiver as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number };
+          receiver.playoutDelayHint = 0;
+          receiver.jitterBufferTarget = 0;
+        } catch {
+          /* hint unsupported */
+        }
+        entry.remoteStream.addTrack(track);
+        if (track.kind === "audio") {
+          audioEl.srcObject = entry.remoteStream;
+          attachAnalyser(remoteId, entry.remoteStream);
+        } else if (track.kind === "video") {
+          setRemoteScreen({ peerId: remoteId, stream: entry.remoteStream });
+          track.onended = () => setRemoteScreen((cur) => (cur && cur.peerId === remoteId ? null : cur));
+        }
+      };
+      pc.onnegotiationneeded = async () => {
+        if (!roomRef.current) return;
+        try {
+          entry.makingOffer = true;
+          await pc.setLocalDescription();
+          if (pc.localDescription) {
+            await api.signalSend({
+              roomId: roomRef.current,
+              fromPeer: peerId,
+              toPeer: remoteId,
+              kind: "offer",
+              payload: JSON.stringify(pc.localDescription),
+            });
+          }
+        } catch {
+          /* retried on next negotiation */
+        } finally {
+          entry.makingOffer = false;
+        }
+      };
+      return entry;
+    },
+    [attachAnalyser, peerId],
+  );
+
+  const handleSignal = useCallback(
+    async (fromPeer: string, kind: string, payload: string) => {
+      const roomId = roomRef.current;
+      if (!roomId) return;
+      const entry = createPeer(fromPeer);
+      const pc = entry.pc;
+      try {
+        if (kind === "offer" || kind === "answer") {
+          const desc = JSON.parse(payload) as RTCSessionDescriptionInit;
+          if (kind === "offer") {
+            const collision = entry.makingOffer || pc.signalingState !== "stable";
+            if (collision && !entry.polite) return;
+            if (collision) await pc.setLocalDescription({ type: "rollback" });
+            await pc.setRemoteDescription(desc);
+            await pc.setLocalDescription();
+            if (pc.localDescription) {
+              await api.signalSend({ roomId, fromPeer: peerId, toPeer: fromPeer, kind: "answer", payload: JSON.stringify(pc.localDescription) });
+            }
+          } else {
+            if (pc.signalingState === "have-local-offer") await pc.setRemoteDescription(desc);
+          }
+        } else if (kind === "ice") {
+          const cand = JSON.parse(payload) as RTCIceCandidateInit;
+          await pc.addIceCandidate(cand);
+        }
+      } catch {
+        /* stale signal; presence polling keeps the call consistent */
+      }
+    },
+    [createPeer, peerId],
+  );
+
+  const syncPeers = useCallback(
+    (list: Participant[]) => {
+      const others = list.filter((p) => p.peerId !== peerId);
+      for (const p of others) createPeer(p.peerId);
+      for (const remoteId of Array.from(pcsRef.current.keys())) {
+        if (!others.some((p) => p.peerId === remoteId)) closePeer(remoteId);
+      }
+    },
+    [closePeer, createPeer, peerId],
+  );
+
+  // Tears down the current room's call state. With stopMic=false the local
+  // microphone stream stays alive, so switching rooms never re-prompts.
+  const teardownRoom = useCallback(
+    async (stopMic: boolean) => {
+      const roomId = roomRef.current;
+      roomRef.current = null;
+      setVoiceRoomId(null);
+      setParticipants([]);
+      setSpeaking(new Set());
+      setSharing(false);
+      sharingRef.current = false;
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((t) => t.stop());
+        screenStreamRef.current = null;
+      }
+      setLocalScreenStream(null);
+      setRemoteScreen(null);
+      setShareQuality(null);
+      if (lkRef.current) {
+        const lk = lkRef.current;
+        lkRef.current = null;
+        void lk.disconnect();
+      }
+      shareTierRef.current = SHARE_START_TIER;
+      shareGoodStreakRef.current = 0;
+      shareStatsRef.current.clear();
+      for (const remoteId of Array.from(pcsRef.current.keys())) closePeer(remoteId);
+      if (stopMic && localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((t) => t.stop());
+        localStreamRef.current = null;
+        analysersRef.current.clear();
+      }
+      lastSignalRef.current = 0;
+      if (roomId) {
+        try {
+          await api.voiceLeave({ roomId, peerId });
+        } catch {
+          /* presence expires on its own */
+        }
+      }
+    },
+    [closePeer, peerId],
+  );
+
+  const leave = useCallback(async () => {
+    await teardownRoom(true);
+  }, [teardownRoom]);
+
+  // Requests the microphone as a sweep of strategies, not a single attempt.
+  // The old code only retried on OverconstrainedError, so when Chrome
+  // rejected the first (processed-audio) request with NotAllowedError —
+  // which is what it does when the *default* capture device can't be opened
+  // (Bluetooth headset off, virtual/disconnected default mic), even with the
+  // site permission granted — the plain request and every other physical
+  // microphone were never tried and the user got a permission lecture for a
+  // device problem. Now: selected device first, then the default device
+  // (processed, then plain), then EVERY other audio input by exact
+  // deviceId. Only when all of them fail do we show an error, and that
+  // error is written from Chrome's real permission state plus the raw
+  // error name/message, so a granted-but-broken capture no longer reads as
+  // "permission denied".
+  const acquireMic = useCallback(async (): Promise<MediaStream | null> => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicError(
+        "Este navegador não liberou o acesso ao microfone nesta janela. Abra o FinFo no Chrome ou no Edge no desktop (página segura, HTTPS) e tente de novo.",
+      );
+      setMicDetail(null);
+      return null;
+    }
+    let permState: string | null = null;
+    try {
+      const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
+      permState = status.state;
+    } catch {
+      /* permissions API unavailable; error copy falls back to generic */
+    }
+    const processed: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    const attempts: MediaStreamConstraints[] = [];
+    const selected = selectedMicRef.current;
+    if (selected) {
+      attempts.push({ audio: { deviceId: { exact: selected }, ...processed } });
+      attempts.push({ audio: { deviceId: { exact: selected } } });
+    }
+    attempts.push({ audio: processed });
+    attempts.push({ audio: true });
+    const devices = await refreshMicDevices();
+    for (const d of devices) {
+      if (!d.deviceId || d.deviceId === "default" || d.deviceId === selected) continue;
+      attempts.push({ audio: { deviceId: { exact: d.deviceId } } });
+    }
+    let lastError: unknown = null;
+    for (const constraints of attempts) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (stream.getAudioTracks().length === 0) {
+          stream.getTracks().forEach((t) => t.stop());
+          throw new DOMException("Nenhuma faixa de áudio foi entregue.", "NotFoundError");
+        }
+        setMicError(null);
+        setMicDetail(null);
+        // Remember which physical microphone actually opened, so the next
+        // join goes straight to it and the selector shows the truth.
+        const actualId = stream.getAudioTracks()[0]?.getSettings().deviceId;
+        if (actualId && actualId !== selectedMicRef.current) {
+          selectedMicRef.current = actualId;
+          setSelectedMicId(actualId);
+          try {
+            localStorage.setItem("tracfe_mic_device", actualId);
+          } catch {
+            /* best-effort */
+          }
+        }
+        void refreshMicDevices();
+        return stream;
+      } catch (e) {
+        // Any failure just moves to the next strategy: a device that
+        // refuses processed audio may accept plain audio, and a broken
+        // default device says nothing about the other microphones.
+        lastError = e;
+      }
+    }
+    const err = lastError as { name?: string; message?: string } | null;
+    setMicDetail(
+      err?.name || err?.message
+        ? `Detalhe técnico do Chrome: ${err?.name ?? "Erro"}${err?.message ? ` — ${err.message}` : ""}${permState ? ` · Permissão do site no Chrome: ${permState === "granted" ? "liberada" : permState}` : ""}`
+        : null,
+    );
+    setMicError(describeMicError(lastError, permState));
+    notify("O microfone não ativou. Veja o aviso na barra de voz para resolver.");
+    return null;
+  }, [notify, refreshMicDevices]);
+
+  const join = useCallback(
+    async (roomId: string) => {
+      if (roomRef.current === roomId || joinInFlightRef.current) return;
+      joinInFlightRef.current = true;
+      setMicError(null);
+      setMicDetail(null);
+      // 1) Microphone FIRST, straight from the click: the old flow awaited a
+      // server round-trip (voiceLeave) before getUserMedia when switching
+      // rooms, which can outlast the click's user activation and make the
+      // browser silently refuse the permission request.
+      let stream = localStreamRef.current;
+      const micLive = stream?.getAudioTracks().some((t) => t.readyState === "live") ?? false;
+      if (!stream || !micLive) {
+        if (stream) {
+          stream.getTracks().forEach((t) => t.stop());
+          localStreamRef.current = null;
+        }
+        setJoining(true);
+        stream = await acquireMic();
+        setJoining(false);
+        if (!stream) {
+          joinInFlightRef.current = false;
+          return;
+        }
+        localStreamRef.current = stream;
+        attachAnalyser(peerId, stream);
+        if (audioCtxRef.current?.state === "suspended") {
+          void audioCtxRef.current.resume().catch(() => undefined);
+        }
+      }
+      // 2) Only then leave the previous room — keeping the mic stream alive.
+      if (roomRef.current && roomRef.current !== roomId) {
+        await teardownRoom(false);
+      }
+      roomRef.current = roomId;
+      setVoiceRoomId(roomId);
+      try {
+        const res = await api.voiceJoin({ roomId, peerId, displayName: selfName, pawn: selfPawn });
+        setParticipants(res.participants);
+        syncPeers(res.participants);
+        maybeJoinLkWatch(res.participants);
+        notify("Conectado na voz da sala! 🎙️");
+      } catch {
+        roomRef.current = null;
+        setVoiceRoomId(null);
+        stream.getTracks().forEach((t) => t.stop());
+        if (localStreamRef.current === stream) localStreamRef.current = null;
+        notify("Não foi possível entrar na voz agora. Verifique sua conexão e tente de novo.");
+      }
+      joinInFlightRef.current = false;
+    },
+    [acquireMic, attachAnalyser, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, syncPeers, teardownRoom],
+  );
+
+  // Heartbeat + signaling poll while connected
+  useEffect(() => {
+    if (!voiceRoomId) return;
+    const roomId = voiceRoomId;
+    const hb = window.setInterval(async () => {
+      if (roomRef.current !== roomId) return;
+      try {
+        const res = await api.voiceHeartbeat({ roomId, peerId, muted: mutedRef.current, sharing: sharingRef.current });
+        if (roomRef.current === roomId) {
+          setParticipants(res.participants);
+          syncPeers(res.participants);
+          maybeJoinLkWatch(res.participants);
+        }
+      } catch {
+        /* next heartbeat retries */
+      }
+    }, 4000);
+    const sp = window.setInterval(async () => {
+      if (roomRef.current !== roomId) return;
+      try {
+        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current });
+        for (const sig of res.signals) {
+          lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
+          void handleSignal(sig.fromPeer, sig.kind, sig.payload);
+        }
+      } catch {
+        /* next poll retries */
+      }
+    }, 1200);
+    const speak = window.setInterval(() => {
+      const next = new Set<string>();
+      const data = new Uint8Array(32);
+      analysersRef.current.forEach((analyser, key) => {
+        analyser.getByteFrequencyData(data);
+        const avg = data.reduce((a, b) => a + b, 0) / data.length;
+        if (avg > 18) next.add(key);
+      });
+      setSpeaking((prev) => {
+        if (prev.size === next.size && Array.from(next).every((k) => prev.has(k))) return prev;
+        return next;
+      });
+    }, 350);
+    return () => {
+      window.clearInterval(hb);
+      window.clearInterval(sp);
+      window.clearInterval(speak);
+    };
+  }, [voiceRoomId, peerId, handleSignal, maybeJoinLkWatch, syncPeers]);
+
+  // Leave cleanly when the page closes
+  useEffect(() => {
+    const onUnload = () => {
+      if (roomRef.current) void api.voiceLeave({ roomId: roomRef.current, peerId });
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, [peerId]);
+
+  const toggleMute = useCallback(() => {
+    // Side effects live outside the state updater: updaters must be pure
+    // (StrictMode may invoke them twice, which could flip the track twice).
+    const next = !mutedRef.current;
+    mutedRef.current = next;
+    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next && !deafenedRef.current));
+    setMuted(next);
+  }, []);
+
+  const toggleDeafen = useCallback(() => {
+    const next = !deafenedRef.current;
+    deafenedRef.current = next;
+    pcsRef.current.forEach((entry) => (entry.audioEl.muted = next));
+    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next && !mutedRef.current));
+    setDeafened(next);
+  }, []);
+
+  const stopShareInternal = useCallback(() => {
+    // No SFU, isto despublica a tela (o SDK para a faixa de captura); a
+    // sala SFU continua aberta para assistir aos outros.
+    if (lkRef.current) void lkRef.current.stopShare();
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
+    }
+    setLocalScreenStream(null);
+    pcsRef.current.forEach((entry) => {
+      if (entry.videoSender) {
+        try {
+          entry.pc.removeTrack(entry.videoSender);
+        } catch {
+          /* already closed */
+        }
+        entry.videoSender = null;
+      }
+    });
+    sharingRef.current = false;
+    setSharing(false);
+    setShareQuality(null);
+    shareTierRef.current = SHARE_START_TIER;
+    shareGoodStreakRef.current = 0;
+    shareStatsRef.current.clear();
+  }, []);
+
+  const toggleShare = useCallback(async () => {
+    if (sharingRef.current) {
+      stopShareInternal();
+      return;
+    }
+    // Go Live via SFU (LiveKit), quando configurado: abre o seletor nativo
+    // de tela/janela/aba igual ao Discord e publica no SFU, que encaminha
+    // para a sala. Se o SFU falhar, cai para o P2P de antes.
+    if (lkConfigRef.current.configured) {
+      try {
+        const ok = await ensureLkRoom();
+        if (ok && lkRef.current) {
+          const stream = await lkRef.current.startShare();
+          const vt = stream.getVideoTracks()[0];
+          if (!vt) throw new Error("no video track");
+          vt.contentHint = "motion";
+          screenStreamRef.current = stream;
+          setLocalScreenStream(stream);
+          vt.onended = () => stopShareInternal();
+          sharingRef.current = true;
+          setSharing(true);
+          setShareQuality({ tier: "SFU · 1080p30 adaptativo", rttMs: null });
+          return;
+        }
+      } catch {
+        notify("SFU indisponível — transmitindo por conexão direta (P2P).");
+      }
+    }
+    try {
+      const startTier = SHARE_TIERS[SHARE_START_TIER];
+      // Capture already capped at the starting tier: the browser never
+      // captures (or encodes) more pixels/frames than we intend to send.
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { max: startTier.width },
+          height: { max: startTier.height },
+          frameRate: { max: startTier.fps },
+        },
+        audio: false,
+      });
+      const vt = stream.getVideoTracks()[0];
+      if (!vt) throw new Error("no video track");
+      // Smooth motion over razor detail: cheaper to encode, lower latency.
+      vt.contentHint = "motion";
+      screenStreamRef.current = stream;
+      setLocalScreenStream(stream);
+      shareTierRef.current = SHARE_START_TIER;
+      shareGoodStreakRef.current = 0;
+      pcsRef.current.forEach((entry) => {
+        entry.videoSender = entry.pc.addTrack(vt, stream);
+      });
+      vt.onended = () => stopShareInternal();
+      sharingRef.current = true;
+      setSharing(true);
+      setShareQuality({ tier: startTier.label, rttMs: null });
+      void applyShareTier(SHARE_START_TIER);
+    } catch {
+      notify("Compartilhamento de tela cancelado ou não suportado neste navegador.");
+    }
+  }, [applyShareTier, ensureLkRoom, notify, stopShareInternal]);
+
+  // Adaptive quality: every 3s read real connection stats from each peer
+  // connection and walk the ladder down on congestion, up (slowly) when the
+  // path is clean. CPU-bound encoders (qualityLimitationReason) also step down.
+  useEffect(() => {
+    if (!sharing) return;
+    const timer = window.setInterval(async () => {
+      if (!sharingRef.current) return;
+      if (lkRef.current?.connected) return; // SFU: o LiveKit adapta sozinho
+      let worstRtt = 0;
+      let worstLoss = 0;
+      let cpuBound = false;
+      let minBandwidth = Number.POSITIVE_INFINITY;
+      for (const [remoteId, entry] of pcsRef.current.entries()) {
+        if (!entry.videoSender) continue;
+        try {
+          const stats = await entry.pc.getStats();
+          let sent = 0;
+          let lost = 0;
+          stats.forEach((report) => {
+            const r = report as unknown as Record<string, unknown>;
+            if (r.type === "candidate-pair" && (r.state === "succeeded" || r.nominated === true)) {
+              if (typeof r.currentRoundTripTime === "number") worstRtt = Math.max(worstRtt, r.currentRoundTripTime);
+              if (typeof r.availableOutgoingBitrate === "number") minBandwidth = Math.min(minBandwidth, r.availableOutgoingBitrate);
+            }
+            if (r.type === "remote-inbound-rtp" && r.kind === "video") {
+              if (typeof r.packetsLost === "number") lost = Math.max(lost, r.packetsLost);
+            }
+            if (r.type === "outbound-rtp" && r.kind === "video") {
+              if (typeof r.packetsSent === "number") sent = r.packetsSent;
+              if (r.qualityLimitationReason === "cpu") cpuBound = true;
+            }
+          });
+          const prev = shareStatsRef.current.get(remoteId);
+          if (prev && sent >= prev.sent && prev.sent > 0) {
+            const sentDelta = sent - prev.sent;
+            const lostDelta = Math.max(0, lost - prev.lost);
+            if (sentDelta > 0) worstLoss = Math.max(worstLoss, lostDelta / (sentDelta + lostDelta));
+          }
+          shareStatsRef.current.set(remoteId, { sent, lost });
+        } catch {
+          /* stats unavailable on this peer */
+        }
+      }
+      const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
+      const congested =
+        worstRtt > 0.35 || worstLoss > 0.05 || cpuBound || (Number.isFinite(minBandwidth) && minBandwidth < tier.bitrate * 0.9);
+      const clean = worstRtt > 0 && worstRtt < 0.15 && worstLoss < 0.01 && !cpuBound;
+      setShareQuality({ tier: tier.label, rttMs: worstRtt > 0 ? Math.round(worstRtt * 1000) : null });
+      if (congested && shareTierRef.current < SHARE_TIERS.length - 1) {
+        shareGoodStreakRef.current = 0;
+        void applyShareTier(shareTierRef.current + 1);
+      } else if (clean) {
+        shareGoodStreakRef.current += 1;
+        if (shareGoodStreakRef.current >= 3 && shareTierRef.current > 0) {
+          shareGoodStreakRef.current = 0;
+          void applyShareTier(shareTierRef.current - 1);
+        }
+      } else {
+        shareGoodStreakRef.current = 0;
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [sharing, applyShareTier]);
+
+  return {
+    peerId,
+    voiceRoomId,
+    participants,
+    muted,
+    deafened,
+    sharing,
+    speaking,
+    localScreenStream,
+    remoteScreen,
+    shareQuality,
+    micError,
+    micDetail,
+    micDevices,
+    selectedMicId,
+    selectMic,
+    refreshMicDevices,
+    joining,
+    clearMicError: () => {
+      setMicError(null);
+      setMicDetail(null);
+    },
+    join,
+    leave,
+    toggleMute,
+    toggleDeafen,
+    toggleShare,
+    registerAudioHost: (el: HTMLDivElement | null) => {
+      audioHostRef.current = el;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// App (desktop-first)
+// ---------------------------------------------------------------------------
+function Modal({ title, onClose, children, wide }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true">
+      <div className={`bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full ${wide ? "max-w-2xl" : "max-w-md"} p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl`}>
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="font-bold text-base text-[var(--text)]">{title}</h3>
+          <button type="button" onClick={onClose} aria-label="Fechar" className="text-[var(--dim)] hover:text-white text-lg px-2">
+            ✕
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+const inputCls =
+  "w-full bg-[#09090b]/60 border border-[var(--border)] focus:border-[var(--border-strong)] rounded-xl px-3 py-2 text-sm text-[var(--text)] placeholder-zinc-500 outline-none";
+const btnPrimary =
+  "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold rounded-xl px-4 py-2 text-sm hover:opacity-90 active:scale-[0.98] transition disabled:opacity-40";
+const btnGhost =
+  "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-3)] rounded-xl px-3 py-2 text-sm transition";
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [toasts, setToasts] = useState<{ id: number; msg: string }[]>([]);
+  const notify = useCallback((msg: string) => {
+    const id = Date.now() + Math.random();
+    setToasts((t) => [...t, { id, msg }]);
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3600);
+  }, []);
+  const onErr = useCallback(
+    (e: unknown) => notify(e instanceof Error ? e.message : "Algo deu errado. Tente de novo."),
+    [notify],
+  );
+
+  const stateQuery = useQuery({ queryKey: ["state"], queryFn: () => api.getState({}), refetchInterval: 8000 });
+  const state = stateQuery.data;
+
+  // --- Session (real account login) ---
+  const [sessionToken, setSessionToken] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(SESSION_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const sessionQuery = useQuery({
+    queryKey: ["session", sessionToken],
+    queryFn: () => api.getSession({ token: sessionToken ?? "" }),
+    enabled: Boolean(sessionToken),
+  });
+  const account: AccountInfo | null = sessionQuery.data?.account ?? null;
+
+  useEffect(() => {
+    if (sessionToken && sessionQuery.data && !sessionQuery.data.account) {
+      try {
+        localStorage.removeItem(SESSION_KEY);
+      } catch {
+        /* storage unavailable */
+      }
+      setSessionToken(null);
+    }
+  }, [sessionToken, sessionQuery.data]);
+
+  const handleAuthed = useCallback(
+    (token: string) => {
+      try {
+        localStorage.setItem(SESSION_KEY, token);
+      } catch {
+        /* storage unavailable */
+      }
+      setSessionToken(token);
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+    },
+    [queryClient],
+  );
+
+  const logoutMut = useMutation({
+    mutationFn: async () => {
+      if (sessionToken) await api.logout({ token: sessionToken });
+    },
+    onSettled: () => {
+      try {
+        localStorage.removeItem(SESSION_KEY);
+      } catch {
+        /* storage unavailable */
+      }
+      setSessionToken(null);
+      setModal(null);
+    },
+  });
+
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [view, setView] = useState<"arena" | "sanctuary">("arena");
+  const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags" | "trade" | "account">(null);
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [invitePrefill, setInvitePrefill] = useState("");
+  const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
+  const [pvTarget, setPvTarget] = useState<Member | null>(null);
+  const [tradeTarget, setTradeTarget] = useState<Member | null>(null);
+  const [stageExpanded, setStageExpanded] = useState(false);
+  const [reactions, setReactions] = useState<{ id: number; emoji: string; left: number }[]>([]);
+  const [chatText, setChatText] = useState("");
+  const [chatError, setChatError] = useState("");
+  const [powerPaletteOpen, setPowerPaletteOpen] = useState(false);
+  const [pvText, setPvText] = useState("");
+  const [pvError, setPvError] = useState("");
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const groups = state?.groups ?? [];
+  const group: Group | undefined =
+    groups.find((g) => g.id === activeGroupId && g.unlocked) ?? groups.find((g) => g.unlocked) ?? groups[0];
+  const room: Group["rooms"][number] | undefined =
+    group?.rooms.find((r) => r.id === activeRoomId) ?? group?.rooms[0];
+  const self: Member | undefined = group?.members.find((m) => m.isSelf) ?? group?.members[0];
+  const profile = state?.profile;
+  const allowed = group && room ? canAccessRoom(group, room) : false;
+
+  const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify);
+  const inThisRoomVoice = Boolean(room) && voice.voiceRoomId === room?.id;
+  const inOtherRoomVoice = Boolean(voice.voiceRoomId) && Boolean(room) && voice.voiceRoomId !== room?.id;
+
+  const messagesQuery = useQuery({
+    queryKey: ["messages", room?.id],
+    queryFn: () => api.listMessages({ roomId: room?.id ?? "", limit: 200 }),
+    enabled: Boolean(room) && allowed,
+    refetchInterval: 3000,
+  });
+  const messages = messagesQuery.data?.messages ?? [];
+
+  const presenceQuery = useQuery({
+    queryKey: ["voice-participants", room?.id],
+    queryFn: () => api.voiceParticipants({ roomId: room?.id ?? "" }),
+    enabled: Boolean(room) && !inThisRoomVoice,
+    refetchInterval: 3000,
+  });
+  const roomParticipants: Participant[] = inThisRoomVoice ? voice.participants : (presenceQuery.data?.participants ?? []);
+  const remoteSharer = roomParticipants.find((p) => p.sharing && p.peerId !== voice.peerId);
+  const stageActive = voice.sharing || Boolean(voice.remoteScreen) || Boolean(remoteSharer);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages.length, room?.id]);
+
+  useEffect(() => {
+    if (localVideoRef.current && voice.localScreenStream) {
+      localVideoRef.current.srcObject = voice.localScreenStream;
+    }
+  }, [voice.localScreenStream, stageActive]);
+
+  useEffect(() => {
+    if (remoteVideoRef.current && voice.remoteScreen) {
+      remoteVideoRef.current.srcObject = voice.remoteScreen.stream;
+    }
+  }, [voice.remoteScreen, stageActive]);
+
+  // Desktop keyboard: Esc closes dialogs, Ctrl+M mutes, Ctrl+Shift+S shares.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setModal(null);
+        setPvTarget(null);
+        setGroupMenuOpen(false);
+        setThemeMenuOpen(false);
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "m" && voice.voiceRoomId) {
+        e.preventDefault();
+        voice.toggleMute();
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "s" && voice.voiceRoomId) {
+        e.preventDefault();
+        void voice.toggleShare();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [voice]);
+
+  const applyState = useCallback(
+    (next: State) => {
+      queryClient.setQueryData(["state"], next);
+    },
+    [queryClient],
+  );
+
+  const sendMessageMut = useMutation({
+    mutationFn: async () => {
+      if (!group || !room) throw new Error("Sala não selecionada.");
+      return api.sendMessage({ groupId: group.id, roomId: room.id, text: chatText });
+    },
+    onSuccess: () => {
+      setChatText("");
+      void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
+    },
+    onError: onErr,
+  });
+
+  const createGroupMut = useMutation({
+    mutationFn: (args: { name: string; icon: string; tier: "standard" | "supreme" }) => api.createGroup(args),
+    onSuccess: (res) => {
+      applyState(res.state);
+      setActiveGroupId(res.groupId);
+      const g = res.state.groups.find((x) => x.id === res.groupId);
+      setActiveRoomId(g?.rooms[0]?.id ?? null);
+      setModal(null);
+      notify(`Grupo privado criado! Chave: ${res.inviteCode}`);
+    },
+    onError: onErr,
+  });
+
+  const joinInviteMut = useMutation({
+    mutationFn: (code: string) => api.joinByInvite({ code }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      setActiveGroupId(res.groupId);
+      const g = res.state.groups.find((x) => x.id === res.groupId);
+      setActiveRoomId(g?.rooms[0]?.id ?? null);
+      setModal(null);
+      notify(`Acesso liberado ao grupo "${res.groupName}"!`);
+    },
+    onError: onErr,
+  });
+
+  const regenInviteMut = useMutation({
+    mutationFn: () => api.regenerateInvite({ groupId: group?.id ?? "" }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      notify(`Convite anterior revogado! Nova chave: ${res.inviteCode}`);
+    },
+    onError: onErr,
+  });
+
+  const supremeMut = useMutation({
+    mutationFn: () => api.upgradeSupreme({ groupId: group?.id ?? "" }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("👑 Grupo Supremo ativado: todos os Powers liberados neste grupo!");
+    },
+    onError: onErr,
+  });
+
+  const saveRoomMut = useMutation({
+    mutationFn: (args: { name: string; restricted: boolean; allowedTagIds: string[] }) =>
+      api.saveRoom({ groupId: group?.id ?? "", roomId: editingRoomId, ...args }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      setActiveRoomId(res.roomId);
+      setModal(null);
+      notify("Sala salva!");
+    },
+    onError: onErr,
+  });
+
+  const deleteRoomMut = useMutation({
+    mutationFn: () => api.deleteRoom({ groupId: group?.id ?? "", roomId: editingRoomId ?? "" }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      setActiveRoomId(null);
+      setModal(null);
+      notify("Sala removida.");
+    },
+    onError: onErr,
+  });
+
+  const createTagMut = useMutation({
+    mutationFn: (args: { name: string; color: "emerald" | "sky" | "amber" | "rose" | "purple" }) =>
+      api.createTag({ groupId: group?.id ?? "", ...args }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("Tag criada!");
+    },
+    onError: onErr,
+  });
+
+  const toggleTagMut = useMutation({
+    mutationFn: (args: { memberId: string; tagId: string }) => api.toggleMemberTag({ groupId: group?.id ?? "", ...args }),
+    onSuccess: (res) => applyState(res.state),
+    onError: onErr,
+  });
+
+  const buyMagicMut = useMutation({
+    mutationFn: (magicId: string) => api.buyMagic({ magicId }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("✨ Power adquirido e equipado!");
+    },
+    onError: onErr,
+  });
+
+  const buyAllMut = useMutation({
+    mutationFn: () => api.buyAllPowers({}),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify(`🎉 Você comprou ${res.boughtCount} powers por ${res.totalSpent.toLocaleString("pt-BR")} Coins! Agora é só usar os códigos no chat.`);
+    },
+    onError: onErr,
+  });
+
+  const equipMagicMut = useMutation({
+    mutationFn: (magicId: string) => api.equipMagic({ magicId }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("Power equipado!");
+    },
+    onError: onErr,
+  });
+
+  const updateNickMut = useMutation({
+    mutationFn: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => api.updateNickStyle(args),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("🎨 Nick salvo! Seu estilo já está valendo no chat e na lista de membros.");
+    },
+    onError: onErr,
+  });
+
+  const addCoinsMut = useMutation({
+    mutationFn: () => api.addCoins({ amount: 1000 }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      notify("+1.000 Coins adicionados!");
+    },
+    onError: onErr,
+  });
+
+  const lifetimeMut = useMutation({
+    mutationFn: () => api.toggleLifetime({}),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      notify(res.lifetimeActive ? "♾️ Status Vitalício ATIVO!" : "Status Vitalício desativado.");
+    },
+    onError: onErr,
+  });
+
+  const themeMut = useMutation({
+    mutationFn: (theme: "dark" | "graphite" | "nebula") => api.setTheme({ theme }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["state"] }),
+    onError: onErr,
+  });
+
+  const pvQuery = useQuery({
+    queryKey: ["pv", pvTarget?.id],
+    queryFn: () => api.listPv({ peerId: pvTarget?.id ?? "" }),
+    enabled: Boolean(pvTarget),
+    refetchInterval: 3000,
+  });
+
+  const sendPvMut = useMutation({
+    mutationFn: async () => api.sendPv({ peerId: pvTarget?.id ?? "", text: pvText }),
+    onSuccess: () => {
+      setPvText("");
+      void queryClient.invalidateQueries({ queryKey: ["pv", pvTarget?.id] });
+    },
+    onError: onErr,
+  });
+
+  const powersQuery = useQuery({
+    queryKey: ["powers-catalog"],
+    queryFn: () => api.getPowersCatalog({}),
+  });
+
+  const tradesQuery = useQuery({
+    queryKey: ["trades"],
+    queryFn: () => api.listTrades({ limit: 10 }),
+    enabled: modal === "trade",
+  });
+
+  const tradeMut = useMutation({
+    mutationFn: (coinsOffered: number) =>
+      api.createTrade({
+        partnerId: tradeTarget?.id ?? "",
+        partnerName: tradeTarget?.name ?? "",
+        coinsOffered,
+        itemLabel: "Power Prisma",
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["trades"] });
+      setModal(null);
+      notify("🤝 Trade seguro concluído com sucesso!");
+    },
+    onError: onErr,
+  });
+
+  const selectGroup = (g: Group) => {
+    setGroupMenuOpen(false);
+    if (!g.unlocked) {
+      setInvitePrefill(g.inviteCode);
+      setModal("invite");
+      notify(`O grupo "${g.name}" é privado. Valide o convite para entrar.`);
+      return;
+    }
+    setActiveGroupId(g.id);
+    setActiveRoomId(g.rooms[0]?.id ?? null);
+  };
+
+  const copyInvite = () => {
+    if (!group) return;
+    void navigator.clipboard?.writeText(group.inviteCode).catch(() => undefined);
+    notify(`Convite copiado: ${group.inviteCode}`);
+  };
+
+  const triggerReaction = (emoji: string) => {
+    const id = Date.now() + Math.random();
+    setReactions((r) => [...r, { id, emoji, left: 20 + Math.random() * 60 }]);
+    window.setTimeout(() => setReactions((r) => r.filter((x) => x.id !== id)), 1500);
+  };
+
+  // Chat composer: insert a power code, or apply a # modifier to the last
+  // smilie code already typed (creating (smile#mod) when there is none).
+  const insertChatCode = (code: string) => {
+    setChatText((t) => (t ? `${t} ${code} ` : `${code} `));
+    setChatError("");
+    chatInputRef.current?.focus();
+  };
+  const applyChatModifier = (mod: string) => {
+    setChatText((t) => {
+      const re = /\(([^()]*)\)/g;
+      let last: RegExpExecArray | null = null;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(t)) !== null) last = m;
+      if (!last) return t ? `${t} (smile#${mod}) ` : `(smile#${mod}) `;
+      const inner = last[1] ?? "";
+      if (inner.split("#").slice(1).includes(mod)) return t;
+      const replaced = `(${inner}#${mod})`;
+      return `${t.slice(0, last.index)}${replaced}${t.slice(last.index + last[0].length)} `;
+    });
+    setChatError("");
+    chatInputRef.current?.focus();
+  };
+
+  if (!sessionToken) {
+    return <AuthScreen onAuthed={handleAuthed} />;
+  }
+
+  if (sessionQuery.isPending || !account) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center">
+        <p className="text-sm text-[var(--dim)]">Verificando sua sessão…</p>
+      </div>
+    );
+  }
+
+  // STANDALONE: banco limpo = zero grupos no primeiro acesso. Sem este
+  // retorno, o App ficaria preso em "Carregando a Cidadela FinFo…".
+  if (!stateQuery.isPending && state && state.groups.length === 0 && profile) {
+    return (
+      <div data-theme={profile.theme} className="h-screen min-w-[1180px] bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6 overflow-hidden">
+        <div className="text-center max-w-md">
+          <div className="text-4xl mb-2 finfo-logo-icon-glow" aria-hidden="true">🎮</div>
+          <h1 className="text-3xl finfo-logo-glow">FinFo</h1>
+          <p className="text-sm text-[var(--dim)] mt-3">
+            Você ainda não tem nenhum grupo. Crie o seu primeiro grupo privado ou entre com um convite FNF.
+          </p>
+          <div className="flex gap-2 justify-center mt-5">
+            <button type="button" onClick={() => setModal("createGroup")} className={btnPrimary}>
+              + Criar Grupo
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setInvitePrefill("");
+                setModal("invite");
+              }}
+              className={btnGhost}
+            >
+              🔑 Usar Convite
+            </button>
+          </div>
+        </div>
+        {modal === "createGroup" && (
+          <Modal title="Criar Novo Grupo Privado" onClose={() => setModal(null)}>
+            <CreateGroupForm onCancel={() => setModal(null)} onSubmit={(args) => createGroupMut.mutate(args)} />
+          </Modal>
+        )}
+        {modal === "invite" && (
+          <Modal title="🔑 Entrar em Grupo Privado" onClose={() => setModal(null)}>
+            <InviteForm
+              key={invitePrefill}
+              prefill={invitePrefill}
+              onCancel={() => setModal(null)}
+              onSubmit={(code) => joinInviteMut.mutate(code)}
+            />
+          </Modal>
+        )}
+        <div className="fixed bottom-4 left-4 z-50 space-y-2 pointer-events-none" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className="px-3.5 py-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] text-xs shadow-xl max-w-sm">
+              {t.msg}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (stateQuery.isPending || !state || !group || !room || !profile) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center">
+        <p className="text-sm text-[var(--dim)]">Carregando a Cidadela FinFo…</p>
+      </div>
+    );
+  }
+
+  const themeName = profile.theme === "graphite" ? "Grafite" : profile.theme === "nebula" ? "Nebula" : "Dark";
+  const otherRoomName = groups.flatMap((g) => g.rooms).find((r) => r.id === voice.voiceRoomId)?.name;
+
+  // Powers usable in this chat: the ones the user owns — in a Supreme group,
+  // every power in the catalog is active.
+  const catalogPowers = powersQuery.data?.powers ?? [];
+  const ownedPowerSet = new Set(state.ownedMagics);
+  const usablePowers = group.isSupreme ? catalogPowers : catalogPowers.filter((p) => ownedPowerSet.has(p.id));
+  const allPowersUnlocked = group.isSupreme || (state.collections.find((c) => c.id === "allpowers")?.unlocked ?? false);
+  const ownedModifiers = Object.entries(MODIFIER_POWERS).filter(([, pid]) => group.isSupreme || ownedPowerSet.has(pid));
+  const hatFxPawns = usablePowers.filter((p) => p.category === "Efeitos FX");
+
+  return (
+    <ZoomContext.Provider value={group.isSupreme || ownedPowerSet.has("zoom")}>
+    <div data-theme={profile.theme} className="h-screen min-w-[1180px] flex bg-[var(--bg)] text-[var(--text)] overflow-hidden">
+      <div ref={voice.registerAudioHost} className="hidden" aria-hidden="true" />
+
+      {/* ===== Coluna de servidores (estilo Discord) ===== */}
+      <nav
+        className="w-[72px] shrink-0 bg-black/40 border-r border-[var(--border)] flex flex-col items-center gap-2 py-3 overflow-y-auto custom-scroll"
+        aria-label="Servidores (grupos)"
+      >
+        <button
+          type="button"
+          onClick={() => setView("arena")}
+          title="FinFo"
+          aria-label="FinFo — início"
+          className="w-12 h-12 rounded-2xl bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-xl font-black hover:rounded-xl transition-all"
+        >
+          F
+        </button>
+        <div className="w-8 h-px bg-[var(--border-strong)]" aria-hidden="true" />
+        {groups.map((g) => (
+          <button
+            key={g.id}
+            type="button"
+            onClick={() => {
+              selectGroup(g);
+              setView("arena");
+            }}
+            title={g.name}
+            aria-label={`Abrir grupo ${g.name}`}
+            className={`w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
+              g.id === group.id ? "bg-white text-zinc-950 font-bold rounded-xl ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] hover:bg-white/10"
+            }`}
+          >
+            {g.icon}
+          </button>
+        ))}
+        <button
+          type="button"
+          onClick={() => setModal("createGroup")}
+          title="Criar grupo"
+          aria-label="Criar novo grupo"
+          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-emerald-400 text-xl hover:bg-emerald-500/20 transition"
+        >
+          +
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setInvitePrefill("");
+            setModal("invite");
+          }}
+          title="Entrar com convite"
+          aria-label="Entrar com código de convite"
+          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-xs hover:bg-white/10 transition"
+        >
+          🔑
+        </button>
+      </nav>
+
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+
+      {/* ===== Toolbar ===== */}
+      <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)]/80 backdrop-blur px-4 py-2 flex items-center gap-3 flex-wrap z-30">
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setGroupMenuOpen((o) => !o);
+              setThemeMenuOpen(false);
+            }}
+            aria-label="Selecionar grupo privado"
+            className={`${btnGhost} flex items-center gap-2 font-medium`}
+          >
+            <span className="text-base">{group.icon}</span>
+            <span className="max-w-[220px] truncate">{group.name}</span>
+            {group.isSupreme && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold">SUPREMO</span>
+            )}
+            <span className="text-[var(--dim)]">▾</span>
+          </button>
+          {groupMenuOpen && (
+            <>
+              <button type="button" aria-label="Fechar menu de grupos" className="fixed inset-0 z-10 cursor-default" onClick={() => setGroupMenuOpen(false)} />
+              <div className="absolute left-0 mt-2 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] shadow-2xl p-2 z-20">
+                <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] flex items-center justify-between">
+                  <span>Grupos Privados</span>
+                  <span>Convite Obrigatório</span>
+                </div>
+                <div className="space-y-1 max-h-72 overflow-y-auto custom-scroll my-1">
+                  {groups.map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => selectGroup(g)}
+                      className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center justify-between transition ${g.id === group.id ? "bg-white/10 font-semibold" : "hover:bg-white/5 text-[var(--dim)] hover:text-white"}`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span>{g.icon}</span>
+                        <span className="truncate">{g.name}</span>
+                      </span>
+                      <span className="flex items-center gap-1 shrink-0">
+                        {g.isSupreme && <span className="text-amber-300">👑</span>}
+                        <span>{g.unlocked ? "🔓" : "🔒"}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <div className="pt-1.5 mt-1.5 border-t border-[var(--border)] grid grid-cols-2 gap-1.5">
+                  <button type="button" onClick={() => { setGroupMenuOpen(false); setModal("createGroup"); }} className={btnPrimary}>
+                    + Criar Grupo
+                  </button>
+                  <button type="button" onClick={() => { setGroupMenuOpen(false); setInvitePrefill(""); setModal("invite"); }} className={btnGhost}>
+                    🔑 Usar Convite
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        <button type="button" onClick={() => { setInvitePrefill(""); setModal("invite"); }} className={btnGhost} aria-label="Entrar com código de convite">
+          🔑 Convite
+        </button>
+        <button type="button" onClick={() => setModal("createGroup")} className={btnGhost} aria-label="Criar novo grupo privado">
+          + Novo Grupo
+        </button>
+
+        <nav className="flex items-center gap-1 bg-black/30 p-1 rounded-xl border border-[var(--border)] mx-auto" aria-label="Navegação principal">
+          <button
+            type="button"
+            onClick={() => setView("arena")}
+            className={`px-4 py-1.5 rounded-lg text-sm transition ${view === "arena" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+          >
+            💬 Salas & Voz
+          </button>
+          <button
+            type="button"
+            onClick={() => setView("sanctuary")}
+            className={`px-4 py-1.5 rounded-lg text-sm transition ${view === "sanctuary" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+          >
+            ⚡ Loja de Powers
+          </button>
+          <button type="button" onClick={() => setModal("tags")} className="px-4 py-1.5 rounded-lg text-sm font-medium text-[var(--dim)] hover:text-white transition">
+            🏷️ Tags & Cargos
+          </button>
+        </nav>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setModal("account")}
+            aria-label="Minha conta"
+            title="Minha conta"
+            className="flex items-center gap-2 bg-[var(--surface-2)] border border-[var(--border-strong)] pl-1.5 pr-3 py-1.5 rounded-lg text-xs font-semibold hover:border-[var(--accent)]/50 transition"
+          >
+            <span className="w-6 h-6 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-[11px] font-bold">
+              {account.displayName.charAt(0).toUpperCase()}
+            </span>
+            <span className="max-w-[140px] truncate">{account.displayName}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => lifetimeMut.mutate()}
+            aria-label="Alternar status vitalício"
+            title="Status Vitalício dos Powers"
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-1.5 ${profile.lifetimeActive ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--dim)]"}`}
+          >
+            ♾️ Vitalício: {profile.lifetimeActive ? "ATIVO" : "OFF"}
+          </button>
+          <button
+            type="button"
+            onClick={() => addCoinsMut.mutate()}
+            aria-label="Adicionar 1000 coins de teste"
+            title="Adicionar +1.000 Coins de teste"
+            className="bg-[var(--surface-2)] border border-[var(--border-strong)] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 hover:border-amber-400/40 transition"
+          >
+            <span className="text-amber-400">🪙</span>
+            <span className="mono">{profile.coins.toLocaleString("pt-BR")}</span>
+            <span className="text-[10px] text-[var(--dim)]">+1k</span>
+          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setThemeMenuOpen((o) => !o);
+                setGroupMenuOpen(false);
+              }}
+              aria-label="Alterar tema visual"
+              className={`${btnGhost} flex items-center gap-1.5 text-xs`}
+            >
+              🎨 {themeName}
+            </button>
+            {themeMenuOpen && (
+              <>
+                <button type="button" aria-label="Fechar menu de temas" className="fixed inset-0 z-10 cursor-default" onClick={() => setThemeMenuOpen(false)} />
+                <div className="absolute right-0 mt-2 w-48 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] shadow-2xl p-1.5 z-20 space-y-1">
+                  {(
+                    [
+                      ["dark", "🌑 Dark (Padrão)"],
+                      ["graphite", "🪨 Grafite"],
+                      ["nebula", "🌌 Nebula Colorido"],
+                    ] as const
+                  ).map(([t, label]) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => {
+                        themeMut.mutate(t);
+                        setThemeMenuOpen(false);
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10 flex items-center justify-between"
+                    >
+                      <span>{label}</span>
+                      {profile.theme === t && <span className="text-emerald-400">✓</span>}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* ===== Main ===== */}
+      {view === "arena" ? (
+        <main
+          className="flex-1 grid min-h-0"
+          style={{ gridTemplateColumns: stageExpanded ? "240px 1fr" : "240px 1fr 240px" }}
+        >
+          {/* --- Left rail: rooms + group --- */}
+          <div className="flex flex-col min-h-0 bg-[var(--surface)] border-r border-[var(--border)]">
+            <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+              <span className="font-bold text-sm truncate">{group.name}</span>
+              {group.isSupreme && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold shrink-0">
+                  SUPREMO
+                </span>
+              )}
+            </div>
+            <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Salas do grupo">
+              <div className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] flex items-center justify-between">
+                <span>Salas · Texto + Voz</span>
+                <span>{group.rooms.length}</span>
+              </div>
+              <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
+                {group.rooms.map((r) => {
+                  const rAllowed = canAccessRoom(group, r);
+                  const isCurrent = r.id === room.id;
+                  const voiceCount = isCurrent ? roomParticipants.length : 0;
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setActiveRoomId(r.id)}
+                      className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+                    >
+                      <span>{r.restricted ? (rAllowed ? "🔓" : "🔒") : "💬"}</span>
+                      <span className="truncate flex-1">{r.name}</span>
+                      {voiceCount > 0 && (
+                        <span className={`px-1.5 py-0.5 rounded-full text-[10px] ${isCurrent ? "bg-emerald-600 text-white" : "bg-emerald-500/20 text-emerald-300"}`}>
+                          🎙️ {voiceCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              {inThisRoomVoice && roomParticipants.length > 0 && (
+                <div className="mt-2 px-1">
+                  <p className="px-2 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                    Na voz · {room.name}
+                  </p>
+                  {roomParticipants.map((p) => (
+                    <div key={p.peerId} className="flex items-center gap-2 px-2 py-1 text-xs text-[var(--dim)]">
+                      <span className="w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px]">{p.pawn}</span>
+                      <span className="truncate flex-1">{p.peerId === voice.peerId ? "Você" : p.displayName.split(" ")[0]}</span>
+                      {p.muted && <span className="text-[10px] text-rose-400">🔇</span>}
+                      {p.sharing && <span className="text-[10px] text-rose-300">🖥️</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className={`${btnPrimary} w-full mt-2`}>
+                + Nova Sala
+              </button>
+            </section>
+
+            {/* Painel de voz (estilo Discord) — mic, fone e tela embaixo dos canais */}
+            <div className="bg-black/40 border-t border-[var(--border)] p-2.5 flex items-center gap-2 shrink-0" aria-label="Painel de voz">
+              <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-sm font-bold shrink-0">
+                {account.displayName.charAt(0).toUpperCase()}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold truncate">{account.displayName}</p>
+                <p className="text-[10px] text-emerald-400 truncate">{inThisRoomVoice ? `Na voz · ${room.name}` : "Fora da voz"}</p>
+              </div>
+              {inThisRoomVoice ? (
+                <>
+                  <button type="button" onClick={voice.toggleMute} title="Silenciar microfone (Ctrl+M)" aria-label="Silenciar microfone" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
+                    {voice.muted ? "🔇" : "🎙️"}
+                  </button>
+                  <button type="button" onClick={voice.toggleDeafen} title="Ensurdecer (não ouvir ninguém)" aria-label="Ensurdecer" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
+                    {voice.deafened ? "🔕" : "🔊"}
+                  </button>
+                  <button type="button" onClick={() => void voice.toggleShare()} title="Transmitir tela (Ctrl+Shift+S)" aria-label="Transmitir tela" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
+                    🖥️
+                  </button>
+                  <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="px-2 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-xs">
+                    🚪
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void voice.join(room.id)}
+                  disabled={voice.joining}
+                  title="Entrar na voz desta sala"
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs disabled:opacity-50"
+                >
+                  🎙️ Entrar
+                </button>
+              )}
+            </div>
+
+            <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3" aria-label="Grupo privado">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs px-2 py-0.5 rounded bg-[var(--surface-3)] text-[var(--dim)] border border-[var(--border)] font-medium">🔒 Grupo Privado</span>
+                <span className="text-xs px-2 py-0.5 rounded bg-white/5 text-[var(--dim)]">{group.isSupreme ? "👑 Supremo (Todos os Powers)" : "Privado Padrão"}</span>
+              </div>
+              <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-2.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] uppercase tracking-wider text-[var(--dim)]">Chave de Convite do Grupo</div>
+                  <div className="mono text-xs font-bold truncate">{group.inviteCode}</div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button type="button" onClick={copyInvite} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-xs hover:bg-white/10" aria-label="Copiar código de convite">
+                    Copiar
+                  </button>
+                  <button type="button" onClick={() => regenInviteMut.mutate()} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-xs hover:bg-white/10" aria-label="Gerar nova chave de convite">
+                    ↻
+                  </button>
+                </div>
+              </div>
+              {!group.isSupreme && (
+                <div className="rounded-lg p-3 border border-amber-500/25 bg-amber-500/[0.06] flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-amber-300">👑 Grupo Supremo</div>
+                    <p className="text-[11px] text-[var(--dim)] mt-0.5">Ativa todos os Powers para todos os membros deste grupo.</p>
+                  </div>
+                  <button type="button" onClick={() => supremeMut.mutate()} className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold text-xs shrink-0">
+                    2.500 🪙
+                  </button>
+                </div>
+              )}
+              <button type="button" onClick={() => setModal("tags")} className={`${btnGhost} w-full text-xs`}>
+                🏷️ Gerenciar Tags & Cargos
+              </button>
+            </section>
+          </div>
+
+          {/* --- Center: active room --- */}
+          <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0" aria-label="Sala ativa">
+            <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] space-y-3 shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-base">{room.restricted ? (allowed ? "🔓" : "🔒") : "💬"}</span>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-bold text-base">{room.name}</h2>
+                      <button
+                        type="button"
+                        onClick={() => { setEditingRoomId(room.id); setModal("room"); }}
+                        className="text-xs px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[var(--dim)] border border-[var(--border)]"
+                      >
+                        ✎ Editar Sala
+                      </button>
+                    </div>
+                    <p className="text-xs text-[var(--dim)]">Chat de texto e canal de voz vinculados em tempo real</p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {room.restricted && room.allowedTagIds.length > 0 ? (
+                    room.allowedTagIds.map((tid) => {
+                      const t = group.tags.find((x) => x.id === tid);
+                      if (!t) return null;
+                      return (
+                        <span key={tid} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
+                          Tag: {t.name}
+                        </span>
+                      );
+                    })
+                  ) : (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/5 text-[var(--dim)] border border-[var(--border)]">Acesso Livre no Grupo</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Linked voice bar */}
+              {allowed && (
+                <div className="rounded-xl p-2.5 border border-[var(--border)] bg-black/40 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400 shrink-0">
+                      <span className={`w-2 h-2 rounded-full ${inThisRoomVoice ? "bg-emerald-400 animate-pulse" : "bg-zinc-500"}`} />
+                      <span>Voz da Sala:</span>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {roomParticipants.length === 0 ? (
+                        <span className="text-xs text-[var(--muted)]">Ninguém na chamada ainda</span>
+                      ) : (
+                        roomParticipants.map((p) => {
+                          const isMe = p.peerId === voice.peerId;
+                          const speakingNow = inThisRoomVoice && voice.speaking.has(p.peerId) && !p.muted;
+                          return (
+                            <div key={p.peerId} className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-xs">
+                              <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
+                              <span className="font-medium">{isMe ? "Você" : p.displayName.split(" ")[0]}</span>
+                              {p.sharing && <span className="text-[10px] text-rose-300">🖥️ ao vivo</span>}
+                              {p.muted && <span className="text-[10px] text-rose-400">🔇</span>}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                    {!inThisRoomVoice ? (
+                      <>
+                        {voice.micDevices.length > 0 && (
+                          <select
+                            aria-label="Selecionar microfone"
+                            title="Microfone usado na voz. Se o padrão do Chrome estiver quebrado (Bluetooth desligado, dispositivo virtual), escolha outro aqui."
+                            value={voice.micDevices.some((d) => d.deviceId === voice.selectedMicId) ? voice.selectedMicId : (voice.micDevices[0]?.deviceId ?? "")}
+                            onChange={(e) => voice.selectMic(e.target.value)}
+                            className="max-w-[210px] px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs text-[var(--text)] outline-none"
+                          >
+                            {voice.micDevices.map((d) => (
+                              <option key={d.deviceId} value={d.deviceId}>
+                                🎙️ {d.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void voice.join(room.id)}
+                          disabled={voice.joining}
+                          title="O navegador vai pedir permissão para usar o microfone"
+                          className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
+                        >
+                          {voice.joining ? "🎙️ Solicitando microfone…" : "🎙️ Entrar na Voz desta Sala"}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={voice.toggleMute}
+                          title="Silenciar microfone (Ctrl+M)"
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.muted ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                        >
+                          {voice.muted ? "🔇 Mutado" : "🎙️ Mic Ativo"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={voice.toggleDeafen}
+                          title="Ensurdecer (não ouvir ninguém)"
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.deafened ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                        >
+                          {voice.deafened ? "🔕 Ensurdecido" : "🔊 Ouvir"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void voice.toggleShare()}
+                          title="Transmitir tela (Ctrl+Shift+S) — qualidade adaptativa e leve"
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-sky-500/20 text-sky-300 border-sky-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                        >
+                          🖥️ {voice.sharing ? `Transmitindo ${voice.shareQuality ? `· ${voice.shareQuality.tier}` : ""}` : "Transmitir Tela"}
+                        </button>
+                        <button type="button" onClick={() => void voice.leave()} className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+                          Sair da Voz
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {allowed && voice.micError && !inThisRoomVoice && (
+                <div role="alert" className="rounded-lg px-3 py-2.5 bg-rose-500/10 border border-rose-500/40 text-xs text-rose-100 flex items-start justify-between gap-3">
+                  <div className="leading-relaxed min-w-0">
+                    <p>
+                      <strong>🎙️ O microfone não ativou.</strong> {voice.micError}
+                    </p>
+                    {voice.micDetail && <p className="mono text-[11px] text-rose-300/80 mt-1.5 break-words">{voice.micDetail}</p>}
+                    {voice.micDevices.length > 1 && (
+                      <div className="flex items-center gap-2 mt-2 flex-wrap">
+                        <label htmlFor="mic-retry-select" className="text-rose-200 font-medium">
+                          Tentar com outro microfone:
+                        </label>
+                        <select
+                          id="mic-retry-select"
+                          aria-label="Selecionar microfone para tentar de novo"
+                          value={voice.micDevices.some((d) => d.deviceId === voice.selectedMicId) ? voice.selectedMicId : (voice.micDevices[0]?.deviceId ?? "")}
+                          onChange={(e) => voice.selectMic(e.target.value)}
+                          className="max-w-[240px] px-2 py-1.5 rounded bg-[var(--surface-2)] border border-rose-500/30 text-xs text-[var(--text)] outline-none"
+                        >
+                          {voice.micDevices.map((d) => (
+                            <option key={d.deviceId} value={d.deviceId}>
+                              🎙️ {d.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void voice.join(room.id)}
+                      disabled={voice.joining}
+                      className="px-2.5 py-1.5 rounded bg-rose-500 hover:bg-rose-400 text-white font-semibold disabled:opacity-50"
+                    >
+                      Tentar de novo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={voice.clearMicError}
+                      aria-label="Fechar aviso do microfone"
+                      className="px-2 py-1.5 rounded bg-white/5 hover:bg-white/10 text-rose-200"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {inOtherRoomVoice && (
+                <div className="rounded-lg px-3 py-2 bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-2">
+                  <span>Você está conectado na voz da sala "{otherRoomName ?? "Outra Sala"}".</span>
+                  <button type="button" onClick={() => void voice.join(room.id)} className="px-2.5 py-1 rounded bg-amber-400 text-zinc-950 font-semibold hover:bg-amber-300 shrink-0">
+                    Trazer Voz para esta Sala
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Screen share stage */}
+            {stageActive && allowed && (
+              <div className="border-b border-[var(--border)] bg-zinc-950 shrink-0">
+                <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--surface-2)]/80">
+                  <div className="flex items-center gap-2 text-xs min-w-0">
+                    <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
+                    <span className="font-semibold truncate">
+                      {voice.sharing
+                        ? `Você está transmitindo em "${room.name}"`
+                        : remoteSharer
+                          ? `${remoteSharer.displayName} está transmitindo em "${room.name}"`
+                          : `Transmissão de tela em "${room.name}"`}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)] shrink-0" title="A qualidade se ajusta sozinha à conexão: resolução, FPS e bitrate sobem ou descem conforme RTT, perda de pacotes e banda disponível">
+                      ⚡ Adaptativo{voice.sharing && voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button type="button" onClick={() => triggerReaction("🔥")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Reagir com fogo">🔥</button>
+                    <button type="button" onClick={() => triggerReaction("💎")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Reagir com gema">💎</button>
+                    <button type="button" onClick={() => triggerReaction("👏")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Reagir com palmas">👏</button>
+                    <button type="button" onClick={() => setStageExpanded((v) => !v)} className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Ampliar ou reduzir o palco">
+                      {stageExpanded ? "⤡ Reduzir" : "⤢ Ampliar"}
+                    </button>
+                    {voice.sharing && (
+                      <button type="button" onClick={() => void voice.toggleShare()} className="px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-medium">
+                        Encerrar Tela
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className={`relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[380px]"}`}>
+                  {voice.sharing ? (
+                    <video ref={localVideoRef} autoPlay playsInline muted className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
+                  ) : voice.remoteScreen ? (
+                    <video ref={remoteVideoRef} autoPlay playsInline className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
+                  ) : (
+                    <div className="flex flex-col items-center justify-center p-6 text-center">
+                      <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-2xl mb-2">🖥️</div>
+                      <p className="text-sm font-semibold">{remoteSharer?.displayName ?? "Um membro"} iniciou uma transmissão</p>
+                      <p className="text-xs text-[var(--dim)] mt-1">Entre na voz desta sala para assistir à tela compartilhada.</p>
+                    </div>
+                  )}
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                    {reactions.map((r) => (
+                      <span key={r.id} className="reaction-float absolute bottom-4 text-2xl" style={{ left: `${r.left}%` }}>
+                        {r.emoji}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Locked by tag */}
+            {!allowed ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                <div className="w-14 h-14 rounded-2xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-center text-2xl mb-3">🔒</div>
+                <h3 className="text-lg font-bold">Acesso Restrito por Tag</h3>
+                <p className="text-sm text-[var(--dim)] max-w-md mt-1.5">
+                  Esta sala (tanto o chat de texto quanto a chamada de voz) exige que você possua pelo menos uma das Tags abaixo atribuída pelo Administrador do grupo:
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 my-4">
+                  {room.allowedTagIds.map((tid) => {
+                    const t = group.tags.find((x) => x.id === tid);
+                    if (!t) return null;
+                    return (
+                      <span key={tid} className={`text-xs px-3 py-1 rounded-full border font-semibold ${TAG_STYLES[t.color] ?? TAG_STYLES.rose}`}>
+                        🏷️ {t.name}
+                      </span>
+                    );
+                  })}
+                </div>
+                <button type="button" onClick={() => setModal("tags")} className={btnPrimary}>
+                  🏷️ Abrir Gerenciador de Tags (Admin)
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="flex-1 p-4 space-y-3 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
+                  {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
+                  {messages.map((msg) => (
+                    <div key={msg.id} className="flex items-start gap-2.5">
+                      {msg.senderId === "me" ? (
+                        <PawnBadge pawn={msg.pawn} nickCode={msg.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
+                      ) : (
+                        <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-sm shrink-0 mt-0.5">
+                          {msg.pawn}
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          {msg.senderId === "me" ? (
+                            <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-xs font-bold" />
+                          ) : (
+                            <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
+                          )}
+                          <span className="text-[10px] text-[var(--muted)] mono">{msg.time}</span>
+                        </div>
+                        <p className="text-sm text-zinc-200 break-words mt-0.5 leading-relaxed">
+                          <PowerText text={msg.text} usedPowers={msg.usedPowers} powers={powersQuery.data?.powers ?? []} />
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                <div className="p-3 border-t border-[var(--border)] bg-black/25 shrink-0">
+                  <div className="flex items-center gap-1.5 mb-2 flex-wrap">
+                    <span className="text-[11px] text-[var(--muted)] mr-1">Smilies:</span>
+                    {Object.entries(SMILIES).map(([code, emoji]) => (
+                      <button
+                        key={code}
+                        type="button"
+                        aria-label={`Inserir smilie ${code}`}
+                        onClick={() => {
+                          setChatText((t) => (t ? `${t} ${code} ` : `${code} `));
+                          chatInputRef.current?.focus();
+                        }}
+                        className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-xs"
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      aria-label="Abrir ou fechar o painel de powers do chat"
+                      aria-expanded={powerPaletteOpen}
+                      onClick={() => setPowerPaletteOpen((v) => !v)}
+                      className={`px-2 py-0.5 rounded text-xs font-semibold border ${powerPaletteOpen ? "bg-amber-500/25 text-amber-200 border-amber-500/40" : "bg-amber-500/10 text-amber-300 border-amber-500/30 hover:bg-amber-500/20"}`}
+                    >
+                      ⚡ Powers ({usablePowers.length})
+                    </button>
+                    <span className="text-[11px] text-[var(--muted)] ml-auto">Enter envia · Ctrl+M muta · Ctrl+Shift+S compartilha a tela</span>
+                  </div>
+                  {powerPaletteOpen && (
+                    <div className="mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 p-2.5 space-y-2.5" aria-label="Powers que você pode usar neste chat">
+                      {usablePowers.length === 0 ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-xs text-[var(--dim)]">Você ainda não tem powers para usar no chat. Compre na Loja de Powers e os códigos passam a funcionar aqui.</p>
+                          <button type="button" onClick={() => setView("sanctuary")} className={`${btnPrimary} text-xs`}>
+                            ⚡ Abrir Loja de Powers
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <p className="text-[11px] font-semibold text-[var(--dim)] mb-1.5">
+                              Seus powers — toque para inserir o código no chat{group.isSupreme ? " (Grupo Supremo: todos ativos)" : ""}:
+                            </p>
+                            <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto custom-scroll pr-1">
+                              {usablePowers.map((p, idx) => (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  aria-label={`Inserir código do power ${p.name} no chat`}
+                                  title={`(${p.id})`}
+                                  onClick={() => insertChatCode(`(${p.id})`)}
+                                  className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs"
+                                >
+                                  <span className={`text-sm ${POWER_ANIMS[p.id] ?? "pw-anim-bob"}`} style={{ animationDelay: `${(idx % 6) * 0.18}s` }}>{p.icon}</span>
+                                  <span>{p.name}</span>
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                aria-label="Inserir smilie powers no chat"
+                                title="(powers)"
+                                onClick={() => insertChatCode("(powers)")}
+                                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs"
+                              >
+                                <span className="pw-anim-twinkle text-sm">⭐</span>
+                                <span>Powers</span>
+                              </button>
+                            </div>
+                          </div>
+                          {ownedModifiers.length > 0 && (
+                            <div>
+                              <p className="text-[11px] font-semibold text-[var(--dim)] mb-1.5">Modificadores # — aplicados ao último smilie da mensagem:</p>
+                              <div className="flex flex-wrap gap-1.5">
+                                {ownedModifiers.map(([mod, pid]) => (
+                                  <button
+                                    key={mod}
+                                    type="button"
+                                    aria-label={`Aplicar modificador ${mod} do power ${pid} ao último smilie`}
+                                    onClick={() => applyChatModifier(mod)}
+                                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs mono"
+                                  >
+                                    #{mod} · {pid}
+                                  </button>
+                                ))}
+                                {(group.isSupreme || ownedPowerSet.has("light")) && (
+                                  <>
+                                    <button type="button" aria-label="Aplicar modificador clarear do power Light ao último smilie" onClick={() => applyChatModifier("---")} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs mono">#--- · light</button>
+                                    <button type="button" aria-label="Aplicar modificador escurecer do power Light ao último smilie" onClick={() => applyChatModifier("+++")} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs mono">#+++ · light</button>
+                                  </>
+                                )}
+                                {allPowersUnlocked && (
+                                  <button type="button" aria-label="Aplicar efeito AllPowers ao último smilie" onClick={() => applyChatModifier("allpowers")} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs mono">#allpowers 🚀</button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          {(group.isSupreme || ownedPowerSet.has("hat")) && (
+                            <div>
+                              <p className="text-[11px] font-semibold text-[var(--dim)] mb-1.5">Chapéus e peões (Hat):</p>
+                              <div className="flex flex-wrap gap-1.5">
+                                {["(hat#r)", "(hat#t)", "(hat#w)"].map((code) => (
+                                  <button key={code} type="button" aria-label={`Inserir código ${code} no chat`} onClick={() => insertChatCode(code)} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs mono">
+                                    {code}
+                                  </button>
+                                ))}
+                                {allPowersUnlocked && (
+                                  <button type="button" aria-label="Inserir código do chapéu Ovo Dourado no chat" onClick={() => insertChatCode("(hat#e)")} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs mono">
+                                    (hat#e) 🥚
+                                  </button>
+                                )}
+                                {hatFxPawns.slice(0, 10).map((p) => (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    aria-label={`Inserir peão ${p.name} com Hat no chat`}
+                                    onClick={() => insertChatCode(`(hat#h#${p.id})`)}
+                                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs mono"
+                                  >
+                                    (hat#h#{p.id})
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          <div>
+                            <p className="text-[11px] font-semibold text-[var(--dim)] mb-1.5">Combinações de smilies — estilo xat (o chapéu vai NA CABEÇA do smilie, o fundo vai ATRÁS):</p>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {SMILEY_COMBOS.map((combo) => {
+                                const inner = combo.code.replace(/^\(|\)$/g, "");
+                                const reqs = tokenRequirements(inner, new Set(catalogPowers.map((p) => p.id)));
+                                const missing = reqs.filter((r) => r !== "powers" && !group.isSupreme && !ownedPowerSet.has(r));
+                                return (
+                                  <div key={combo.code} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/5 border border-[var(--border)]">
+                                    <span className="shrink-0 w-10 flex justify-center">
+                                      <SmileyPreview code={combo.code} powers={catalogPowers} />
+                                    </span>
+                                    <span className="min-w-0 flex-1">
+                                      <span className="block mono text-[11px] truncate">{combo.code}</span>
+                                      <span className="block text-[10px] text-[var(--muted)] leading-tight">{combo.desc}</span>
+                                      {missing.length > 0 && (
+                                        <span className="block text-[10px] text-rose-300 leading-tight">
+                                          Falta: {missing.map((r) => catalogPowers.find((p) => p.id === r)?.name ?? r).join(", ")}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-label={`Inserir combinação ${combo.code} no chat`}
+                                      onClick={() => insertChatCode(combo.code)}
+                                      className="shrink-0 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-[11px] font-semibold"
+                                    >
+                                      Usar
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-[var(--muted)]">
+                            Os códigos só ganham efeito nas mensagens de quem possui o power — igual ao xat. Para colocar a combinação no seu nick, use o Estúdio de Nick no topo da Loja de Powers; para códigos de mensagem, monte no Laboratório e cole aqui.
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  )}
+                  <form
+                    onSubmit={(e: FormEvent) => {
+                      e.preventDefault();
+                      if (!chatText.trim()) {
+                        setChatError("Escreva uma mensagem antes de enviar.");
+                        return;
+                      }
+                      setChatError("");
+                      sendMessageMut.mutate();
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <input
+                      ref={chatInputRef}
+                      {...FIELDS.sendMessage.text}
+                      value={chatText}
+                      onChange={(e) => {
+                        setChatText(e.target.value);
+                        if (chatError) setChatError("");
+                      }}
+                      type="text"
+                      autoComplete="off"
+                      placeholder={`Enviar mensagem em ${room.name}…`}
+                      aria-label="Mensagem da sala"
+                      className="flex-1 bg-[#09090b]/70 border border-[var(--border)] focus:border-[var(--border-strong)] rounded-xl px-3.5 py-2.5 text-sm outline-none"
+                    />
+                    <button type="submit" className={btnPrimary} disabled={sendMessageMut.isPending}>
+                      Enviar
+                    </button>
+                  </form>
+                  {chatError && <p className="text-xs text-rose-300 mt-1.5">{chatError}</p>}
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* --- Right rail: members --- */}
+          {!stageExpanded && (
+            <aside className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 flex flex-col min-h-0" aria-label="Membros do grupo">
+              <div className="flex items-center justify-between shrink-0">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros & Tags ({group.members.length})</h3>
+              </div>
+              <p className="text-[11px] text-[var(--muted)] mt-1 shrink-0">● verde = na voz agora. Passe o mouse para Tags, PV ou Trade.</p>
+              <div className="space-y-2 overflow-y-auto custom-scroll pr-1 mt-3 min-h-0">
+                {[...group.members]
+                  .sort(
+                    (a, b) =>
+                      Number(roomParticipants.some((p) => p.displayName === b.name) || (b.isSelf && inThisRoomVoice)) -
+                      Number(roomParticipants.some((p) => p.displayName === a.name) || (a.isSelf && inThisRoomVoice)),
+                  )
+                  .map((m) => {
+                  const mMagic = m.isSelf ? profile.equippedMagic : m.magic;
+                  const inVoice = roomParticipants.some((p) => p.displayName === m.name) || (m.isSelf && inThisRoomVoice);
+                  return (
+                    <div key={m.id} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          {inVoice ? (
+                            <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" title="Online — na voz agora" />
+                          ) : (
+                            <span className="w-2 h-2 rounded-full bg-zinc-600 shrink-0" title="Offline" />
+                          )}
+                          {m.isSelf ? (
+                            <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
+                          ) : (
+                            <span className="text-sm">{m.pawn}</span>
+                          )}
+                          {m.isSelf ? (
+                            <StyledName name={m.name} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="text-xs font-bold truncate" />
+                          ) : (
+                            <span className={`text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{m.name}</span>
+                          )}
+                          {inVoice && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">🎙️ Voz</span>}
+                        </div>
+                        {m.isSelf && profile.statusText && <p className="text-[11px] text-[var(--dim)] italic truncate mt-0.5"><StyledStatus raw={profile.statusText} /></p>}
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {m.tagIds.length === 0 ? (
+                            <span className="text-[10px] text-[var(--muted)]">Sem tags</span>
+                          ) : (
+                            m.tagIds.map((tid) => {
+                              const t = group.tags.find((x) => x.id === tid);
+                              if (!t) return null;
+                              return (
+                                <span key={tid} className={`text-[10px] px-1.5 py-0.5 rounded border ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
+                                  {t.name}
+                                </span>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button type="button" onClick={() => setModal("tags")} title="Gerenciar Tags" aria-label={`Gerenciar tags de ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
+                          🏷️
+                        </button>
+                        {!m.isSelf && (
+                          <>
+                            <button type="button" onClick={() => setPvTarget(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
+                              💬
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTradeTarget(m);
+                                setModal("trade");
+                              }}
+                              title="Trade Seguro"
+                              aria-label={`Trade seguro com ${m.name}`}
+                              className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10"
+                            >
+                              🤝
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </aside>
+          )}
+        </main>
+      ) : (
+        <PowersStore
+          powers={powersQuery.data?.powers ?? []}
+          sources={powersQuery.data?.sources ?? []}
+          collections={state.collections}
+          ownedMagics={state.ownedMagics}
+          equippedMagic={profile.equippedMagic}
+          coins={profile.coins}
+          onBuy={(id) => buyMagicMut.mutate(id)}
+          onEquip={(id) => equipMagicMut.mutate(id)}
+          onBuyAll={() => buyAllMut.mutate()}
+          buyAllPending={buyAllMut.isPending}
+          onCreateSupreme={() => setModal("createGroup")}
+          notify={notify}
+          nickStudio={{
+            displayName: account.displayName,
+            pawn: state.groups[0]?.members.find((m) => m.isSelf)?.pawn ?? "👑",
+            savedNickCode: profile.nickCode,
+            savedStatus: profile.statusText,
+            savedPawnFx: profile.pawnFx,
+            savedAvatar: profile.avatarUrl,
+            onSave: (args) => updateNickMut.mutate(args),
+            saving: updateNickMut.isPending,
+          }}
+        />
+      )}
+
+      </div>
+
+      {/* ===== Private chat (PV) ===== */}
+      {pvTarget && (
+        <div className="fixed bottom-4 right-4 w-96 rounded-2xl bg-[var(--surface-2)] shadow-2xl z-40 overflow-hidden border border-[var(--border-strong)]">
+          <div className="px-3.5 py-2.5 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-emerald-400" />
+              <span className="text-xs font-bold">PV: {pvTarget.name}</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setTradeTarget(pvTarget);
+                  setModal("trade");
+                }}
+                className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30"
+              >
+                🤝 Trade
+              </button>
+              <button type="button" onClick={() => setPvTarget(null)} aria-label="Fechar chat privado" className="text-[var(--dim)] hover:text-white text-sm px-1">
+                ✕
+              </button>
+            </div>
+          </div>
+          <div className="p-3 h-56 overflow-y-auto custom-scroll space-y-2 text-xs bg-black/40">
+            {(pvQuery.data?.messages ?? []).length === 0 && (
+              <div>
+                <strong className="text-zinc-300">Sistema:</strong> <span className="text-[var(--dim)]">Conversa privada iniciada. As mensagens ficam salvas no servidor.</span>
+              </div>
+            )}
+            {(pvQuery.data?.messages ?? []).map((m) => (
+              <div key={m.id}>
+                {m.fromSelf ? (
+                  <StyledName name="Você" nickCode={profile.nickCode} fallbackClass="text-zinc-300 font-bold" />
+                ) : (
+                  <strong className="text-zinc-300">{pvTarget.name}</strong>
+                )}
+                <strong className="text-zinc-300">:</strong>{" "}
+                <span className="text-zinc-400">
+                  <PowerText text={m.text} usedPowers={m.usedPowers} powers={powersQuery.data?.powers ?? []} />
+                </span>{" "}
+                <span className="text-[10px] text-[var(--muted)] mono">{m.time}</span>
+              </div>
+            ))}
+          </div>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!pvText.trim()) {
+                setPvError("Escreva uma mensagem privada antes de enviar.");
+                return;
+              }
+              setPvError("");
+              sendPvMut.mutate();
+            }}
+            className="p-2 border-t border-[var(--border)] flex gap-1.5 bg-[var(--surface)]"
+          >
+            <input
+              {...FIELDS.sendPv.text}
+              value={pvText}
+              onChange={(e) => {
+                setPvText(e.target.value);
+                if (pvError) setPvError("");
+              }}
+              type="text"
+              placeholder="Mensagem privada…"
+              aria-label="Mensagem privada"
+              className="flex-1 bg-black/50 border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
+            />
+            <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`}>
+              Enviar
+            </button>
+          </form>
+          {pvError && <p className="text-xs text-rose-300 px-3 py-1.5 bg-[var(--surface)]">{pvError}</p>}
+        </div>
+      )}
+
+      {/* ===== Modals ===== */}
+      {modal === "createGroup" && (
+        <Modal title="Criar Novo Grupo Privado" onClose={() => setModal(null)}>
+          <CreateGroupForm
+            onCancel={() => setModal(null)}
+            onSubmit={(args) => createGroupMut.mutate(args)}
+          />
+        </Modal>
+      )}
+
+      {modal === "invite" && (
+        <Modal title="🔑 Entrar em Grupo Privado" onClose={() => setModal(null)}>
+          <InviteForm
+            key={invitePrefill}
+            prefill={invitePrefill}
+            onCancel={() => setModal(null)}
+            onSubmit={(code) => joinInviteMut.mutate(code)}
+          />
+        </Modal>
+      )}
+
+      {modal === "room" && (
+        <Modal title={editingRoomId ? "Editar Sala (Texto + Voz)" : "Criar Nova Sala (Texto + Voz)"} onClose={() => setModal(null)}>
+          <RoomForm
+            key={editingRoomId ?? "new"}
+            group={group}
+            room={editingRoomId ? group.rooms.find((r) => r.id === editingRoomId) ?? null : null}
+            canDelete={group.rooms.length > 1}
+            onCancel={() => setModal(null)}
+            onSave={(args) => saveRoomMut.mutate(args)}
+            onDelete={() => deleteRoomMut.mutate()}
+          />
+        </Modal>
+      )}
+
+      {modal === "tags" && (
+        <Modal title="🏷️ Gerenciador de Tags & Acessos (Admin)" onClose={() => setModal(null)} wide>
+          <p className="text-xs text-[var(--dim)] -mt-2">Crie Tags e atribua aos membros para liberar acesso às salas restritas.</p>
+          <TagManager
+            group={group}
+            onCreate={(args) => createTagMut.mutate(args)}
+            onToggle={(memberId, tagId) => toggleTagMut.mutate({ memberId, tagId })}
+          />
+        </Modal>
+      )}
+
+      {modal === "trade" && tradeTarget && (
+        <Modal title={`🤝 Trade Seguro com ${tradeTarget.name}`} onClose={() => setModal(null)}>
+          <TradeForm
+            key={tradeTarget.id}
+            coins={profile.coins}
+            trades={tradesQuery.data?.trades ?? []}
+            onCancel={() => setModal(null)}
+            onConfirm={(coinsOffered) => tradeMut.mutate(coinsOffered)}
+          />
+        </Modal>
+      )}
+
+      {modal === "account" && (
+        <Modal title="👤 Minha Conta" onClose={() => setModal(null)}>
+          <AccountPanel
+            account={account}
+            token={sessionToken}
+            onLogout={() => logoutMut.mutate()}
+            notify={notify}
+          />
+        </Modal>
+      )}
+
+      {/* ===== Toasts ===== */}
+      <div className="fixed bottom-4 left-4 z-50 space-y-2 pointer-events-none" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className="px-3.5 py-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] text-xs shadow-xl max-w-sm">
+            {t.msg}
+          </div>
+        ))}
+      </div>
+    </div>
+    </ZoomContext.Provider>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Powers store + combination lab (xat-style powers, wiki combination rules)
+// ---------------------------------------------------------------------------
+type PowerItem = ApiResponse<typeof api, "getPowersCatalog">["powers"][number];
+type PowerSource = ApiResponse<typeof api, "getPowersCatalog">["sources"][number];
+type CollectionProgress = State["collections"][number];
+
+const HAT_BASE = ["a", "b", "e", "f", "g", "p", "r", "t", "u", "w", "x"];
+const SUPERFX_PAWNS = ["ballfx", "bitefx", "bubble", "clock", "coinfx", "energyfx", "firefx", "game21", "glitterfx", "illusion2", "magicfx", "phasefx1", "portalfx", "slimefx", "sparklefx", "starfall", "starman", "ufoscan"];
+const EVERY_COLORS: { label: string; prefix: string }[] = [
+  { label: "Verde", prefix: "Eh" },
+  { label: "Rosa", prefix: "Ek" },
+  { label: "Azul", prefix: "Eb" },
+  { label: "Roxo", prefix: "Ep" },
+  { label: "Dourado", prefix: "Eg" },
+  { label: "Rubi", prefix: "Er" },
+  { label: "Céu", prefix: "Ev" },
+];
+const SMILEY_MODS: { code: string; label: string; needs: string }[] = [
+  { code: "r", label: "Vermelho (#r)", needs: "red" },
+  { code: "g", label: "Verde (#g)", needs: "green" },
+  { code: "b", label: "Azul (#b)", needs: "blue" },
+  { code: "s", label: "Quadrado (#s)", needs: "square" },
+  { code: "h", label: "Coração (#h)", needs: "heart" },
+  { code: "m", label: "Espelhar (#m)", needs: "mirror" },
+  { code: "i", label: "Inverter (#i)", needs: "invert" },
+  { code: "f", label: "Fade (#f)", needs: "fade" },
+  { code: "d", label: "Diamante (#d)", needs: "diamond" },
+  { code: "o", label: "Octograma (#o)", needs: "octogram" },
+  { code: "y", label: "Ciclo arco-íris (#y)", needs: "cycle" },
+  { code: "x", label: "Hexágono (#x)", needs: "hexagon" },
+  { code: "c", label: "Transparente (#c)", needs: "clear" },
+];
+
+function CodeBox({ code, notify }: { code: string; notify: (m: string) => void }) {
+  return (
+    <div className="flex items-center gap-2">
+      <code className="mono flex-1 text-xs bg-black/50 border border-[var(--border)] rounded-lg px-3 py-2 break-all">{code}</code>
+      <button
+        type="button"
+        onClick={() => {
+          void navigator.clipboard?.writeText(code).catch(() => undefined);
+          notify(`Código copiado: ${code}`);
+        }}
+        className={btnGhost}
+        aria-label={`Copiar código ${code}`}
+      >
+        Copiar
+      </button>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Estúdio de Nick: no xat a combinação vai DENTRO do nome —
+// "Nick (glow#0#grad#...#r90#o1) (hat#Ekr)" — e aparece em toda conversa.
+// Aqui o usuário monta com seletores de cor, vê a prévia ao vivo igual ao
+// chat, salva no perfil e o estilo vale no chat, na lista de membros e no PV.
+// O peão (bonequinho) ganha os efeitos Purple/Pink/Blueman/Gold/AllPowers/
+// EveryPower, e a foto pode ser GIF animado com o power Animate.
+// ---------------------------------------------------------------------------
+type NickBuilderState = {
+  glowOn: boolean;
+  glowHex: string;
+  mode: "solid" | "grad" | "flag" | "jewel";
+  solidHex: string;
+  gradHexes: string[];
+  angle: number;
+  wave: string;
+  speed: string;
+  flagCode: string;
+  jewelHexes: string[];
+  hatKind: "none" | "base" | "hats" | "egg" | "every";
+  hatBase: string;
+  hatHex: string;
+  hatPawn: string;
+  everyPrefix: string;
+};
+
+const NICK_DEFAULTS: NickBuilderState = {
+  glowOn: false, glowHex: "#b45f04", mode: "grad", solidHex: "#ffd65a",
+  gradHexes: ["#ff0000", "#ff9900", "#ffee00", "#33cc33", "#3399ff", "#9933ff"],
+  angle: 90, wave: "#o1", speed: "#f3",
+  flagCode: "br", jewelHexes: ["#81b3c2"],
+  hatKind: "none", hatBase: "r", hatHex: "", hatPawn: "", everyPrefix: "Eh",
+};
+
+const FLAG_OPTIONS: { code: string; label: string }[] = [
+  { code: "br", label: "Brasil (br)" },
+  { code: "gb", label: "Reino Unido (gb)" },
+  { code: "us", label: "EUA (us)" },
+  { code: "au", label: "Austrália (au)" },
+  { code: "so", label: "Somália (so)" },
+  { code: "lc", label: "Santa Lúcia (lc)" },
+  { code: "pt", label: "Portugal (pt)" },
+  { code: "es", label: "Espanha (es)" },
+  { code: "fr", label: "França (fr)" },
+  { code: "de", label: "Alemanha (de)" },
+  { code: "it", label: "Itália (it)" },
+  { code: "ar", label: "Argentina (ar)" },
+  { code: "mx", label: "México (mx)" },
+  { code: "nfl", label: "NFL (nfl)" },
+  { code: "x", label: "X (x)" },
+];
+
+const NICK_PRESETS: { name: string; emoji: string; desc: string; state: Partial<NickBuilderState> }[] = [
+  { name: "Arco-íris em Onda", emoji: "🌈", desc: "Namegrad + Namewave", state: { mode: "grad", gradHexes: ["#ff0000", "#ff9900", "#ffee00", "#33cc33", "#3399ff", "#9933ff"], angle: 90, wave: "#o1", speed: "#f3", glowOn: false } },
+  { name: "Ouro Real", emoji: "👑", desc: "Gradiente dourado + coroa", state: { mode: "grad", gradHexes: ["#fff1df", "#f9d788", "#ffd65a", "#b45f04"], angle: 90, wave: "", speed: "", glowOn: true, glowHex: "#b45f04", hatKind: "hats", hatBase: "C" } },
+  { name: "Neon Cyber", emoji: "💠", desc: "Ciano e roxo em onda rápida", state: { mode: "grad", gradHexes: ["#00f3ff", "#199aaf", "#7b2ff7"], angle: 75, wave: "#o2", speed: "", glowOn: true, glowHex: "#00ffff" } },
+  { name: "Rubi Carmesim", emoji: "🔥", desc: "Vermelho intenso com brilho", state: { mode: "grad", gradHexes: ["#ff4b4b", "#ff9999", "#8b0000"], angle: 50, wave: "", speed: "", glowOn: true, glowHex: "#8b0000" } },
+  { name: "Gelo Azul", emoji: "❄️", desc: "Azul e branco deslizando", state: { mode: "grad", gradHexes: ["#0080ff", "#fefefe", "#0080ff"], angle: 90, wave: "#o1", speed: "", glowOn: true, glowHex: "#045fb4" } },
+  { name: "Rosa Choque", emoji: "🌸", desc: "Rosa vibrante em onda veloz", state: { mode: "grad", gradHexes: ["#d791bf", "#e7bdd8", "#ff1c8e"], angle: 20, wave: "#o3", speed: "#f1", glowOn: true, glowHex: "#ff1c8e" } },
+  { name: "Galáxia Roxa", emoji: "🟣", desc: "Roxo espacial com brilho", state: { mode: "grad", gradHexes: ["#7464ad", "#589ac9", "#00ffe7"], angle: 45, wave: "#o2", speed: "", glowOn: true, glowHex: "#3b005c" } },
+  { name: "Ovo Dourado", emoji: "🥚", desc: "AllPowers: (hat#e) + nome ouro", state: { mode: "solid", solidHex: "#ffd700", glowOn: true, glowHex: "#000001", hatKind: "egg" } },
+  { name: "Slime FX", emoji: "🟢", desc: "Peão Superfx (hat#x#slimefx)", state: { mode: "solid", solidHex: "#7cfc00", glowOn: true, glowHex: "#006400", hatKind: "base", hatBase: "x", hatPawn: "slimefx" } },
+  { name: "Esmeralda EveryPower", emoji: "💚", desc: "Peão esmeralda (hat#Ehh)", state: { mode: "solid", solidHex: "#00ff7f", glowOn: true, glowHex: "#006400", hatKind: "every", everyPrefix: "Eh", hatBase: "h" } },
+  { name: "Dourado Real (xat)", emoji: "🏆", desc: "Exemplo real: (glow#000001#grad#b45f04#fefeb4#fefeb4#r90#o2)", state: { mode: "grad", gradHexes: ["#b45f04", "#fefeb4", "#fefeb4"], angle: 90, wave: "#o2", speed: "", glowOn: true, glowHex: "#000001" } },
+  { name: "Bandeira do Brasil", emoji: "🇧🇷", desc: "Nameflag: (glow#010101#flag#br#d#g2) — exemplo real da wiki", state: { mode: "flag", flagCode: "br", glowOn: true, glowHex: "#010101" } },
+  { name: "Gema Jewel Azul", emoji: "💎", desc: "Ruby/Jewel real: (glow#0#jewel#81B3C2#r145) — nick da Marilia no xat", state: { mode: "jewel", jewelHexes: ["#81b3c2"], glowOn: false } },
+  { name: "Gema Branca", emoji: "🤍", desc: "Ruby/Jewel: (glow#0#jewel#ffffff) gema branca girando", state: { mode: "jewel", jewelHexes: ["#ffffff"], glowOn: false } },
+];
+
+function toHexColor(c: string | null): string {
+  if (!c) return "#ffffff";
+  if (c.startsWith("#")) return c;
+  const m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(c);
+  if (!m) return "#ffffff";
+  return `#${[m[1], m[2], m[3]].map((v) => Number(v ?? 0).toString(16).padStart(2, "0")).join("")}`;
+}
+
+function builderFromCode(code: string | null): NickBuilderState {
+  const b: NickBuilderState = { ...NICK_DEFAULTS, gradHexes: [...NICK_DEFAULTS.gradHexes] };
+  if (!code) return b;
+  // A saved code is authoritative: wave/speed start empty and are only set
+  // by what the code itself carries (no silent #f3 added on re-save).
+  b.wave = "";
+  b.speed = "";
+  for (const match of code.matchAll(/\((glow|hat)(#[^()]*)?\)/gi)) {
+    const base = (match[1] ?? "").toLowerCase();
+    const parts = `${base}${match[2] ?? ""}`.split("#").map((s) => s.trim());
+    if (base === "glow") {
+      const glowSeg = parts[1] ?? "";
+      if (glowSeg && glowSeg !== "0") { b.glowOn = true; b.glowHex = toHexColor(resolveXatColor(glowSeg)); }
+      const second = (parts[2] ?? "").toLowerCase();
+      if (second === "flag") {
+        const third = (parts[3] ?? "").toLowerCase();
+        if (third === "jewel") {
+          b.mode = "jewel";
+          const colors: string[] = [];
+          for (const seg of parts.slice(4)) {
+            const c = resolveXatColor(seg);
+            if (c) colors.push(toHexColor(c));
+          }
+          if (colors.length > 0) b.jewelHexes = colors.slice(0, 3);
+        } else {
+          b.mode = "flag";
+          b.flagCode = third || "br";
+        }
+      } else if (second === "jewel") {
+        b.mode = "jewel";
+        const colors: string[] = [];
+        for (const seg of parts.slice(3)) {
+          const s = seg.trim().toLowerCase();
+          if (/^[refducg][0-9]*$/.test(s)) continue;
+          const c = resolveXatColor(s);
+          if (c) colors.push(toHexColor(c));
+        }
+        if (colors.length > 0) b.jewelHexes = colors.slice(0, 3);
+      } else if (second === "grad") {
+        b.mode = "grad";
+        const colors: string[] = [];
+        for (const seg of parts.slice(3)) {
+          const s = seg.trim().toLowerCase();
+          const rot = /^r(-?\d+)$/.exec(s);
+          if (rot) { b.angle = Number(rot[1]); continue; }
+          if (/^o[0-3]$/.test(s)) { b.wave = `#${s}`; continue; }
+          if (/^f[134]$/.test(s)) { b.speed = `#${s}`; continue; }
+          if (/^s\d+$/.test(s)) continue;
+          const c = resolveXatColor(s);
+          if (c) colors.push(toHexColor(c));
+        }
+        if (colors.length > 0) b.gradHexes = colors.slice(0, 6);
+      } else if (second) {
+        b.mode = "solid";
+        b.solidHex = toHexColor(resolveXatColor(second));
+      }
+    } else {
+      const segs = parts.slice(1);
+      const first = segs[0] ?? "";
+      if (first.toLowerCase() === "e") b.hatKind = "egg";
+      else if (first.length === 3 && /^e/i.test(first)) { b.hatKind = "every"; b.everyPrefix = first.slice(0, 2); b.hatBase = first.slice(2) || "h"; }
+      else if (/^[SCPWHOGFJ]$/.test(first)) { b.hatKind = "hats"; b.hatBase = first; }
+      else if (first) { b.hatKind = "base"; b.hatBase = first; }
+      for (const seg of segs.slice(1)) {
+        const s = seg.trim();
+        if (/^[0-9a-f]{6}$/i.test(s)) b.hatHex = `#${s.toLowerCase()}`;
+        else if (s) b.hatPawn = s.toLowerCase();
+      }
+    }
+  }
+  return b;
+}
+
+function buildNickCode(b: NickBuilderState): string {
+  const noHash = (h: string) => h.replace(/^#/, "").toLowerCase();
+  const glowSeg = b.glowOn ? noHash(b.glowHex) : "0";
+  const glowCode = b.mode === "grad"
+    ? `(glow#${glowSeg}#grad${b.gradHexes.map((h) => `#${noHash(h)}`).join("")}#r${b.angle}${b.wave}${b.speed})`
+    : b.mode === "flag"
+      ? `(glow#${glowSeg}#flag#${b.flagCode})`
+      : b.mode === "jewel"
+        ? `(glow#${glowSeg}#jewel${b.jewelHexes.map((h) => `#${noHash(h)}`).join("")})`
+        : `(glow#${glowSeg}#${noHash(b.solidHex)})`;
+  let hatCode = "";
+  if (b.hatKind === "egg") hatCode = "(hat#e)";
+  else if (b.hatKind === "every") hatCode = b.hatPawn ? `(hat#${b.everyPrefix}h#${b.hatPawn})` : `(hat#${b.everyPrefix}${b.hatBase})`;
+  else if (b.hatKind === "base" || b.hatKind === "hats") {
+    hatCode = b.hatPawn
+      ? `(hat#${b.hatBase}#${b.hatPawn})`
+      : `(hat#${b.hatBase}${b.hatHex ? `#${noHash(b.hatHex)}` : ""})`;
+  }
+  return [glowCode, hatCode].filter(Boolean).join(" ");
+}
+
+const PAWN_FX_OPTIONS: { id: string; label: string; emoji: string; reqLabel: string }[] = [
+  { id: "none", label: "Padrão", emoji: "⚪", reqLabel: "" },
+  { id: "purple", label: "Purple", emoji: "🟣", reqLabel: "power Purple" },
+  { id: "pink", label: "Pink", emoji: "🌸", reqLabel: "power Pink" },
+  { id: "blueman", label: "Blueman", emoji: "🔵", reqLabel: "power Blueman" },
+  { id: "gold", label: "Gold", emoji: "🥇", reqLabel: "power Gold" },
+  { id: "allpowers", label: "AllPowers", emoji: "🚀", reqLabel: "conjunto AllPowers" },
+  { id: "everypower", label: "EveryPower", emoji: "💚", reqLabel: "conjunto EveryPower" },
+];
+
+function NickStudio({
+  displayName,
+  pawn,
+  powers,
+  collections,
+  ownedMagics,
+  savedNickCode,
+  savedStatus,
+  savedPawnFx,
+  savedAvatar,
+  onSave,
+  saving,
+  notify,
+}: {
+  displayName: string;
+  pawn: string;
+  powers: PowerItem[];
+  collections: CollectionProgress[];
+  ownedMagics: string[];
+  savedNickCode: string | null;
+  savedStatus: string | null;
+  savedPawnFx: string | null;
+  savedAvatar: string | null;
+  onSave: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => void;
+  saving: boolean;
+  notify: (m: string) => void;
+}) {
+  const [b, setB] = useState<NickBuilderState>(() => builderFromCode(savedNickCode));
+  const savedStatusParts = parseStatus(savedStatus);
+  const [status, setStatus] = useState(savedStatusParts.text);
+  const [statusGlowOn, setStatusGlowOn] = useState(!!savedStatusParts.glow);
+  const [statusGlowHex, setStatusGlowHex] = useState(() => toHexColor(savedStatusParts.glow));
+  const [statusColorOn, setStatusColorOn] = useState(!!savedStatusParts.color);
+  const [statusColorHex, setStatusColorHex] = useState(() => toHexColor(savedStatusParts.color ?? "#ffffff"));
+  const [statusFx, setStatusFx] = useState(savedStatusParts.fx);
+  // Status final na sintaxe do xat: TEXTO#GLOW#COR + #fx:efeito (Statusfx).
+  const composedStatus = (() => {
+    const base = status.trim();
+    if (!base) return "";
+    let out = base;
+    if (statusGlowOn || statusColorOn) out += `#${statusGlowOn ? statusGlowHex.replace(/^#/, "").toLowerCase() : "0"}`;
+    if (statusColorOn) out += `#${statusColorHex.replace(/^#/, "").toLowerCase()}`;
+    if (statusFx) out += `#fx:${statusFx}`;
+    return out;
+  })();
+  const [pawnFx, setPawnFx] = useState(savedPawnFx ?? "none");
+  const [avatar, setAvatar] = useState(savedAvatar ?? "");
+  const [avatarError, setAvatarError] = useState("");
+  const patch = (p: Partial<NickBuilderState>) => setB((cur) => ({ ...cur, ...p }));
+
+  const code = buildNickCode(b);
+  const ownedSet = new Set(ownedMagics);
+  const collUnlocked = (id: string) => collections.find((c) => c.id === id)?.unlocked ?? false;
+  const powerName = (id: string) => powers.find((p) => p.id === id)?.name ?? id;
+
+  // Requirements of the current combination (mirror of the server rules).
+  const reqs = new Set<string>();
+  reqs.add("nameglow");
+  reqs.add("namecolor");
+  if (b.mode === "grad") reqs.add("namegrad");
+  if (b.mode === "flag") reqs.add("nameflag");
+  if (b.mode === "jewel") reqs.add("ruby");
+  if (b.wave || b.speed) reqs.add("namewave");
+  if (b.hatKind === "base") reqs.add("hat");
+  if (b.hatKind === "hats") { reqs.add("hat"); reqs.add("hats"); }
+  if (b.hatPawn && ownedSet.has(b.hatPawn)) reqs.add(b.hatPawn);
+  if (status.trim()) reqs.add("status");
+  if (status.trim() && statusGlowOn) reqs.add("statusglow");
+  if (status.trim() && statusColorOn) { reqs.add("statusglow"); reqs.add("statuscolor"); }
+  if (status.trim() && statusFx) reqs.add("statusfx");
+  const collReqs: string[] = [];
+  if (b.hatKind === "egg") collReqs.push("allpowers");
+  if (b.hatKind === "every") collReqs.push("everypower");
+  if (pawnFx === "allpowers") collReqs.push("allpowers");
+  if (pawnFx === "everypower") collReqs.push("everypower");
+  const pawnPowerReq = pawnFx === "purple" ? "purple" : pawnFx === "pink" ? "pink" : pawnFx === "blueman" ? "blueman" : pawnFx === "gold" ? "goldpawn" : null;
+  if (pawnPowerReq) reqs.add(pawnPowerReq);
+  const avatarIsGif = /^data:image\/gif/i.test(avatar) || /\.gif(\?.*)?$/i.test(avatar);
+  if (avatarIsGif) reqs.add("animate");
+  const missing = [...reqs].filter((r) => !ownedSet.has(r)).map(powerName);
+  for (const c of collReqs) if (!collUnlocked(c)) missing.push(c === "allpowers" ? "AllPowers (conjunto)" : "EveryPower (conjunto)");
+  const canSave = missing.length === 0;
+
+  const onAvatarFile = (file: File | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) { setAvatarError("Escolha um arquivo de imagem (foto ou GIF)."); return; }
+    if (file.size > 350 * 1024) { setAvatarError("Imagem muito grande: use uma foto ou GIF de até 350 KB."); return; }
+    const reader = new FileReader();
+    reader.onload = () => { setAvatar(typeof reader.result === "string" ? reader.result : ""); setAvatarError(""); };
+    reader.onerror = () => setAvatarError("Não consegui ler esse arquivo.");
+    reader.readAsDataURL(file);
+  };
+
+  const previewStyle = nickCss(parseNickCode(code));
+
+  return (
+    <section className="relative overflow-hidden bg-[var(--surface)] border border-amber-500/25 rounded-2xl" aria-label="Estúdio de Nick estilo xat">
+      <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-rose-500 via-amber-400 to-sky-500" aria-hidden="true" />
+      <div className="p-5 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-bold">🎨 Estúdio de Nick <span className="text-sm font-semibold text-amber-300">estilo xat</span></h2>
+            <p className="text-sm text-[var(--dim)] mt-1 max-w-2xl">
+              No xat, a combinação vai <strong className="text-zinc-100">dentro do seu nome</strong> e aparece em toda conversa: brilho, cor, gradiente em onda, bandeira, gema, chapéu no peão e status.
+              Monte a sua aqui, veja a prévia ao vivo e salve — vale no chat, na lista de membros da direita e no PV.
+              <span className="block mt-1">Correção do xat: o Nameglow <strong className="text-zinc-100">não tem smilie de chat</strong> — o efeito de verdade é o código (glow) dentro do nome, não uma carinha na mensagem.</span>
+            </p>
+          </div>
+          {savedNickCode ? (
+            <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">✓ Nick personalizado ativo</span>
+          ) : (
+            <span className="text-[11px] px-2.5 py-1 rounded-full bg-white/5 text-[var(--dim)] border border-[var(--border)] font-bold">Você ainda não salvou um nick</span>
+          )}
+        </div>
+
+        {/* Live preview: simula a sua linha no chat e na lista de membros */}
+        <div className="grid md:grid-cols-2 gap-3">
+          <div className="rounded-xl bg-black/45 border border-[var(--border)] p-4">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] mb-3">Prévia — você no chat</p>
+            <div className="flex items-start gap-3">
+              <PawnBadge pawn={pawn} nickCode={code} pawnFx={pawnFx === "none" ? null : pawnFx} avatarUrl={avatar || null} big />
+              <div className="min-w-0">
+                <span className={`text-lg font-bold ${previewStyle.className}`} style={previewStyle.style}>{displayName}</span>
+                {status.trim() && <p className="text-xs text-[var(--dim)] italic"><StyledStatus raw={composedStatus} /></p>}
+                <p className="text-sm text-zinc-300 mt-1.5">Olha essa combinação! <PowerText text="(smile#r) (hat#h#slimefx)" usedPowers={["smile", "red", "hat", "slimefx"]} powers={powers} /></p>
+              </div>
+            </div>
+          </div>
+          <div className="rounded-xl bg-black/45 border border-[var(--border)] p-4">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] mb-3">Prévia — lista de membros (lado direito)</p>
+            <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+              <PawnBadge pawn={pawn} nickCode={code} pawnFx={pawnFx === "none" ? null : pawnFx} avatarUrl={avatar || null} />
+              <div className="min-w-0">
+                <span className={`text-sm font-bold ${previewStyle.className}`} style={previewStyle.style}>{displayName}</span>
+                {status.trim() ? <p className="text-[11px] text-[var(--dim)] truncate"><StyledStatus raw={composedStatus} /></p> : <p className="text-[11px] text-[var(--muted)]">Sem status</p>}
+              </div>
+              {pawnFx !== "none" && <span className="ml-auto text-[10px] px-2 py-0.5 rounded-full bg-white/5 border border-[var(--border)] font-bold">{PAWN_FX_OPTIONS.find((o) => o.id === pawnFx)?.label}</span>}
+            </div>
+            <p className="text-[11px] text-[var(--muted)] mt-3 leading-relaxed">O bonequinho mostra o chapéu do Hat, a gema do EveryPower e o efeito de peão escolhido (Purple, AllPowers…). Com foto, ela substitui o emoji do peão.</p>
+          </div>
+        </div>
+
+        {/* Presets */}
+        <div>
+          <p className="text-xs font-bold text-[var(--dim)] mb-2">⚡ Combinações prontas — toque para carregar na prévia:</p>
+          <div className="flex gap-2 overflow-x-auto custom-scroll pb-1">
+            {NICK_PRESETS.map((p) => (
+              <button
+                key={p.name}
+                type="button"
+                onClick={() => { patch(p.state); notify(`Combinação "${p.name}" carregada na prévia.`); }}
+                className="shrink-0 w-40 text-left p-3 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] hover:border-amber-400/50 transition-colors"
+                aria-label={`Carregar combinação pronta ${p.name}`}
+              >
+                <span className="power-icon-anim text-xl">{p.emoji}</span>
+                <span className="block text-xs font-bold mt-1.5">{p.name}</span>
+                <span className="block text-[10px] text-[var(--muted)] mt-0.5">{p.desc}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid md:grid-cols-2 gap-4">
+          {/* Name builder */}
+          <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+            <h3 className="font-bold text-sm">✨ Nome — Nameglow · Namecolor · Namegrad · Namewave · Nameflag · Jewel</h3>
+            <div className="flex items-center gap-3 flex-wrap">
+              <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
+                <input type="checkbox" checked={b.glowOn} onChange={(e) => patch({ glowOn: e.target.checked })} aria-label="Ativar brilho Nameglow" />
+                Brilho (Nameglow)
+              </label>
+              <input type="color" value={b.glowHex} onChange={(e) => patch({ glowHex: e.target.value, glowOn: true })} aria-label="Cor do brilho do nome" className="w-10 h-8 rounded cursor-pointer bg-transparent" />
+              <div className="flex rounded-lg overflow-hidden border border-[var(--border)] flex-wrap" role="group" aria-label="Tipo de cor do nome">
+                <button type="button" aria-pressed={b.mode === "solid"} onClick={() => patch({ mode: "solid" })} className={`px-3 py-1.5 text-xs font-bold ${b.mode === "solid" ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-black/30 text-[var(--dim)]"}`}>Cor sólida</button>
+                <button type="button" aria-pressed={b.mode === "grad"} onClick={() => patch({ mode: "grad" })} className={`px-3 py-1.5 text-xs font-bold ${b.mode === "grad" ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-black/30 text-[var(--dim)]"}`}>Gradiente</button>
+                <button type="button" aria-pressed={b.mode === "flag"} onClick={() => patch({ mode: "flag" })} className={`px-3 py-1.5 text-xs font-bold ${b.mode === "flag" ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-black/30 text-[var(--dim)]"}`}>🏳️ Bandeira</button>
+                <button type="button" aria-pressed={b.mode === "jewel"} onClick={() => patch({ mode: "jewel" })} className={`px-3 py-1.5 text-xs font-bold ${b.mode === "jewel" ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-black/30 text-[var(--dim)]"}`}>💎 Gema</button>
+              </div>
+              {b.mode === "solid" && (
+                <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
+                  Cor do nome
+                  <input type="color" value={b.solidHex} onChange={(e) => patch({ solidHex: e.target.value })} aria-label="Cor sólida do nome" className="w-10 h-8 rounded cursor-pointer bg-transparent" />
+                </label>
+              )}
+            </div>
+            {b.mode === "grad" && (
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs text-[var(--dim)]">Cores do gradiente:</span>
+                  {b.gradHexes.map((h, i) => (
+                    <span key={i} className="relative inline-flex">
+                      <input type="color" value={h} onChange={(e) => patch({ gradHexes: b.gradHexes.map((x, j) => (j === i ? e.target.value : x)) })} aria-label={`Cor ${i + 1} do gradiente`} className="w-9 h-8 rounded cursor-pointer bg-transparent" />
+                      {b.gradHexes.length > 2 && (
+                        <button type="button" onClick={() => patch({ gradHexes: b.gradHexes.filter((_, j) => j !== i) })} aria-label={`Remover cor ${i + 1} do gradiente`} className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-500 text-white text-[9px] leading-none">✕</button>
+                      )}
+                    </span>
+                  ))}
+                  {b.gradHexes.length < 6 && (
+                    <button type="button" onClick={() => patch({ gradHexes: [...b.gradHexes, "#ffffff"] })} className="px-2 py-1 rounded-lg bg-white/5 border border-[var(--border)] text-xs" aria-label="Adicionar cor ao gradiente">+ cor</button>
+                  )}
+                </div>
+                <div className="h-3 rounded-full border border-[var(--border)]" style={{ backgroundImage: `linear-gradient(${b.angle}deg, ${b.gradHexes.join(", ")})` }} aria-hidden="true" />
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="text-xs text-[var(--dim)] space-y-1">
+                    <span>Giro: {b.angle}°</span>
+                    <input type="range" min={0} max={180} step={5} value={b.angle} onChange={(e) => patch({ angle: Number(e.target.value) })} aria-label="Ângulo do gradiente" className="w-full" />
+                  </label>
+                  <label className="text-xs text-[var(--dim)] space-y-1">
+                    <span>Onda (Namewave)</span>
+                    <select value={b.wave} onChange={(e) => patch({ wave: e.target.value })} aria-label="Movimento Namewave" className={inputCls}>
+                      <option value="">Sem onda</option>
+                      <option value="#o1">Onda #o1</option>
+                      <option value="#o2">Onda #o2</option>
+                      <option value="#o3">Onda #o3</option>
+                      <option value="#o0">Sólido #o0</option>
+                    </select>
+                  </label>
+                  <label className="text-xs text-[var(--dim)] space-y-1">
+                    <span>Velocidade</span>
+                    <select value={b.speed} onChange={(e) => patch({ speed: e.target.value })} aria-label="Velocidade Namewave" className={inputCls}>
+                      <option value="">Padrão</option>
+                      <option value="#f1">#f1 rápida</option>
+                      <option value="#f3">#f3 média</option>
+                      <option value="#f4">#f4 lenta</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            )}
+            {b.mode === "flag" && (
+              <div className="space-y-2">
+                <label className="text-xs text-[var(--dim)] space-y-1 block">
+                  <span>🏳️ Nameflag — a bandeira vira a textura do nome e desliza/gira (power Nameflag, épico)</span>
+                  <select value={b.flagCode} onChange={(e) => patch({ flagCode: e.target.value })} aria-label="País da bandeira do nome" className={inputCls}>
+                    {FLAG_OPTIONS.map((f) => <option key={f.code} value={f.code}>{f.label}</option>)}
+                  </select>
+                </label>
+                <p className="text-[11px] text-[var(--muted)]">Código gerado: (glow#…#flag#{b.flagCode}) — igual ao xat: (glow#010101#flag#br#d#g2).</p>
+              </div>
+            )}
+            {b.mode === "jewel" && (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs text-[var(--dim)]">💎 Ruby/Jewel — cor(es) da gema facetada que gira e brilha nas letras:</span>
+                  {b.jewelHexes.map((h, i) => (
+                    <span key={i} className="relative inline-flex">
+                      <input type="color" value={h} onChange={(e) => patch({ jewelHexes: b.jewelHexes.map((x, j) => (j === i ? e.target.value : x)) })} aria-label={`Cor ${i + 1} da gema`} className="w-9 h-8 rounded cursor-pointer bg-transparent" />
+                      {b.jewelHexes.length > 1 && (
+                        <button type="button" onClick={() => patch({ jewelHexes: b.jewelHexes.filter((_, j) => j !== i) })} aria-label={`Remover cor ${i + 1} da gema`} className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-rose-500 text-white text-[9px] leading-none">✕</button>
+                      )}
+                    </span>
+                  ))}
+                  {b.jewelHexes.length < 3 && (
+                    <button type="button" onClick={() => patch({ jewelHexes: [...b.jewelHexes, "#ffff00"] })} className="px-2 py-1 rounded-lg bg-white/5 border border-[var(--border)] text-xs" aria-label="Adicionar cor à gema">+ cor</button>
+                  )}
+                </div>
+                <p className="text-[11px] text-[var(--muted)]">Igual ao xat: (glow#0#jewel#81B3C2#r145). Sem EveryPower, o xat limita o verde da gema — aqui a cor é exata.</p>
+              </div>
+            )}
+            <div className="space-y-2">
+              <label className="block text-xs text-[var(--dim)] space-y-1">
+                <span>💬 Status — aparece abaixo do seu nome na lista (power Status{ownedSet.has("statusglow") ? " + Statusglow" : ""}{ownedSet.has("statuscolor") ? " + Statuscolor" : ""}{ownedSet.has("statusfx") ? " + Statusfx" : ""})</span>
+                <input {...FIELDS.updateNickStyle.statusText} value={status} onChange={(e) => setStatus(e.target.value)} type="text" placeholder="Ex: negociando na Arena de Trade ⚖️" aria-label="Texto de status abaixo do nome" className={inputCls} />
+              </label>
+              <div className="flex items-center gap-3 flex-wrap text-xs text-[var(--dim)]">
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={statusGlowOn} onChange={(e) => setStatusGlowOn(e.target.checked)} aria-label="Ativar brilho do status (Statusglow)" />
+                  Brilho (Statusglow)
+                  <input type="color" value={statusGlowHex} onChange={(e) => { setStatusGlowHex(e.target.value); setStatusGlowOn(true); }} aria-label="Cor do brilho do status" className="w-8 h-7 rounded cursor-pointer bg-transparent" />
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={statusColorOn} onChange={(e) => setStatusColorOn(e.target.checked)} aria-label="Ativar cor do texto do status (Statuscolor)" />
+                  Cor do texto (Statuscolor)
+                  <input type="color" value={statusColorHex} onChange={(e) => { setStatusColorHex(e.target.value); setStatusColorOn(true); }} aria-label="Cor do texto do status" className="w-8 h-7 rounded cursor-pointer bg-transparent" />
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <span>Efeito (Statusfx)</span>
+                  <select value={statusFx} onChange={(e) => setStatusFx(e.target.value)} aria-label="Efeito animado do status (Statusfx)" className={inputCls}>
+                    <option value="">Sem efeito</option>
+                    <option value="scroll-left">Rolar ← Scroll Left</option>
+                    <option value="bounce">Quicar (Bounce)</option>
+                    <option value="shake">Sacudir (Shake)</option>
+                    <option value="fade-out">Sumir (Fade-Out)</option>
+                    <option value="wave">Onda (Wave)</option>
+                    <option value="typing">Digitando (Typing)</option>
+                  </select>
+                </label>
+              </div>
+              <p className="text-[11px] text-[var(--muted)]">Sintaxe do xat: $status=TEXTO#GLOW#COR — ex. real: $status=(Frase Status)#B45f04#FEFCB4 (dourado).</p>
+            </div>
+          </div>
+
+          {/* Pawn + hat + photo */}
+          <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+            <h3 className="font-bold text-sm">🎩 Peão e chapéu — Hat · Hats · Superfx · EveryPower</h3>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-xs text-[var(--dim)] space-y-1">
+                <span>Chapéu</span>
+                <select value={b.hatKind === "none" ? "none" : b.hatKind === "egg" ? "egg" : b.hatKind === "every" ? "every" : b.hatBase} onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "none") patch({ hatKind: "none" });
+                  else if (v === "egg") patch({ hatKind: "egg" });
+                  else if (v === "every") patch({ hatKind: "every" });
+                  else if (/^[SCPWHOGFJ]$/.test(v)) patch({ hatKind: "hats", hatBase: v });
+                  else patch({ hatKind: "base", hatBase: v });
+                }} aria-label="Chapéu do peão" className={inputCls}>
+                  <option value="none">Sem chapéu</option>
+                  <optgroup label="Hat">
+                    <option value="h">Base do peão (h)</option>
+                    {HAT_BASE.filter((h) => h !== "e").map((h) => <option key={h} value={h}>Chapéu ({h})</option>)}
+                  </optgroup>
+                  <optgroup label="Hats">
+                    {["S", "C", "P", "W", "H", "O", "G", "F", "J"].map((h) => <option key={h} value={h}>{h === "C" ? "Coroa (C)" : h === "S" ? "Óculos (S)" : h === "P" ? "Pirata (P)" : h === "O" ? "Cowboy (O)" : h === "G" ? "Formatura (G)" : `Chapéu (${h})`}</option>)}
+                  </optgroup>
+                  <option value="egg">🥚 Ovo Dourado — AllPowers (hat#e)</option>
+                  <option value="every">💚 Peão EveryPower</option>
+                </select>
+              </label>
+              <label className="text-xs text-[var(--dim)] space-y-1">
+                <span>Peão Superfx (troca o chapéu pelo efeito)</span>
+                <select value={b.hatPawn} onChange={(e) => patch({ hatPawn: e.target.value, hatKind: b.hatKind === "none" ? "base" : b.hatKind, hatBase: b.hatKind === "none" ? "h" : b.hatBase })} aria-label="Peão Superfx do chapéu" className={inputCls}>
+                  <option value="">Nenhum</option>
+                  {SUPERFX_PAWNS.map((pw) => <option key={pw} value={pw}>{pw}</option>)}
+                </select>
+              </label>
+              {b.hatKind === "every" && (
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Cor da gema EveryPower</span>
+                  <select value={b.everyPrefix} onChange={(e) => patch({ everyPrefix: e.target.value })} aria-label="Cor da gema EveryPower" className={inputCls}>
+                    {EVERY_COLORS.map((c) => <option key={c.prefix} value={c.prefix}>{c.label} (hat#{c.prefix}h)</option>)}
+                  </select>
+                </label>
+              )}
+              {(b.hatKind === "base" || b.hatKind === "hats") && !b.hatPawn && (
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Cor do chapéu (opcional)</span>
+                  <span className="flex items-center gap-2">
+                    <input type="color" value={b.hatHex || "#ff0000"} onChange={(e) => patch({ hatHex: e.target.value })} aria-label="Cor do chapéu" className="w-9 h-8 rounded cursor-pointer bg-transparent" />
+                    {b.hatHex && <button type="button" onClick={() => patch({ hatHex: "" })} className="text-[11px] underline" aria-label="Remover cor do chapéu">remover</button>}
+                  </span>
+                </label>
+              )}
+            </div>
+            <div>
+              <p className="text-xs text-[var(--dim)] mb-1.5">Efeito do bonequinho (peão):</p>
+              <div className="flex flex-wrap gap-1.5">
+                {PAWN_FX_OPTIONS.map((o) => {
+                  const active = pawnFx === o.id;
+                  const has = o.id === "none" || (o.id === "allpowers" ? collUnlocked("allpowers") : o.id === "everypower" ? collUnlocked("everypower") : ownedSet.has(o.id === "gold" ? "goldpawn" : o.id));
+                  return (
+                    <button
+                      key={o.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setPawnFx(o.id)}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs border font-semibold ${active ? "bg-[var(--accent)] text-[var(--accent-ink)] border-transparent" : "bg-black/30 border-[var(--border)] text-[var(--dim)]"}`}
+                    >
+                      <span className={`inline-block ${o.id === "allpowers" ? "pw-anim-rocket" : o.id === "everypower" || o.id === "pink" ? "pw-anim-heart" : o.id === "gold" ? "pw-anim-twinkle" : o.id === "purple" ? "pw-anim-pulse" : o.id === "blueman" ? "pw-anim-bob" : ""}`}>{o.emoji}</span> {o.label} {o.id !== "none" ? (has ? "✓" : "🔒") : ""}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-[var(--muted)] mt-1.5">Purple deixa o peão roxo; AllPowers põe o foguete 🚀 e o anel dourado no bonequinho da lista da direita — igual ao xat.</p>
+            </div>
+            <div>
+              <p className="text-xs text-[var(--dim)] mb-1.5">🖼️ Sua foto — aparece no lugar do emoji do peão. {ownedSet.has("animate") ? "Você tem o Animate: GIF animado liberado! 🎞️" : "Foto parada é grátis; GIF animado pede o power Animate 🎞️"}</p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <label className="px-3 py-2 rounded-xl bg-white/5 border border-[var(--border)] text-xs font-semibold cursor-pointer hover:bg-white/10">
+                  📷 Enviar foto ou GIF
+                  <input type="file" accept="image/*" className="hidden" aria-label="Enviar foto ou GIF de avatar" onChange={(e) => onAvatarFile(e.target.files?.[0])} />
+                </label>
+                <input {...FIELDS.updateNickStyle.avatarUrl} value={avatar.startsWith("data:") ? "" : avatar} onChange={(e) => { setAvatar(e.target.value); setAvatarError(""); }} type="url" placeholder="…ou cole o link da imagem/GIF" aria-label="Link da foto ou GIF de avatar" className={`${inputCls} flex-1 min-w-[180px]`} />
+                {avatar && (
+                  <button type="button" onClick={() => setAvatar("")} className="px-2 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs" aria-label="Remover foto de avatar">Remover</button>
+                )}
+              </div>
+              {avatarIsGif && !ownedSet.has("animate") && <p className="text-[11px] text-rose-300 mt-1.5">🎞️ Isso é um GIF animado: sem o power Animate ele não pode ser salvo. Compre o Animate na loja abaixo ou use uma foto parada.</p>}
+              {avatarError && <p className="text-[11px] text-rose-300 mt-1.5">{avatarError}</p>}
+            </div>
+          </div>
+        </div>
+
+        {/* Code + requirements + save */}
+        <div className="space-y-2.5">
+          <CodeBox code={code || "(sem código)"} notify={notify} />
+          <div className="flex flex-wrap items-center gap-1.5" aria-label="Powers necessários para esta combinação">
+            <span className="text-[11px] text-[var(--muted)] mr-1">Precisa de:</span>
+            {[...reqs].map((r) => (
+              <span key={r} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${ownedSet.has(r) ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-rose-500/10 text-rose-300 border-rose-500/30"}`}>
+                {powerName(r)} {ownedSet.has(r) ? "✓" : "✗ falta"}
+              </span>
+            ))}
+            {collReqs.map((c) => (
+              <span key={c} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${collUnlocked(c) ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-rose-500/10 text-rose-300 border-rose-500/30"}`}>
+                {c === "allpowers" ? "AllPowers" : "EveryPower"} {collUnlocked(c) ? "✓" : "✗ incompleto"}
+              </span>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!canSave || saving}
+              onClick={() => onSave({ nickCode: code, statusText: composedStatus, pawnFx: pawnFx as "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower", avatarUrl: avatar.trim() })}
+              className={`${btnPrimary} disabled:opacity-50 disabled:cursor-not-allowed`}
+              aria-label="Salvar nick, peão e foto no perfil"
+            >
+              {saving ? "Salvando…" : "💾 Salvar meu nick"}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => { setB({ ...NICK_DEFAULTS, mode: "solid", gradHexes: [...NICK_DEFAULTS.gradHexes], jewelHexes: [...NICK_DEFAULTS.jewelHexes] }); setStatus(""); setStatusGlowOn(false); setStatusColorOn(false); setStatusFx(""); setPawnFx("none"); setAvatar(""); }}
+              className={btnGhost}
+              aria-label="Limpar a combinação do nick"
+            >
+              Limpar tudo
+            </button>
+            {!canSave && <span className="text-xs text-rose-300">Faltam: {missing.join(", ")} — compre na loja abaixo e volte aqui.</span>}
+            {canSave && <span className="text-xs text-[var(--dim)]">Ao salvar, o estilo vale na hora no chat, na lista de membros e no PV.</span>}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function PowersStore({
+  powers,
+  sources,
+  collections,
+  ownedMagics,
+  equippedMagic,
+  coins,
+  onBuy,
+  onEquip,
+  onBuyAll,
+  buyAllPending,
+  onCreateSupreme,
+  notify,
+  nickStudio,
+}: {
+  powers: PowerItem[];
+  sources: PowerSource[];
+  collections: CollectionProgress[];
+  ownedMagics: string[];
+  equippedMagic: string | null;
+  coins: number;
+  onBuy: (id: string) => void;
+  onEquip: (id: string) => void;
+  onBuyAll: () => void;
+  buyAllPending: boolean;
+  onCreateSupreme: () => void;
+  notify: (m: string) => void;
+  nickStudio: {
+    displayName: string;
+    pawn: string;
+    savedNickCode: string | null;
+    savedStatus: string | null;
+    savedPawnFx: string | null;
+    savedAvatar: string | null;
+    onSave: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => void;
+    saving: boolean;
+  };
+}) {
+  const [search, setSearch] = useState("");
+  const [category, setCategory] = useState("Todas");
+  const [onlyOwned, setOnlyOwned] = useState(false);
+
+  // Hat builder
+  const [hatBase, setHatBase] = useState("r");
+  const [hatColor, setHatColor] = useState("");
+  const [hatPawn, setHatPawn] = useState("");
+  const [everyPrefix, setEveryPrefix] = useState("");
+  const hatCode = hatPawn
+    ? everyPrefix
+      ? `(hat#${everyPrefix}h#${hatPawn})`
+      : `(hat#${hatBase}#${hatPawn})`
+    : everyPrefix
+      ? `(hat#${everyPrefix}${hatBase})`
+      : `(hat#${hatBase}${hatColor ? `#${hatColor.replace(/^#/, "")}` : ""})`;
+
+  // Name builder
+  const [glowColor, setGlowColor] = useState("0");
+  const [nameColor, setNameColor] = useState("R");
+  const [gradColors, setGradColors] = useState("");
+  const [gradRotate, setGradRotate] = useState(false);
+  const [wave, setWave] = useState("");
+  const [waveSpeed, setWaveSpeed] = useState("");
+  const gradList = gradColors.split(/[\s,]+/).map((c) => c.trim()).filter(Boolean).slice(0, 15);
+  const nameCode = gradList.length > 0
+    ? `(glow#${glowColor || "0"}#grad${gradList.map((c) => `#${c}`).join("")}${gradRotate ? "#r90" : ""}${wave}${waveSpeed})`
+    : `(glow#${glowColor || "0"}#${nameColor || "R"})`;
+  const gradCss = gradList.length > 0
+    ? { backgroundImage: `linear-gradient(90deg, ${gradList.map((c) => (c.length <= 2 ? ({ r: "#ef4444", g: "#22c55e", b: "#3b82f6" } as Record<string, string>)[c.toLowerCase()] ?? "#f59e0b" : c.startsWith("#") ? c : `#${c}`)).join(", ")})`, WebkitBackgroundClip: "text" as const, backgroundClip: "text" as const, color: "transparent" }
+    : undefined;
+
+  // Smiley builder — camadas do xat: base (rosto) → modificadores → fundo
+  // (atrás) → chapéu (na cabeça) → cor do chapéu.
+  const [smileyBase, setSmileyBase] = useState("smile");
+  const [mods, setMods] = useState<string[]>([]);
+  const [smileyBack, setSmileyBack] = useState("");
+  const [smileyHat, setSmileyHat] = useState("");
+  const [smileyHatColor, setSmileyHatColor] = useState("");
+  const [allPowersFx, setAllPowersFx] = useState(false);
+  const [allPowersRing, setAllPowersRing] = useState(false);
+  const smileyCode = `(${smileyBase}${mods.map((m) => `#${m}`).join("")}${smileyBack ? `#${smileyBack}` : ""}${smileyHat ? `#${smileyHat}` : ""}${smileyHat && smileyHatColor.trim() ? `#${smileyHatColor.trim().replace(/^#/, "")}` : ""}${allPowersFx ? "#allpowers" : ""}${allPowersFx && allPowersRing ? "#w1" : ""})`;
+
+  // Blast calculator
+  const [blastQty, setBlastQty] = useState(1);
+  const blastLevel = blastQty >= 8 ? 4 : blastQty >= 4 ? 3 : blastQty >= 2 ? 2 : 1;
+
+  const categories = ["Todas", ...Array.from(new Set(powers.map((pw) => pw.category)))];
+  const filtered = powers.filter((pw) => {
+    if (category !== "Todas" && pw.category !== category) return false;
+    if (onlyOwned && !ownedMagics.includes(pw.id)) return false;
+    if (search && !`${pw.name} ${pw.id} ${pw.desc}`.toLowerCase().includes(search.toLowerCase())) return false;
+    return true;
+  });
+  const nameOf = (id: string) => powers.find((pw) => pw.id === id)?.name ?? id;
+  const ownedSet = new Set(ownedMagics);
+
+  // Buy-all: every catalog power not owned yet, at the combined price.
+  const [confirmBuyAll, setConfirmBuyAll] = useState(false);
+  const missingPowers = powers.filter((pw) => !ownedSet.has(pw.id));
+  const buyAllTotal = missingPowers.reduce((sum, pw) => sum + pw.price, 0);
+  const buyAllMissingCoins = buyAllTotal - coins;
+
+  return (
+    <main className="flex-1 overflow-y-auto custom-scroll p-4 min-h-0">
+      <div className="max-w-6xl mx-auto space-y-4">
+        <NickStudio
+          displayName={nickStudio.displayName}
+          pawn={nickStudio.pawn}
+          powers={powers}
+          collections={collections}
+          ownedMagics={ownedMagics}
+          savedNickCode={nickStudio.savedNickCode}
+          savedStatus={nickStudio.savedStatus}
+          savedPawnFx={nickStudio.savedPawnFx}
+          savedAvatar={nickStudio.savedAvatar}
+          onSave={nickStudio.onSave}
+          saving={nickStudio.saving}
+          notify={notify}
+        />
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-xl font-bold">Loja de Powers FinFo</h2>
+            <p className="text-sm text-[var(--dim)] mt-1 max-w-2xl">
+              Todos os powers do xat validados na wiki oficial — {powers.length} powers no catálogo, nas mesmas categorias e com as mesmas
+              regras de combinação (Hat, Nameglow/Namecolor/Namegrad/Namewave, smilies, Blast e coleções Super). Compre com{" "}
+              <strong className="text-zinc-100">Coins</strong>; powers são permanentes e o <strong className="text-zinc-100">Status Vitalício</strong> mantém seus efeitos ativos.
+              Depois de comprar, use os códigos direto no chat: abra o botão <strong className="text-zinc-100">⚡ Powers</strong> ao lado dos smilies da sala para inserir smilies, modificadores # e códigos Hat nas suas mensagens.
+            </p>
+          </div>
+          <button type="button" onClick={onCreateSupreme} className={btnPrimary}>
+            👑 Criar Grupo Supremo (Todos os Powers Ativos)
+          </button>
+        </div>
+
+        {/* ===== Buy all powers ===== */}
+        <section className="bg-[var(--surface)] border border-amber-500/30 rounded-xl p-5" aria-label="Comprar todos os powers de uma vez">
+          {powers.length === 0 ? (
+            <p className="text-sm text-[var(--dim)]">Carregando o catálogo para calcular o pacote completo…</p>
+          ) : missingPowers.length === 0 ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="power-icon-anim text-2xl">🎉</span>
+              <div>
+                <h3 className="font-bold text-base">Você já possui todos os powers!</h3>
+                <p className="text-sm text-[var(--dim)]">Os {powers.length} powers da loja são seus — inclusive AllPowers e EveryPower completos. Use os códigos direto no chat.</p>
+              </div>
+            </div>
+          ) : confirmBuyAll ? (
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h3 className="font-bold text-base">Confirmar a compra de todos os powers?</h3>
+                <p className="text-sm text-[var(--dim)] mt-1">
+                  São <strong className="text-zinc-100">{missingPowers.length} powers</strong> por{" "}
+                  <strong className="text-amber-300">{buyAllTotal.toLocaleString("pt-BR")} Coins</strong>. Seu saldo depois da compra:{" "}
+                  <strong className="text-zinc-100">{(coins - buyAllTotal).toLocaleString("pt-BR")} Coins</strong>.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={buyAllPending}
+                  onClick={() => {
+                    setConfirmBuyAll(false);
+                    onBuyAll();
+                  }}
+                  className={btnPrimary}
+                >
+                  {buyAllPending ? "Comprando…" : `✓ Confirmar compra (${buyAllTotal.toLocaleString("pt-BR")} Coins)`}
+                </button>
+                <button type="button" onClick={() => setConfirmBuyAll(false)} className={btnGhost}>
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h3 className="font-bold text-base">🛒 Comprar todos os powers de uma vez</h3>
+                <p className="text-sm text-[var(--dim)] mt-1">
+                  Faltam <strong className="text-zinc-100">{missingPowers.length} de {powers.length} powers</strong> · Total do pacote:{" "}
+                  <strong className="text-amber-300">{buyAllTotal.toLocaleString("pt-BR")} Coins</strong> · Seu saldo:{" "}
+                  <strong className="text-zinc-100">{coins.toLocaleString("pt-BR")} Coins</strong>
+                  {buyAllMissingCoins > 0 && (
+                    <>
+                      {" "}· <span className="text-rose-300">Faltam {buyAllMissingCoins.toLocaleString("pt-BR")} Coins (use o botão +1.000 no topo para completar o saldo de teste).</span>
+                    </>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={buyAllMissingCoins > 0}
+                onClick={() => setConfirmBuyAll(true)}
+                className={`${btnPrimary} shrink-0 disabled:opacity-50 disabled:cursor-not-allowed`}
+                aria-label={`Comprar todos os ${missingPowers.length} powers restantes por ${buyAllTotal} Coins`}
+              >
+                🛒 Comprar todos ({buyAllTotal.toLocaleString("pt-BR")} Coins)
+              </button>
+            </div>
+          )}
+        </section>
+
+        {/* ===== Collections progress ===== */}
+        <section className="grid grid-cols-2 gap-4" aria-label="Coleções e conjuntos de powers">
+          {collections.map((c, idx) => {
+            const missing = c.requiredIds.filter((id) => !ownedSet.has(id));
+            return (
+              <div key={c.id} className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-bold text-sm"><span className="power-icon-anim" style={{ animationDelay: `${idx * 0.3}s` }}>{c.icon}</span> {c.name}</h3>
+                  <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold ${c.unlocked ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-white/5 text-[var(--dim)] border-[var(--border)]"}`}>
+                    {c.unlocked ? "✓ DESBLOQUEADA" : `${c.ownedCount}/${c.total} powers`}
+                  </span>
+                </div>
+                <div className="h-2 rounded-full bg-black/40 overflow-hidden" role="progressbar" aria-valuenow={c.ownedCount} aria-valuemax={c.total} aria-label={`Progresso da coleção ${c.name}`}>
+                  <div className="h-full bg-[var(--accent)]" style={{ width: `${c.total ? Math.round((c.ownedCount / c.total) * 100) : 0}%` }} />
+                </div>
+                <p className="text-xs text-[var(--dim)] leading-relaxed">{c.desc}</p>
+                {!c.unlocked && missing.length > 0 && (
+                  <p className="text-[11px] text-[var(--muted)]">
+                    Faltam: {missing.slice(0, 8).map(nameOf).join(", ")}{missing.length > 8 ? ` e mais ${missing.length - 8}` : ""}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-1.5">
+                  {c.examples.map((ex) => (
+                    <code key={ex} className="mono text-[11px] px-2 py-0.5 rounded bg-black/40 border border-[var(--border)]">{ex}</code>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </section>
+
+        {/* ===== Combination lab ===== */}
+        <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 space-y-5" aria-label="Laboratório de combinações de powers">
+          <div>
+            <h3 className="font-bold text-base">🧪 Laboratório de Combinações</h3>
+            <p className="text-xs text-[var(--dim)] mt-1">Monte os códigos do mesmo jeito que no xat e copie para usar no seu nome ou nas mensagens. O laboratório avisa quais powers da combinação você já tem.</p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            {/* Hat builder */}
+            <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+              <h4 className="font-bold text-sm">🎩 Hat / Hats / Superfx / EveryPower</h4>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Chapéu base (Hat)</span>
+                  <select aria-label="Chapéu base" value={hatBase} onChange={(e) => setHatBase(e.target.value)} className={inputCls}>
+                    {HAT_BASE.map((h) => <option key={h} value={h}>{h}</option>)}
+                    {["S", "C", "P", "W", "H", "O", "G", "F", "J"].map((h) => <option key={h} value={h}>{h} (Hats)</option>)}
+                  </select>
+                </label>
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Cor do chapéu (hex, opcional)</span>
+                  <input aria-label="Cor do chapéu" value={hatColor} onChange={(e) => setHatColor(e.target.value)} type="text" placeholder="ff0000" className={inputCls} />
+                </label>
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Peão Superfx (opcional)</span>
+                  <select aria-label="Peão Superfx" value={hatPawn} onChange={(e) => setHatPawn(e.target.value)} className={inputCls}>
+                    <option value="">Nenhum</option>
+                    {SUPERFX_PAWNS.map((pw) => <option key={pw} value={pw}>{pw}</option>)}
+                  </select>
+                </label>
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Peão EveryPower (opcional)</span>
+                  <select aria-label="Cor do peão EveryPower" value={everyPrefix} onChange={(e) => setEveryPrefix(e.target.value)} className={inputCls}>
+                    <option value="">Nenhum</option>
+                    {EVERY_COLORS.map((c) => <option key={c.prefix} value={c.prefix}>{c.label} (hat#{c.prefix}h)</option>)}
+                  </select>
+                </label>
+              </div>
+              <CodeBox code={hatCode} notify={notify} />
+              <p className="text-[11px] text-[var(--muted)]">
+                Você tem: Hat {ownedSet.has("hat") ? "✓" : "✗"} · Hats {ownedSet.has("hats") ? "✓" : "✗"} · Superfx {collections.find((c) => c.id === "superfx")?.unlocked ? "✓ desbloqueada" : "parcial"} · EveryPower {collections.find((c) => c.id === "everypower")?.unlocked ? "✓" : "parcial"}. Trocar o “h” pelo chapéu combina peão + chapéu, como em (hat#x#slimefx) e (hat#Ekr).
+              </p>
+            </div>
+
+            {/* Name builder */}
+            <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+              <h4 className="font-bold text-sm">✨ Nameglow / Namecolor / Namegrad / Namewave</h4>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Brilho (glow) — 0 = sem brilho</span>
+                  <input aria-label="Cor do brilho do nome" value={glowColor} onChange={(e) => setGlowColor(e.target.value)} type="text" placeholder="0, R, FFFFFF…" className={inputCls} />
+                </label>
+                <label className="text-xs text-[var(--dim)] space-y-1">
+                  <span>Cor do nome (Namecolor)</span>
+                  <input aria-label="Cor do nome" value={nameColor} onChange={(e) => setNameColor(e.target.value)} type="text" placeholder="R, 800080…" className={inputCls} />
+                </label>
+                <label className="text-xs text-[var(--dim)] space-y-1 col-span-2">
+                  <span>Gradiente (Namegrad) — até 15 cores separadas por espaço, vazio = sem gradiente</span>
+                  <input aria-label="Cores do gradiente do nome" value={gradColors} onChange={(e) => setGradColors(e.target.value)} type="text" placeholder="r g b" className={inputCls} />
+                </label>
+                <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
+                  <input type="checkbox" checked={gradRotate} onChange={(e) => setGradRotate(e.target.checked)} aria-label="Girar gradiente 90 graus" />
+                  Girar 90° (#r90)
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <select aria-label="Movimento Namewave" value={wave} onChange={(e) => setWave(e.target.value)} className={inputCls}>
+                    <option value="">Sem onda</option>
+                    <option value="#o1">Onda #o1</option>
+                    <option value="#o2">Onda #o2</option>
+                    <option value="#o3">Onda #o3</option>
+                    <option value="#o0">Sólido #o0</option>
+                  </select>
+                  <select aria-label="Velocidade Namewave" value={waveSpeed} onChange={(e) => setWaveSpeed(e.target.value)} className={inputCls}>
+                    <option value="">Velocidade padrão</option>
+                    <option value="#f1">#f1</option>
+                    <option value="#f3">#f3</option>
+                    <option value="#f4">#f4</option>
+                  </select>
+                </div>
+              </div>
+              <div className="text-sm">
+                <span className="text-[var(--dim)] text-xs mr-2">Prévia:</span>
+                <span className="font-bold" style={gradCss ?? { color: "#fafafa", textShadow: "0 0 8px rgba(245,158,11,.6)" }}>Seu Nome</span>
+              </div>
+              <CodeBox code={nameCode} notify={notify} />
+              <p className="text-[11px] text-[var(--muted)]">
+                Você tem: Nameglow {ownedSet.has("nameglow") ? "✓" : "✗"} · Namecolor {ownedSet.has("namecolor") ? "✓" : "✗"} · Namegrad {ownedSet.has("namegrad") ? "✓" : "✗"} · Namewave {ownedSet.has("namewave") ? "✓" : "✗"} · cores Red/Green/Blue/Light {["red", "green", "blue", "light"].filter((id) => ownedSet.has(id)).length}/4.
+              </p>
+            </div>
+
+            {/* Smiley builder */}
+            <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+              <h4 className="font-bold text-sm">😄 Smilies e modificadores #</h4>
+              <label className="text-xs text-[var(--dim)] space-y-1 block">
+                <span>Smilie base (o rosto)</span>
+                <select aria-label="Smilie base" value={smileyBase} onChange={(e) => setSmileyBase(e.target.value)} className={inputCls}>
+                  {["smile", "d", "six", "yum", "angel", "wink", "cool", "flower", "anime"].map((sm) => <option key={sm} value={sm}>({sm})</option>)}
+                </select>
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                <label className="text-xs text-[var(--dim)] space-y-1 block">
+                  <span>Fundo (atrás do rosto)</span>
+                  <select aria-label="Fundo do smilie" value={smileyBack} onChange={(e) => setSmileyBack(e.target.value)} className={inputCls}>
+                    <option value="">Nenhum</option>
+                    <option value="flower">flower 🌸</option>
+                    <option value="flame">flame 🔥</option>
+                    <option value="heartburst">heartburst 💖</option>
+                    <option value="glitterfx">glitterfx 🌟</option>
+                    <option value="pulsefxback">pulsefxback 💓</option>
+                  </select>
+                </label>
+                <label className="text-xs text-[var(--dim)] space-y-1 block">
+                  <span>Chapéu (na cabeça)</span>
+                  <select aria-label="Chapéu do smilie" value={smileyHat} onChange={(e) => setSmileyHat(e.target.value)} className={inputCls}>
+                    <option value="">Nenhum</option>
+                    <option value="hat">hat 🎩 (power Hat)</option>
+                    <option value="dhat">dhat 🧢</option>
+                    <option value="magichat">magichat 🎩✨</option>
+                    <option value="halo">halo (anel)</option>
+                    <option value="crown">crown 👑</option>
+                    <option value="bunnyears">bunnyears 🐰</option>
+                  </select>
+                </label>
+                <label className="text-xs text-[var(--dim)] space-y-1 block">
+                  <span>Cor do chapéu (hex)</span>
+                  <input aria-label="Cor do chapéu do smilie" value={smileyHatColor} onChange={(e) => setSmileyHatColor(e.target.value)} type="text" placeholder="ff0000" className={inputCls} />
+                </label>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {SMILEY_MODS.map((m) => {
+                  const active = mods.includes(m.code);
+                  return (
+                    <button
+                      key={m.code}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setMods((cur) => (active ? cur.filter((x) => x !== m.code) : [...cur, m.code]))}
+                      className={`px-2 py-1 rounded-lg text-[11px] border ${active ? "bg-[var(--accent)] text-[var(--accent-ink)] font-bold border-transparent" : "bg-black/30 border-[var(--border)] text-[var(--dim)]"}`}
+                    >
+                      {m.label} {ownedSet.has(m.needs) ? "✓" : ""}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  aria-pressed={allPowersFx}
+                  onClick={() => setAllPowersFx((v) => !v)}
+                  className={`px-2 py-1 rounded-lg text-[11px] border ${allPowersFx ? "bg-[var(--accent)] text-[var(--accent-ink)] font-bold border-transparent" : "bg-black/30 border-[var(--border)] text-[var(--dim)]"}`}
+                >
+                  🚀 #allpowers {collections.find((c) => c.id === "allpowers")?.unlocked ? "✓" : ""}
+                </button>
+                {allPowersFx && (
+                  <button
+                    type="button"
+                    aria-pressed={allPowersRing}
+                    onClick={() => setAllPowersRing((v) => !v)}
+                    className={`px-2 py-1 rounded-lg text-[11px] border ${allPowersRing ? "bg-[var(--accent)] text-[var(--accent-ink)] font-bold border-transparent" : "bg-black/30 border-[var(--border)] text-[var(--dim)]"}`}
+                  >
+                    💍 Anel #w1 (troca o foguete)
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="shrink-0 w-12 flex justify-center" aria-hidden="true">
+                  <SmileyPreview code={smileyCode} powers={powers} />
+                </span>
+                <div className="flex-1"><CodeBox code={smileyCode} notify={notify} /></div>
+              </div>
+              <p className="text-[11px] text-[var(--muted)]">Cada power tem seu smilie próprio, usável só por quem possui o power. Com pelo menos 1 power ativo você usa o smilie (powers).</p>
+              <div className="border-t border-[var(--border)] pt-3 space-y-2">
+                <p className="text-[11px] font-semibold text-[var(--dim)]">Exemplos reais de combinações do xat (xatools) — a prévia mostra o efeito completo:</p>
+                <div className="space-y-1.5">
+                  {SMILEY_COMBOS.map((combo) => (
+                    <div key={combo.code} className="flex items-center gap-2">
+                      <span className="shrink-0 w-10 flex justify-center">
+                        <SmileyPreview code={combo.code} powers={powers} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block mono text-[11px] truncate">{combo.code}</span>
+                        <span className="block text-[10px] text-[var(--muted)] leading-tight">{combo.desc}</span>
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Copiar combinação ${combo.code}`}
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(combo.code).catch(() => undefined);
+                          notify(`Código copiado: ${combo.code}`);
+                        }}
+                        className={`${btnGhost} text-[11px] shrink-0`}
+                      >
+                        Copiar
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Blast calculator */}
+            <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+              <h4 className="font-bold text-sm">💥 Blast — níveis de animação</h4>
+              <p className="text-xs text-[var(--dim)]">Blastban, Blastkick, Blastde e Blastpro são powers de grupo: quanto mais unidades atribuídas ao grupo, mais animações liberam.</p>
+              <label className="text-xs text-[var(--dim)] space-y-1 block">
+                <span>Unidades atribuídas ao grupo: {blastQty}</span>
+                <input aria-label="Unidades de Blast atribuídas ao grupo" type="range" min={1} max={8} step={1} value={blastQty} onChange={(e) => setBlastQty(Number(e.target.value))} className="w-full" />
+              </label>
+              <div className="flex gap-1.5" aria-label={`Animação Blast desbloqueada: nível ${blastLevel}`}>
+                {[1, 2, 3, 4].map((lv) => (
+                  <span key={lv} className={`flex-1 text-center px-2 py-1.5 rounded-lg text-xs border ${lv <= blastLevel ? "pw-anim-pulse bg-rose-500/20 text-rose-300 border-rose-500/30 font-bold" : "bg-black/30 border-[var(--border)] text-[var(--muted)]"}`}>
+                    💥 Animação {lv}
+                  </span>
+                ))}
+              </div>
+              <p className="text-[11px] text-[var(--muted)]">1 unidade = animação 1 · 2 = animação 2 · 4 = animação 3 · 8 = animação 4 (todas). No chat: <code className="mono">$blastban=3</code> escolhe a animação e <code className="mono">$blast=off</code> desativa os Blasts para você.</p>
+            </div>
+          </div>
+        </section>
+
+        {/* ===== Catalog ===== */}
+        <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3" aria-label="Catálogo de powers">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar power pelo nome…"
+              aria-label="Buscar power pelo nome"
+              className={`${inputCls} flex-1 min-w-[200px]`}
+            />
+            <select aria-label="Filtrar por categoria" value={category} onChange={(e) => setCategory(e.target.value)} className="bg-[#09090b]/60 border border-[var(--border)] rounded-xl px-3 py-2 text-sm">
+              {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+            <label className="flex items-center gap-2 text-xs text-[var(--dim)]">
+              <input type="checkbox" checked={onlyOwned} onChange={(e) => setOnlyOwned(e.target.checked)} aria-label="Mostrar só os powers que eu tenho" />
+              Só os meus ({ownedMagics.length})
+            </label>
+            <span className="text-xs text-[var(--muted)]">{filtered.length} powers</span>
+          </div>
+          {powers.length === 0 ? (
+            <p className="text-sm text-[var(--dim)] py-6 text-center">Carregando o catálogo de powers…</p>
+          ) : filtered.length === 0 ? (
+            <p className="text-sm text-[var(--dim)] py-6 text-center">Nenhum power encontrado com esse filtro.</p>
+          ) : (
+            <div className="grid grid-cols-3 gap-4">
+              {filtered.map((m, idx) => {
+                const owned = ownedMagics.includes(m.id);
+                const equipped = equippedMagic === m.id;
+                return (
+                  <div key={m.id} className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between gap-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={`text-2xl ${POWER_ANIMS[m.id] ?? "power-icon-anim"}`} style={{ animationDelay: `${(idx % 8) * 0.16}s` }} title="Power animado">{m.icon}</span>
+                        <span className="flex items-center gap-1.5">
+                          {m.limited && <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30 font-bold">LIMITADO</span>}
+                          <span className="mono text-xs px-2.5 py-1 rounded-lg bg-white/5 border border-[var(--border)] text-amber-300 font-bold">
+                            {owned ? "ADQUIRIDO" : `${m.price} 🪙`}
+                          </span>
+                        </span>
+                      </div>
+                      <h3 className={`font-bold text-base mt-3 ${m.previewClass}`}>{m.name}</h3>
+                      <p className="text-[11px] text-[var(--accent)] font-medium">{m.category}</p>
+                      <p className="text-xs text-[var(--dim)] mt-1 leading-relaxed">{m.desc}</p>
+                      <p className="text-[11px] text-[var(--muted)] mt-2 leading-relaxed"><strong className="text-zinc-300">Combinação:</strong> {m.combo}</p>
+                      {m.requires.length > 0 && (
+                        <p className="text-[11px] mt-1.5">
+                          <span className="text-[var(--muted)]">Exige: </span>
+                          {m.requires.map((r) => (
+                            <span key={r} className={`px-1.5 py-0.5 rounded border text-[10px] mr-1 ${ownedSet.has(r) ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-rose-500/10 text-rose-300 border-rose-500/30"}`}>
+                              {nameOf(r)} {ownedSet.has(r) ? "✓" : "✗"}
+                            </span>
+                          ))}
+                        </p>
+                      )}
+                    </div>
+                    {owned ? (
+                      <button
+                        type="button"
+                        onClick={() => onEquip(m.id)}
+                        className={`w-full py-2 rounded-xl text-xs font-bold ${equipped ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : btnGhost}`}
+                      >
+                        {equipped ? "✓ Power Equipado" : "Equipar Power"}
+                      </button>
+                    ) : (
+                      <button type="button" onClick={() => onBuy(m.id)} className={`${btnPrimary} w-full`}>
+                        Comprar por {m.price} Coins
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {sources.length > 0 && (
+            <p className="text-[11px] text-[var(--muted)] leading-relaxed">
+              Catálogo validado na wiki oficial do xat:{" "}
+              {sources.map((src, i) => (
+                <span key={src.url}>
+                  {i > 0 ? " · " : ""}
+                  <a href={src.url} target="_blank" rel="noreferrer" className="underline hover:text-[var(--text)]">{src.label.replace("Wiki oficial do xat — ", "")}</a>
+                </span>
+              ))}
+              . Preços em Coins são do FinFo; os preços da loja do xat variam com a demanda.
+            </p>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Modal forms
+// ---------------------------------------------------------------------------
+function CreateGroupForm({
+  onCancel,
+  onSubmit,
+}: {
+  onCancel: () => void;
+  onSubmit: (args: { name: string; icon: string; tier: "standard" | "supreme" }) => void;
+}) {
+  const [name, setName] = useState("");
+  const [icon, setIcon] = useState("🛡️");
+  const [tier, setTier] = useState<"standard" | "supreme">("standard");
+  const [error, setError] = useState("");
+  return (
+    <form
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        if (!name.trim()) {
+          setError("Digite um nome para o grupo.");
+          return;
+        }
+        onSubmit({ name, icon, tier });
+      }}
+      className="space-y-3"
+    >
+      <p className="text-xs text-[var(--dim)]">Todo grupo no FinFo é privado e gera automaticamente uma chave de convite exclusiva.</p>
+      <div>
+        <label htmlFor="new-group-name" className="block text-xs text-[var(--dim)] mb-1">Nome do Grupo</label>
+        <input id="new-group-name" {...FIELDS.createGroup.name} value={name} onChange={(e) => setName(e.target.value)} type="text" placeholder="Ex: Ordem Noturna" className={inputCls} />
+        {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
+      </div>
+      <div>
+        <label htmlFor="new-group-icon" className="block text-xs text-[var(--dim)] mb-1">Ícone do Grupo</label>
+        <select id="new-group-icon" value={icon} onChange={(e) => setIcon(e.target.value)} className={inputCls} aria-label="Ícone do grupo">
+          <option value="🛡️">🛡️ Escudo</option>
+          <option value="⚔️">⚔️ Espadas</option>
+          <option value="👑">👑 Coroa</option>
+          <option value="🔮">🔮 Orbe</option>
+          <option value="🌑">🌑 Eclipse</option>
+        </select>
+      </div>
+      <div className="space-y-2 pt-1">
+        <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--border)] bg-black/30 cursor-pointer">
+          <input type="radio" name="groupTier" checked={tier === "standard"} onChange={() => setTier("standard")} className="mt-0.5" />
+          <span>
+            <span className="block text-xs font-bold">Grupo Privado Padrão (Grátis)</span>
+            <span className="block text-[11px] text-[var(--dim)]">Convite exclusivo, salas ilimitadas de texto + voz e controle de Tags.</span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2.5 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 cursor-pointer">
+          <input type="radio" name="groupTier" checked={tier === "supreme"} onChange={() => setTier("supreme")} className="mt-0.5" />
+          <span>
+            <span className="block text-xs font-bold text-amber-300">👑 Grupo Supremo — Todos os Powers Ativos (2.500 Coins)</span>
+            <span className="block text-[11px] text-zinc-300">Libera todos os Powers do catálogo automaticamente dentro do grupo.</span>
+          </span>
+        </label>
+      </div>
+      <div className="flex justify-end gap-2 pt-2">
+        <button type="button" onClick={onCancel} className={btnGhost}>Cancelar</button>
+        <button type="submit" className={btnPrimary}>Criar Grupo Privado</button>
+      </div>
+    </form>
+  );
+}
+
+function InviteForm({ prefill, onCancel, onSubmit }: { prefill: string; onCancel: () => void; onSubmit: (code: string) => void }) {
+  const [code, setCode] = useState(prefill);
+  const [error, setError] = useState("");
+  return (
+    <form
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        if (!code.trim()) {
+          setError("Digite um código de convite.");
+          return;
+        }
+        onSubmit(code);
+      }}
+      className="space-y-3"
+    >
+      <p className="text-xs text-[var(--dim)]">Insira o código de convite recebido do administrador do grupo.</p>
+      <div>
+        <label htmlFor="invite-code" className="block text-xs text-[var(--dim)] mb-1">Código de convite</label>
+        <input id="invite-code" {...FIELDS.joinByInvite.code} value={code} onChange={(e) => setCode(e.target.value)} type="text" placeholder="Ex: FNF-TRADE-77" className={`${inputCls} mono uppercase`} />
+        {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
+      </div>
+      <div className="space-y-1.5">
+        <div className="text-[11px] text-[var(--dim)]">Convites dos grupos da Cidadela:</div>
+        <div className="flex flex-wrap gap-1.5">
+          {["FNF-TRADE-77", "FNF-VIP-00"].map((c) => (
+            <button key={c} type="button" onClick={() => setCode(c)} className="mono text-[11px] px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-[var(--border)]">
+              {c}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={onCancel} className={btnGhost}>Fechar</button>
+        <button type="submit" className={btnPrimary}>Validar Convite</button>
+      </div>
+    </form>
+  );
+}
+
+function RoomForm({
+  group,
+  room,
+  canDelete,
+  onCancel,
+  onSave,
+  onDelete,
+}: {
+  group: Group;
+  room: Group["rooms"][number] | null;
+  canDelete: boolean;
+  onCancel: () => void;
+  onSave: (args: { name: string; restricted: boolean; allowedTagIds: string[] }) => void;
+  onDelete: () => void;
+}) {
+  const [name, setName] = useState(room?.name ?? "");
+  const [restricted, setRestricted] = useState(room?.restricted ?? false);
+  const [allowed, setAllowed] = useState<string[]>(room?.allowedTagIds ?? []);
+  const [error, setError] = useState("");
+  const toggleTag = (tagId: string) =>
+    setAllowed((cur) => (cur.includes(tagId) ? cur.filter((t) => t !== tagId) : [...cur, tagId]));
+  return (
+    <form
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        if (!name.trim()) {
+          setError("Informe o nome da sala.");
+          return;
+        }
+        onSave({ name, restricted, allowedTagIds: restricted ? allowed : [] });
+      }}
+      className="space-y-3"
+    >
+      <div>
+        <label htmlFor="room-name" className="block text-xs text-[var(--dim)] mb-1">Nome da Sala</label>
+        <input id="room-name" {...FIELDS.saveRoom.name} value={name} onChange={(e) => setName(e.target.value)} type="text" placeholder="Ex: Sala Estratégica" className={inputCls} />
+        {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
+      </div>
+      <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 space-y-2.5">
+        <label className="flex items-center justify-between cursor-pointer gap-3">
+          <span>
+            <span className="block text-xs font-bold">🔒 Acesso Restrito por Tags</span>
+            <span className="block text-[11px] text-[var(--dim)]">Apenas membros com as Tags selecionadas entram no texto e voz.</span>
+          </span>
+          <input type="checkbox" checked={restricted} onChange={(e) => setRestricted(e.target.checked)} className="w-4 h-4 shrink-0" aria-label="Acesso restrito por tags" />
+        </label>
+        {restricted && (
+          <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
+            <div className="text-[11px] text-[var(--dim)]">Selecione as Tags autorizadas:</div>
+            <div className="flex flex-wrap gap-1.5">
+              {group.tags.map((t) => (
+                <label key={t.id} className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs cursor-pointer">
+                  <input type="checkbox" checked={allowed.includes(t.id)} onChange={() => toggleTag(t.id)} />
+                  <span>{t.name}</span>
+                </label>
+              ))}
+              {group.tags.length === 0 && <span className="text-[11px] text-[var(--muted)]">Nenhuma Tag criada neste grupo ainda.</span>}
+            </div>
+          </div>
+        )}
+      </div>
+      <div className="flex items-center justify-between pt-2">
+        {room && canDelete ? (
+          <button type="button" onClick={onDelete} className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs hover:bg-rose-500/25">
+            Excluir Sala
+          </button>
+        ) : (
+          <span />
+        )}
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={onCancel} className={btnGhost}>Cancelar</button>
+          <button type="submit" className={btnPrimary}>Salvar Sala</button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+function TagManager({
+  group,
+  onCreate,
+  onToggle,
+}: {
+  group: Group;
+  onCreate: (args: { name: string; color: "emerald" | "sky" | "amber" | "rose" | "purple" }) => void;
+  onToggle: (memberId: string, tagId: string) => void;
+}) {
+  const [name, setName] = useState("");
+  const [color, setColor] = useState<"emerald" | "sky" | "amber" | "rose" | "purple">("emerald");
+  const [error, setError] = useState("");
+  return (
+    <div className="space-y-4">
+      <form
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          if (!name.trim()) {
+            setError("Digite o nome da nova Tag.");
+            return;
+          }
+          setError("");
+          onCreate({ name, color });
+          setName("");
+        }}
+        className="p-3 rounded-xl bg-black/30 border border-[var(--border)] flex flex-wrap items-center gap-2"
+      >
+        <div className="flex-1 min-w-[200px]">
+          <input
+            {...FIELDS.createTag.name}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            type="text"
+            placeholder="Nome da nova Tag (ex: Moderador)"
+            aria-label="Nome da nova tag"
+            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
+          />
+          {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
+        </div>
+        <select
+          value={color}
+          onChange={(e) => setColor(e.target.value as typeof color)}
+          aria-label="Cor da nova tag"
+          className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
+        >
+          <option value="emerald">Verde Esmeralda</option>
+          <option value="sky">Azul Celeste</option>
+          <option value="amber">Dourado</option>
+          <option value="rose">Rubi</option>
+          <option value="purple">Ametista</option>
+        </select>
+        <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`}>+ Criar Tag</button>
+      </form>
+
+      <div className="space-y-2.5">
+        {group.members.map((m) => (
+          <div key={m.id} className="p-3 rounded-xl bg-black/30 border border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span>{m.pawn}</span>
+              <span className="text-xs font-bold">{m.name}</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {group.tags.map((t) => {
+                const active = m.tagIds.includes(t.id);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onToggle(m.id, t.id)}
+                    aria-label={`${active ? "Remover" : "Atribuir"} tag ${t.name} de ${m.name}`}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition ${active ? (TAG_STYLES[t.color] ?? TAG_STYLES.sky) : "bg-[var(--surface-2)] text-[var(--dim)] border-[var(--border)]"}`}
+                  >
+                    {active ? "✓ " : "+ "}
+                    {t.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function TradeForm({
+  coins,
+  trades,
+  onCancel,
+  onConfirm,
+}: {
+  coins: number;
+  trades: { id: number; partnerName: string; coinsOffered: number; itemLabel: string; status: string; when: string }[];
+  onCancel: () => void;
+  onConfirm: (coinsOffered: number) => void;
+}) {
+  const [offer, setOffer] = useState(250);
+  const [error, setError] = useState("");
+  return (
+    <form
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        if (offer > coins) {
+          setError("Coins insuficientes para o Trade.");
+          return;
+        }
+        onConfirm(offer);
+      }}
+      className="space-y-4"
+    >
+      <div className="grid grid-cols-2 gap-3">
+        <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+          <div className="text-xs font-bold text-[var(--dim)]">Sua Oferta</div>
+          <label htmlFor="trade-coins" className="block text-[11px] text-[var(--dim)]">Coins a enviar (saldo: {coins.toLocaleString("pt-BR")}):</label>
+          <input
+            id="trade-coins"
+            {...FIELDS.createTrade.coinsOffered}
+            type="number"
+            value={offer}
+            onChange={(e) => setOffer(Number(e.target.value) || 0)}
+            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs mono outline-none"
+          />
+          {error && <p className="text-xs text-rose-300">{error}</p>}
+        </div>
+        <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+          <div className="text-xs font-bold text-[var(--dim)]">Oferta Recebida</div>
+          <div className="p-2 rounded bg-white/5 text-xs text-amber-300 font-semibold">✨ Power Prisma</div>
+          <div className="text-[11px] text-emerald-400">✓ Verificado pelo sistema</div>
+        </div>
+      </div>
+      {trades.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Trades recentes</div>
+          {trades.map((t) => (
+            <div key={t.id} className="text-xs flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/30 border border-[var(--border)]">
+              <span>
+                🤝 {t.partnerName} · {t.itemLabel}
+              </span>
+              <span className="mono text-[var(--dim)]">
+                {t.coinsOffered} 🪙 · {t.when}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={onCancel} className={btnGhost}>Cancelar</button>
+        <button type="submit" className={btnPrimary}>Confirmar Troca</button>
+      </div>
+    </form>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Auth: tela de acesso (Google ou usuário e senha) e área da conta
+// ---------------------------------------------------------------------------
+function GoogleMark() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true" className="shrink-0">
+      <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.7-.4-3.9z" />
+      <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
+      <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z" />
+      <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.3-2.3 4.3-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.7-.4-3.9z" />
+    </svg>
+  );
+}
+
+function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
+  const [tab, setTab] = useState<"login" | "register">("login");
+  const [googleOpen, setGoogleOpen] = useState(false);
+
+  const [identifier, setIdentifier] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState("");
+
+  const [displayName, setDisplayName] = useState("");
+  const [username, setUsername] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [registerError, setRegisterError] = useState("");
+
+
+  const errText = (e: unknown) => (e instanceof Error ? e.message : "Algo deu errado. Tente de novo.");
+
+  const loginMut = useMutation({
+    mutationFn: async () => api.loginAccount({ identifier, password: loginPassword }),
+    onSuccess: (res) => onAuthed(res.token),
+    onError: (e) => setLoginError(errText(e)),
+  });
+  const registerMut = useMutation({
+    mutationFn: async () => api.registerAccount({ displayName, username, email, password }),
+    onSuccess: (res) => onAuthed(res.token),
+    onError: (e) => setRegisterError(errText(e)),
+  });
+
+  const submitLogin = (e: FormEvent) => {
+    e.preventDefault();
+    setLoginError("");
+    if (!identifier.trim()) {
+      setLoginError("Digite seu usuário ou e-mail.");
+      return;
+    }
+    if (!loginPassword) {
+      setLoginError("Digite sua senha.");
+      return;
+    }
+    loginMut.mutate();
+  };
+
+  const submitRegister = (e: FormEvent) => {
+    e.preventDefault();
+    setRegisterError("");
+    if (!displayName.trim()) {
+      setRegisterError("Digite seu nome de exibição.");
+      return;
+    }
+    if (!username.trim()) {
+      setRegisterError("Escolha um nome de usuário.");
+      return;
+    }
+    if (!email.trim()) {
+      setRegisterError("Digite seu e-mail (pode ser o Gmail).");
+      return;
+    }
+    if (password.length < 6) {
+      setRegisterError("A senha precisa de pelo menos 6 caracteres.");
+      return;
+    }
+    if (password !== confirm) {
+      setRegisterError("As senhas não coincidem.");
+      return;
+    }
+    registerMut.mutate();
+  };
+
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-4 overflow-y-auto">
+      <div className="w-full max-w-md py-8">
+        <div className="text-center mb-6">
+          <div className="text-4xl mb-2 finfo-logo-icon-glow" aria-hidden="true">🎮</div>
+          <h1 className="text-3xl finfo-logo-glow">FinFo</h1>
+          <p className="text-sm text-[var(--dim)] mt-1">Comunidades privadas com salas de texto e voz vinculadas.</p>
+        </div>
+
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6 space-y-5 shadow-2xl">
+          {googleOpen ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                window.location.href = "/auth/google";
+              }}
+              className="space-y-3"
+            >
+              <div className="flex items-center gap-2">
+                <GoogleMark />
+                <h2 className="font-bold text-base">Entrar com o Google</h2>
+              </div>
+              <p className="text-xs text-[var(--dim)]">
+                Você vai para a tela do Google para escolher sua conta — o FinFo nunca vê a sua senha do Google.
+                Se o login Google ainda não estiver configurado no servidor, você verá um aviso e poderá voltar
+                para usuário e senha.
+              </p>
+              <button type="submit" className={`${btnPrimary} w-full`}>
+                Continuar com o Google
+              </button>
+              <button
+                type="button"
+                onClick={() => setGoogleOpen(false)}
+                className="w-full text-xs text-[var(--dim)] hover:text-white transition py-1"
+              >
+                ← Voltar para usuário e senha
+              </button>
+            </form>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setGoogleOpen(true)}
+                className="w-full flex items-center justify-center gap-3 bg-white text-zinc-900 font-semibold rounded-xl px-4 py-2.5 text-sm hover:bg-zinc-100 active:scale-[0.99] transition"
+              >
+                <GoogleMark />
+                Continuar com o Google
+              </button>
+
+              <div className="flex items-center gap-3" aria-hidden="true">
+                <span className="flex-1 border-t border-[var(--border)]" />
+                <span className="text-[11px] text-[var(--dim)]">ou com usuário e senha</span>
+                <span className="flex-1 border-t border-[var(--border)]" />
+              </div>
+
+              <div className="grid grid-cols-2 gap-1 bg-black/30 p-1 rounded-xl border border-[var(--border)]" role="tablist" aria-label="Entrar ou criar conta">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "login"}
+                  onClick={() => setTab("login")}
+                  className={`px-4 py-1.5 rounded-lg text-sm transition ${tab === "login" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+                >
+                  Entrar
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "register"}
+                  onClick={() => setTab("register")}
+                  className={`px-4 py-1.5 rounded-lg text-sm transition ${tab === "register" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+                >
+                  Criar conta
+                </button>
+              </div>
+
+              {tab === "login" ? (
+                <form onSubmit={submitLogin} className="space-y-3">
+                  <div>
+                    <label htmlFor="login-identifier" className="block text-xs text-[var(--dim)] mb-1">Usuário ou e-mail</label>
+                    <input id="login-identifier" {...FIELDS.loginAccount.identifier} value={identifier} onChange={(e) => setIdentifier(e.target.value)} type="text" placeholder="Seu usuário ou voce@gmail.com" className={inputCls} autoComplete="username" />
+                  </div>
+                  <div>
+                    <label htmlFor="login-password" className="block text-xs text-[var(--dim)] mb-1">Senha</label>
+                    <input id="login-password" {...FIELDS.loginAccount.password} value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} type="password" placeholder="Sua senha" className={inputCls} autoComplete="current-password" />
+                  </div>
+                  {loginError && <p className="text-xs text-rose-300">{loginError}</p>}
+                  <button type="submit" className={`${btnPrimary} w-full`} disabled={loginMut.isPending}>
+                    {loginMut.isPending ? "Entrando…" : "Entrar no FinFo"}
+                  </button>
+                  <p className="text-[11px] text-[var(--dim)] text-center">
+                    Ainda não tem conta?{" "}
+                    <button type="button" onClick={() => setTab("register")} className="text-[var(--accent)] font-semibold hover:underline">
+                      Criar conta grátis
+                    </button>
+                  </p>
+                </form>
+              ) : (
+                <form onSubmit={submitRegister} className="space-y-3">
+                  <div>
+                    <label htmlFor="reg-name" className="block text-xs text-[var(--dim)] mb-1">Nome de exibição</label>
+                    <input id="reg-name" {...FIELDS.registerAccount.displayName} value={displayName} onChange={(e) => setDisplayName(e.target.value)} type="text" placeholder="Como você aparece nas salas" className={inputCls} autoComplete="name" />
+                  </div>
+                  <div>
+                    <label htmlFor="reg-username" className="block text-xs text-[var(--dim)] mb-1">Usuário</label>
+                    <input id="reg-username" {...FIELDS.registerAccount.username} value={username} onChange={(e) => setUsername(e.target.value)} type="text" placeholder="Ex: allef_trader" className={inputCls} autoComplete="username" />
+                  </div>
+                  <div>
+                    <label htmlFor="reg-email" className="block text-xs text-[var(--dim)] mb-1">E-mail (pode ser o Gmail)</label>
+                    <input id="reg-email" {...FIELDS.registerAccount.email} value={email} onChange={(e) => setEmail(e.target.value)} type="email" placeholder="voce@gmail.com" className={inputCls} autoComplete="email" />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="reg-password" className="block text-xs text-[var(--dim)] mb-1">Senha</label>
+                      <input id="reg-password" {...FIELDS.registerAccount.password} value={password} onChange={(e) => setPassword(e.target.value)} type="password" placeholder="Mínimo 6 caracteres" className={inputCls} autoComplete="new-password" />
+                    </div>
+                    <div>
+                      <label htmlFor="reg-confirm" className="block text-xs text-[var(--dim)] mb-1">Confirmar senha</label>
+                      <input id="reg-confirm" value={confirm} onChange={(e) => setConfirm(e.target.value)} type="password" placeholder="Repita a senha" className={inputCls} autoComplete="new-password" />
+                    </div>
+                  </div>
+                  {registerError && <p className="text-xs text-rose-300">{registerError}</p>}
+                  <button type="submit" className={`${btnPrimary} w-full`} disabled={registerMut.isPending}>
+                    {registerMut.isPending ? "Criando conta…" : "Criar minha conta"}
+                  </button>
+                  <p className="text-[11px] text-[var(--dim)] text-center">
+                    Prefere o Google? Use o botão "Continuar com o Google" acima — sem senha nova para decorar.
+                  </p>
+                </form>
+              )}
+            </>
+          )}
+        </div>
+
+        <p className="text-center text-[11px] text-[var(--dim)] mt-4">
+          Grupos, salas, Coins e Powers ficam salvos na sua conta, no servidor.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function AccountPanel({
+  account,
+  token,
+  onLogout,
+  notify,
+}: {
+  account: AccountInfo;
+  token: string;
+  onLogout: () => void;
+  notify: (msg: string) => void;
+}) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [error, setError] = useState("");
+
+  const changeMut = useMutation({
+    mutationFn: async () => api.changePassword({ token, currentPassword: current, newPassword: next }),
+    onSuccess: () => {
+      setCurrent("");
+      setNext("");
+      setError("");
+      notify("🔐 Senha alterada com sucesso!");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Algo deu errado. Tente de novo."),
+  });
+
+  const submitChange = (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (next.length < 6) {
+      setError("A nova senha precisa de pelo menos 6 caracteres.");
+      return;
+    }
+    changeMut.mutate();
+  };
+
+  const rows: [string, string][] = [
+    ["Nome de exibição", account.displayName],
+    ["Usuário", `@${account.username}`],
+    ["E-mail", account.email ?? "—"],
+    ["Forma de acesso", account.provider === "google" ? "Google (Gmail)" : "Usuário e senha"],
+    ["Conta criada em", new Date(account.createdAt).toLocaleDateString("pt-BR")],
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-3">
+        <span className="w-12 h-12 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-lg font-bold">
+          {account.displayName.charAt(0).toUpperCase()}
+        </span>
+        <div className="min-w-0">
+          <p className="font-bold truncate">{account.displayName}</p>
+          <p className="text-xs text-[var(--dim)] truncate">@{account.username}</p>
+        </div>
+      </div>
+
+      <dl className="space-y-1.5">
+        {rows.map(([label, value]) => (
+          <div key={label} className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-black/30 border border-[var(--border)] text-xs">
+            <dt className="text-[var(--dim)]">{label}</dt>
+            <dd className="font-semibold truncate">{value}</dd>
+          </div>
+        ))}
+      </dl>
+
+      {account.provider === "password" ? (
+        <form onSubmit={submitChange} className="space-y-3 pt-1">
+          <p className="text-xs font-semibold">Trocar senha</p>
+          <div>
+            <label htmlFor="pw-current" className="block text-xs text-[var(--dim)] mb-1">Senha atual</label>
+            <input id="pw-current" {...FIELDS.changePassword.currentPassword} value={current} onChange={(e) => setCurrent(e.target.value)} type="password" className={inputCls} autoComplete="current-password" />
+          </div>
+          <div>
+            <label htmlFor="pw-new" className="block text-xs text-[var(--dim)] mb-1">Nova senha</label>
+            <input id="pw-new" {...FIELDS.changePassword.newPassword} value={next} onChange={(e) => setNext(e.target.value)} type="password" placeholder="Mínimo 6 caracteres" className={inputCls} autoComplete="new-password" />
+          </div>
+          {error && <p className="text-xs text-rose-300">{error}</p>}
+          <button type="submit" className={`${btnPrimary} w-full`} disabled={changeMut.isPending}>
+            {changeMut.isPending ? "Salvando…" : "Salvar nova senha"}
+          </button>
+        </form>
+      ) : (
+        <p className="text-xs text-[var(--dim)] px-3 py-2 rounded-lg bg-black/30 border border-[var(--border)]">
+          Você entra com o Google: sua conta FinFo está vinculada ao e-mail {account.email ?? ""} e não usa senha aqui dentro.
+        </p>
+      )}
+
+      <button
+        type="button"
+        onClick={onLogout}
+        className="w-full bg-rose-500/10 text-rose-300 border border-rose-500/30 hover:bg-rose-500/20 rounded-xl px-4 py-2 text-sm font-semibold transition"
+      >
+        Sair da conta
+      </button>
+    </div>
+  );
+}
