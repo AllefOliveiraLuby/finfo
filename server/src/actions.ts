@@ -1,0 +1,1393 @@
+// FinFo actions: server-backed private communities.
+// Groups/tags/members/rooms/messages live in the DB; chat is persistent and
+// shared; voice is real WebRTC with presence + signaling stored server-side.
+
+import { defineAction, z, type ActionsModule, type Ctx } from "./space-sdk-shim";
+import { db } from "./db";
+import { and, asc, eq, gt } from "drizzle-orm";
+import * as schema from "./schema";
+
+// ---------------------------------------------------------------------------
+// Powers catalog (xat powers validated on the official xat wiki + the
+// original FinFo magics) — full data lives in ./powers
+// ---------------------------------------------------------------------------
+import { POWERS_CATALOG, COLLECTIONS, POWER_SOURCES } from "./powers";
+
+export const MAGICS_CATALOG = POWERS_CATALOG;
+
+const VOICE_STALE_MS = 25_000;
+const SUPREME_PRICE = 2500;
+
+function inviteCode(): string {
+  const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
+  const num = Math.floor(10 + Math.random() * 89);
+  return `FNF-${rand}-${num}`;
+}
+
+function timeLabel(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+// ---------------------------------------------------------------------------
+// Power codes in chat: (power), (smile#r), (hat#...), #allpowers etc. only
+// render for the sender when they own the required powers (or in a Supreme
+// group, where every power is active). sendMessage/sendPv resolve the codes
+// against the sender's owned powers and store the authorized set on the
+// message row; the client renders exactly that set.
+// ---------------------------------------------------------------------------
+const POWER_ID_SET = new Set(POWERS_CATALOG.map((p) => p.id));
+const MODIFIER_POWERS: Record<string, string> = {
+  r: "red",
+  g: "green",
+  b: "blue",
+  s: "square",
+  h: "heart",
+  m: "mirror",
+  i: "invert",
+  f: "fade",
+  d: "diamond",
+  o: "octogram",
+  y: "cycle",
+  x: "hexagon",
+  c: "clear",
+};
+
+function collectionComplete(id: string, owned: Set<string>): boolean {
+  const c = COLLECTIONS.find((x) => x.id === id);
+  return !!c && c.requiredIds.every((r) => owned.has(r));
+}
+
+// Requirement ids for one "(...)" code token. Collection requirements are
+// stored as the collection id ("allpowers" | "superfx" | "everypower") and
+// the "(powers)" smilie as "powers".
+function tokenRequirements(inner: string): string[] {
+  const parts = inner.split("#");
+  const base = (parts[0] ?? "").trim().toLowerCase();
+  const reqs = new Set<string>();
+  if (base === "hat") {
+    reqs.add("hat");
+    for (const seg of parts.slice(1)) {
+      const s = seg.trim().toLowerCase();
+      if (POWER_ID_SET.has(s)) reqs.add(s);
+      else if (s === "e") reqs.add("allpowers"); // (hat#e) Ovo Dourado do AllPowers
+      else if (s.length === 3 && s.startsWith("e")) reqs.add("everypower"); // (hat#Ehh), (hat#Ekr)…
+    }
+    return [...reqs];
+  }
+  if (base === "superfx") reqs.add("superfx");
+  else if (base === "powers") reqs.add("powers");
+  else if (POWER_ID_SET.has(base)) reqs.add(base);
+  for (const seg of parts.slice(1)) {
+    const s = seg.trim().toLowerCase();
+    const mod = MODIFIER_POWERS[s];
+    if (mod) reqs.add(mod);
+    else if (/^-+$/.test(s) || /^\++$/.test(s)) reqs.add("light");
+    else if (s === "allpowers" || s === "w1") reqs.add("allpowers");
+    // A power id after the # is a layer of the smiley combination: a hat on
+    // the head, e.g. (six#hat); a "back" (fundo) smilie, e.g. (smile#flower);
+    // or an FX layer, e.g. (d#glitterfx): it needs that power too.
+    else if (POWER_ID_SET.has(s)) reqs.add(s);
+    // xat FX backs are named with a "back" suffix: (six#flame#pulsefxback)
+    // needs the Pulsefx power.
+    else if (s.endsWith("fxback") && POWER_ID_SET.has(s.slice(0, -4))) reqs.add(s.slice(0, -4));
+  }
+  return [...reqs];
+}
+
+// ---------------------------------------------------------------------------
+// Nick style codes: in xat the display name itself carries the combination —
+// "Nick (glow#0#grad#...) (hat#...)". FinFo stores that code on the profile
+// (profile.nick_code) and validates every effect against the powers the user
+// actually owns, exactly like chat codes. Returns the requirement ids.
+// ---------------------------------------------------------------------------
+function colorLetterReqs(token: string, reqs: Set<string>): void {
+  const t = token.trim().toLowerCase();
+  if (!t || t === "0") return;
+  if (/^[0-9a-f]{3,6}$/.test(t)) return; // hex color: gated by the name power itself
+  for (const ch of t) {
+    if (ch === "r") reqs.add("red");
+    else if (ch === "g") reqs.add("green");
+    else if (ch === "b") reqs.add("blue");
+    else if (ch === "+" || ch === "-" || ch === "w" || ch === "x") reqs.add("light");
+  }
+}
+
+function nickRequirements(nickCode: string): string[] {
+  const reqs = new Set<string>();
+  const rest = nickCode.replace(/\((glow|hat)(#[^()]*)?\)/gi, " ").trim();
+  if (rest) throw new Error("O código do nick só pode conter códigos (glow#…) e (hat#…).");
+  for (const match of nickCode.matchAll(/\((glow|hat)(#[^()]*)?\)/gi)) {
+    const base = (match[1] ?? "").toLowerCase();
+    const inner = `${base}${match[2] ?? ""}`;
+    const parts = inner.split("#").map((s) => s.trim());
+    if (base === "hat") {
+      for (const r of tokenRequirements(inner)) reqs.add(r);
+      // Hats (uppercase hat letters) need the Hats power.
+      const hatSeg = (parts[1] ?? "").trim();
+      if (/^[SCPWHOGFJ]$/.test(hatSeg)) reqs.add("hats");
+      continue;
+    }
+    // glow family
+    reqs.add("nameglow");
+    const glowSeg = parts[1] ?? "";
+    colorLetterReqs(glowSeg, reqs);
+    const second = (parts[2] ?? "").toLowerCase();
+    if (second === "flag") {
+      // Nameflag: (glow#GLOW#flag#xx#efeitos) — exige Namecolor + Nameglow.
+      // Combinação real do xat: (glow#GLOW#flag#jewel#COR) mistura flag+jewel.
+      reqs.add("namecolor");
+      reqs.add("nameflag");
+      if ((parts[3] ?? "").toLowerCase() === "jewel") {
+        reqs.add("ruby");
+        for (const seg of parts.slice(4)) colorLetterReqs(seg, reqs);
+      }
+      continue;
+    }
+    if (second === "jewel") {
+      // Ruby/Jewel: (glow#GLOW#jewel#COR#efeitos) — exige Namecolor + Nameglow.
+      reqs.add("namecolor");
+      reqs.add("ruby");
+      for (const seg of parts.slice(3)) colorLetterReqs(seg, reqs);
+      continue;
+    }
+    if (second === "grad") {
+      reqs.add("namecolor");
+      reqs.add("namegrad");
+      for (const seg of parts.slice(3)) {
+        const s = seg.trim().toLowerCase();
+        if (/^r-?\d+$/.test(s)) continue; // rotation
+        if (/^o[0-3]$/.test(s) || /^f[134]$/.test(s)) {
+          reqs.add("namewave");
+          continue;
+        }
+        if (/^s\d+$/.test(s)) continue; // gradient shift
+        colorLetterReqs(s, reqs);
+      }
+    } else if (second) {
+      reqs.add("namecolor");
+      colorLetterReqs(second, reqs);
+    }
+  }
+  return [...reqs];
+}
+
+function requirementMet(req: string, owned: Set<string>): boolean {
+  if (req === "powers") return owned.size >= 1;
+  if (req === "allpowers" || req === "superfx" || req === "everypower") return collectionComplete(req, owned);
+  return owned.has(req);
+}
+
+const FREE_FACE_BASES = new Set(["smile", "d", "yum", "angel", "six", "wink", "cool", "cry", "inlove", "sleepy", "stick", "hehe", "look", "beat", "confused", "moon", "star", "l"]);
+
+function resolveUsedPowers(text: string, owned: Set<string>): string[] {
+  const used = new Set<string>();
+  const authorize = (inner: string) => {
+    const reqs = tokenRequirements(inner);
+    if (reqs.length > 0 && reqs.every((r) => requirementMet(r, owned))) {
+      for (const r of reqs) used.add(r);
+    }
+  };
+  for (const match of text.matchAll(/\(([^()]*)\)/g)) {
+    const inner = match[1] ?? "";
+    if (!inner.trim()) continue;
+    authorize(inner);
+  }
+  // Combinações soltas, sem parênteses — como os usuários escrevem: Six#hat
+  for (const match of text.matchAll(/(?:^|\s)([a-zA-Z][a-zA-Z0-9]*#[a-zA-Z0-9#+.-]+)/g)) {
+    const inner = (match[1] ?? "").toLowerCase();
+    const base = inner.split("#")[0] ?? "";
+    if (!FREE_FACE_BASES.has(base) && !POWER_ID_SET.has(base)) continue;
+    authorize(inner);
+  }
+  return [...used];
+}
+
+function parseUsedPowers(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const v: unknown = JSON.parse(raw);
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared response shapes
+// ---------------------------------------------------------------------------
+const tagShape = z.object({ id: z.string(), name: z.string(), color: z.string() });
+const memberShape = z.object({
+  id: z.string(),
+  name: z.string(),
+  pawn: z.string(),
+  magic: z.string().nullable(),
+  isSelf: z.boolean(),
+  tagIds: z.array(z.string()),
+});
+const roomShape = z.object({
+  id: z.string(),
+  name: z.string(),
+  restricted: z.boolean(),
+  allowedTagIds: z.array(z.string()),
+});
+const groupShape = z.object({
+  id: z.string(),
+  name: z.string(),
+  icon: z.string(),
+  unlocked: z.boolean(),
+  inviteCode: z.string(),
+  isSupreme: z.boolean(),
+  tags: z.array(tagShape),
+  members: z.array(memberShape),
+  rooms: z.array(roomShape),
+});
+const profileShape = z.object({
+  coins: z.number(),
+  lifetimeActive: z.boolean(),
+  equippedMagic: z.string().nullable(),
+  theme: z.string(),
+  nickCode: z.string().nullable(),
+  statusText: z.string().nullable(),
+  pawnFx: z.string().nullable(),
+  avatarUrl: z.string().nullable(),
+});
+const collectionShape = z.object({
+  id: z.string(),
+  name: z.string(),
+  icon: z.string(),
+  desc: z.string(),
+  requiredIds: z.array(z.string()),
+  total: z.number(),
+  ownedCount: z.number(),
+  unlocked: z.boolean(),
+  examples: z.array(z.string()),
+});
+const stateResponse = z.object({
+  profile: profileShape,
+  groups: z.array(groupShape),
+  ownedMagics: z.array(z.string()),
+  collections: z.array(collectionShape),
+});
+type StateResponse = z.infer<typeof stateResponse>;
+
+const messageShape = z.object({
+  id: z.number(),
+  roomId: z.string(),
+  senderId: z.string(),
+  senderName: z.string(),
+  pawn: z.string(),
+  magic: z.string().nullable(),
+  text: z.string(),
+  usedPowers: z.array(z.string()),
+  nickCode: z.string().nullable(),
+  time: z.string(),
+  createdAt: z.string(),
+});
+
+const okResponse = z.object({ ok: z.literal(true) });
+
+// ---------------------------------------------------------------------------
+// State loading
+// ---------------------------------------------------------------------------
+async function loadState(ctx: Ctx): Promise<StateResponse> {
+    const [profileRows, groupRows, tagRows, memberRows, memberTagRows, roomRows, roomTagRows, ownedRows] =
+    await Promise.all([
+      db.select().from(schema.profile),
+      db.select().from(schema.groups).orderBy(asc(schema.groups.sort), asc(schema.groups.createdAt)),
+      db.select().from(schema.tags),
+      db.select().from(schema.members).orderBy(asc(schema.members.sort)),
+      db.select().from(schema.memberTags),
+      db.select().from(schema.rooms).orderBy(asc(schema.rooms.sort)),
+      db.select().from(schema.roomTags),
+      db.select().from(schema.ownedMagics),
+    ]);
+
+  const prof = profileRows[0];
+  const profile: StateResponse["profile"] = prof
+    ? {
+        coins: prof.coins,
+        lifetimeActive: prof.lifetimeActive === 1,
+        equippedMagic: prof.equippedMagic,
+        theme: prof.theme,
+        nickCode: prof.nickCode,
+        statusText: prof.statusText,
+        pawnFx: prof.pawnFx,
+        avatarUrl: prof.avatarUrl,
+      }
+    : { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null };
+
+  const groups: StateResponse["groups"] = groupRows.map((g) => ({
+    id: g.id,
+    name: g.name,
+    icon: g.icon,
+    unlocked: g.unlocked === 1,
+    inviteCode: g.inviteCode,
+    isSupreme: g.isSupreme === 1,
+    tags: tagRows.filter((t) => t.groupId === g.id).map((t) => ({ id: t.id, name: t.name, color: t.color })),
+    members: memberRows
+      .filter((m) => m.groupId === g.id)
+      .map((m) => ({
+        id: m.id,
+        name: m.name,
+        pawn: m.pawn,
+        magic: m.magic,
+        isSelf: m.isSelf === 1,
+        tagIds: memberTagRows
+          .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
+          .map((mt) => mt.tagId),
+      })),
+    rooms: roomRows
+      .filter((r) => r.groupId === g.id)
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        restricted: r.restricted === 1,
+        allowedTagIds: roomTagRows.filter((rt) => rt.roomId === r.id).map((rt) => rt.tagId),
+      })),
+  }));
+
+  const ownedIds = ownedRows.map((o) => o.magicId);
+  const ownedSet = new Set(ownedIds);
+  const collections = COLLECTIONS.map((c) => {
+    const ownedCount = c.requiredIds.filter((id) => ownedSet.has(id)).length;
+    return {
+      id: c.id,
+      name: c.name,
+      icon: c.icon,
+      desc: c.desc,
+      requiredIds: c.requiredIds,
+      total: c.requiredIds.length,
+      ownedCount,
+      unlocked: ownedCount >= c.requiredIds.length,
+      examples: c.examples,
+    };
+  });
+
+  return { profile, groups, ownedMagics: ownedIds, collections };
+}
+
+async function getProfileRow(ctx: Ctx) {
+    const rows = await db.select().from(schema.profile);
+  return rows[0] ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Accounts & sessions (real auth: salted SHA-256 password hashes, opaque
+// session tokens stored server-side, 30-day expiry)
+// ---------------------------------------------------------------------------
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const accountShape = z.object({
+  id: z.string(),
+  username: z.string(),
+  email: z.string().nullable(),
+  displayName: z.string(),
+  provider: z.enum(["password", "google"]),
+  createdAt: z.string(),
+});
+type Account = z.infer<typeof accountShape>;
+const authResponse = z.object({ token: z.string(), account: accountShape });
+type AuthResponse = z.infer<typeof authResponse>;
+const sessionResponse = z.object({ account: accountShape.nullable() });
+
+function toAccount(u: typeof schema.users.$inferSelect): Account {
+  return {
+    id: u.id,
+    username: u.username,
+    email: u.email,
+    displayName: u.displayName,
+    provider: u.provider,
+    createdAt: new Date(u.createdAt).toISOString(),
+  };
+}
+
+function randomHex(bytes: number): string {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = randomHex(16);
+  return `${salt}$${await sha256Hex(`${salt}:${password}`)}`;
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [salt, expected] = stored.split("$");
+  if (!salt || !expected) return false;
+  return (await sha256Hex(`${salt}:${password}`)) === expected;
+}
+
+async function createSession(ctx: Ctx, userId: string): Promise<string> {
+    const now = Date.now();
+  const token = randomHex(32);
+  await db.insert(schema.sessions).values({ token, userId, createdAt: now, expiresAt: now + SESSION_TTL_MS });
+  return token;
+}
+
+async function userForToken(ctx: Ctx, token: string): Promise<typeof schema.users.$inferSelect | null> {
+    const sessions = await db.select().from(schema.sessions).where(eq(schema.sessions.token, token));
+  const session = sessions[0];
+  if (!session) return null;
+  if (session.expiresAt < Date.now()) {
+    await db.delete(schema.sessions).where(eq(schema.sessions.token, token));
+    return null;
+  }
+  const users = await db.select().from(schema.users).where(eq(schema.users.id, session.userId));
+  return users[0] ?? null;
+}
+
+// The account's display name becomes the "self" member name in every group,
+// keeping the role suffix from the seed ("Você (Admin)" -> "Nome (Admin)").
+async function applyAccountIdentity(ctx: Ctx, displayName: string): Promise<void> {
+    const selfRows = await db.select().from(schema.members).where(eq(schema.members.isSelf, 1));
+  for (const row of selfRows) {
+    const suffix = row.name.includes(" (") ? row.name.slice(row.name.indexOf(" (")) : "";
+    const next = `${displayName}${suffix}`;
+    if (next !== row.name) {
+      await db
+        .update(schema.members)
+        .set({ name: next })
+        .where(and(eq(schema.members.groupId, row.groupId), eq(schema.members.id, row.id)));
+    }
+  }
+}
+
+async function startAuthSession(ctx: Ctx, user: typeof schema.users.$inferSelect): Promise<AuthResponse> {
+  await applyAccountIdentity(ctx, user.displayName);
+  const token = await createSession(ctx, user.id);
+    return { token, account: toAccount(user) };
+}
+
+async function freshParticipants(ctx: Ctx, roomId: string) {
+    const cutoff = Date.now() - VOICE_STALE_MS;
+  const rows = await db
+    .select()
+    .from(schema.voiceParticipants)
+    .where(eq(schema.voiceParticipants.roomId, roomId))
+    .orderBy(asc(schema.voiceParticipants.displayName));
+  return rows
+    .filter((r) => r.lastSeen >= cutoff)
+    .map((r) => ({
+      peerId: r.peerId,
+      displayName: r.displayName,
+      pawn: r.pawn,
+      muted: r.muted === 1,
+      sharing: r.sharing === 1,
+    }));
+}
+
+const participantShape = z.object({
+  peerId: z.string(),
+  displayName: z.string(),
+  pawn: z.string(),
+  muted: z.boolean(),
+  sharing: z.boolean(),
+});
+const participantsResponse = z.object({ participants: z.array(participantShape) });
+
+// ---------------------------------------------------------------------------
+// Seed: the user's prototype initial data, imported verbatim, exactly once
+// ---------------------------------------------------------------------------
+async function seedIfEmpty(ctx: Ctx): Promise<boolean> {
+  // STANDALONE: a produção começa com o banco LIMPO — sem os grupos,
+  // membros e mensagens de demonstração do protótipo e sem nenhuma conta
+  // de teste. Só garante a linha do perfil (id 1), que o resto do app
+  // espera que exista. O primeiro usuário cria o próprio grupo.
+  void ctx;
+  const existing = await db.select().from(schema.profile);
+  if (existing.length === 0) {
+    await db.insert(schema.profile).values({ id: 1, coins: 0, lifetimeActive: 1, theme: "dark" });
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+export const Actions = {
+  // -------------------------------------------------------------------------
+  // Accounts: cadastro e login (usuário e senha, ou conta Google/Gmail)
+  // -------------------------------------------------------------------------
+  registerAccount: defineAction({
+    description: "Creates a FinFo account with username, e-mail and password (stored as a salted hash) and starts a session.",
+    request: z.object({
+      displayName: z.string().trim().min(2).max(40),
+      username: z
+        .string()
+        .trim()
+        .min(3)
+        .max(20)
+        .regex(/^[a-zA-Z0-9_.-]+$/, "Use apenas letras, números, ponto, traço ou sublinhado."),
+      email: z.string().trim().email("E-mail inválido.").max(120),
+      password: z.string().min(6).max(72),
+    }),
+    response: authResponse,
+    async handler(ctx, args): Promise<AuthResponse> {
+            await seedIfEmpty(ctx);
+      const username = args.username.toLowerCase();
+      const email = args.email.toLowerCase();
+      const all = await db.select().from(schema.users);
+      if (all.some((u) => u.username === username)) throw new Error("Este usuário já está em uso. Escolha outro.");
+      if (all.some((u) => u.email === email)) throw new Error("Este e-mail já tem uma conta. Faça login.");
+      const user: typeof schema.users.$inferSelect = {
+        id: `usr-${Date.now()}-${randomHex(4)}`,
+        username,
+        email,
+        displayName: args.displayName,
+        provider: "password",
+        passwordHash: await hashPassword(args.password),
+        createdAt: Date.now(),
+      };
+      await db.insert(schema.users).values(user);
+      return startAuthSession(ctx, user);
+    },
+  }),
+
+  loginAccount: defineAction({
+    description: "Signs in with username or e-mail plus password and starts a session.",
+    request: z.object({
+      identifier: z.string().trim().min(1).max(120),
+      password: z.string().min(1).max(72),
+    }),
+    response: authResponse,
+    async handler(ctx, args): Promise<AuthResponse> {
+            await seedIfEmpty(ctx);
+      const identifier = args.identifier.toLowerCase();
+      const all = await db.select().from(schema.users);
+      const user = all.find((u) => u.username === identifier || u.email === identifier);
+      if (!user) throw new Error("Conta não encontrada. Confira o usuário ou e-mail, ou crie uma conta.");
+      if (user.provider === "google" || !user.passwordHash) {
+        throw new Error("Esta conta foi criada com o Google. Use o botão \"Continuar com o Google\".");
+      }
+      if (!(await verifyPassword(args.password, user.passwordHash))) throw new Error("Senha incorreta. Tente de novo.");
+      return startAuthSession(ctx, user);
+    },
+  }),
+
+  googleSignIn: defineAction({
+    description: "DESATIVADO no standalone (placeholder do login Google). O OAuth de verdade vive em /auth/google; esta action só existe para o cliente mostrar o erro explicativo.",
+    request: z.object({
+      name: z.string().trim().min(2).max(60),
+      email: z.string().trim().email("E-mail inválido.").max(120),
+    }),
+    response: authResponse,
+    async handler(_ctx, _args): Promise<AuthResponse> {
+      // DESATIVADO no standalone: o formulário antigo aceitava qualquer
+      // nome/Gmail digitado sem verificar nada no Google — qualquer pessoa
+      // poderia entrar como outra pessoa. O login Google de verdade é o
+      // fluxo OAuth em /auth/google (server/src/google-oauth.ts), que só
+      // funciona depois que o dono criar o client ID no Google Cloud e
+      // configurar GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET.
+      throw new Error(
+        "O login com Google ainda não está configurado neste servidor. Peça ao dono do FinFo para configurar o OAuth do Google; enquanto isso, crie sua conta com usuário e senha.",
+      );
+    },
+  }),
+
+  getSession: defineAction({
+    description: "Returns the account behind a session token, or null when the session is missing or expired.",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: sessionResponse,
+    async handler(ctx, args): Promise<z.infer<typeof sessionResponse>> {
+      const user = await userForToken(ctx, args.token);
+      return { account: user ? toAccount(user) : null };
+    },
+  }),
+
+  logout: defineAction({
+    description: "Ends a session: deletes its token server-side so it can no longer be used.",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+            await db.delete(schema.sessions).where(eq(schema.sessions.token, args.token));
+      return { ok: true as const };
+    },
+  }),
+
+  changePassword: defineAction({
+    description: "Changes the signed-in password account's password after verifying the current one.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      currentPassword: z.string().min(1).max(72),
+      newPassword: z.string().min(6).max(72),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+            const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      if (user.provider === "google" || !user.passwordHash) {
+        throw new Error("Contas do Google não usam senha no FinFo.");
+      }
+      if (!(await verifyPassword(args.currentPassword, user.passwordHash))) {
+        throw new Error("A senha atual está incorreta.");
+      }
+      await db
+        .update(schema.users)
+        .set({ passwordHash: await hashPassword(args.newPassword) })
+        .where(eq(schema.users.id, user.id));
+      return { ok: true as const };
+    },
+  }),
+
+  bootstrap: defineAction({
+    description: "Imports the FinFo prototype's initial data into the database exactly once and returns the full app state.",
+    request: z.object({}),
+    response: z.object({ seeded: z.boolean(), state: stateResponse }),
+    async handler(ctx): Promise<{ seeded: boolean; state: StateResponse }> {
+      const seeded = await seedIfEmpty(ctx);
+      const state = await loadState(ctx);
+      return { seeded, state };
+    },
+  }),
+
+  getState: defineAction({
+    description: "Returns the full FinFo state: profile (coins, lifetime, theme), groups with tags, members and rooms, and owned magics.",
+    request: z.object({}),
+    response: stateResponse,
+    async handler(ctx): Promise<StateResponse> {
+      await seedIfEmpty(ctx);
+      return loadState(ctx);
+    },
+  }),
+
+  listMessages: defineAction({
+    description: "Lists the persisted chat messages of one room, oldest first.",
+    request: z.object({ roomId: z.string().min(1), limit: z.number().int().positive().max(300).default(200) }),
+    response: z.object({ messages: z.array(messageShape) }),
+    async handler(ctx, args) {
+            const rows = await db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.roomId, args.roomId))
+        .orderBy(asc(schema.messages.id))
+        .limit(args.limit);
+      return {
+        messages: rows.map((r) => ({
+          id: r.id,
+          roomId: r.roomId,
+          senderId: r.senderId,
+          senderName: r.senderName,
+          pawn: r.pawn,
+          magic: r.magic,
+          text: r.text,
+          usedPowers: parseUsedPowers(r.usedPowers),
+          nickCode: r.nickCode,
+          time: timeLabel(r.createdAt),
+          createdAt: new Date(r.createdAt).toISOString(),
+        })),
+      };
+    },
+  }),
+
+  sendMessage: defineAction({
+    description: "Sends a chat message to a room as the current user and persists it for everyone.",
+    request: z.object({ groupId: z.string().min(1), roomId: z.string().min(1), text: z.string().trim().min(1).max(2000) }),
+    response: z.object({ message: messageShape }),
+    async handler(ctx, args) {
+            const state = await loadState(ctx);
+      const group = state.groups.find((g) => g.id === args.groupId);
+      if (!group) throw new Error("Grupo não encontrado.");
+      const room = group.rooms.find((r) => r.id === args.roomId);
+      if (!room) throw new Error("Sala não encontrada.");
+      const self = group.members.find((m) => m.isSelf) ?? group.members[0];
+      if (!self) throw new Error("Membro não encontrado.");
+      if (room.restricted && room.allowedTagIds.length > 0 && !room.allowedTagIds.some((t) => self.tagIds.includes(t))) {
+        throw new Error("Você não possui a Tag necessária para falar nesta sala.");
+      }
+      const magic = state.profile.lifetimeActive || group.isSupreme ? state.profile.equippedMagic : null;
+      // Power codes typed in the message only take effect for powers the
+      // sender owns; in a Supreme group every power is active.
+      const usableOwned = group.isSupreme
+        ? new Set(POWERS_CATALOG.map((p) => p.id))
+        : new Set(state.ownedMagics);
+      const usedPowers = resolveUsedPowers(args.text, usableOwned);
+      // The sender's saved nick style (glow/hat codes) travels with the
+      // message, like the styled display name does in a xat conversation.
+      const profRow = await getProfileRow(ctx);
+      const nickCode = profRow?.nickCode ?? null;
+      const now = Date.now();
+      const inserted = await db
+        .insert(schema.messages)
+        .values({
+          roomId: args.roomId,
+          senderId: "me",
+          senderName: self.name,
+          pawn: self.pawn,
+          magic,
+          text: args.text,
+          usedPowers: JSON.stringify(usedPowers),
+          nickCode,
+          createdAt: now,
+        })
+        .returning({ id: schema.messages.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Falha ao salvar a mensagem.");
+            return {
+        message: {
+          id: row.id,
+          roomId: args.roomId,
+          senderId: "me",
+          senderName: self.name,
+          pawn: self.pawn,
+          magic,
+          text: args.text,
+          usedPowers,
+          nickCode,
+          time: timeLabel(now),
+          createdAt: new Date(now).toISOString(),
+        },
+      };
+    },
+  }),
+
+  createGroup: defineAction({
+    description: "Creates a new private group with its own invite code, default tags and a main room; the supreme tier costs 2500 coins.",
+    request: z.object({
+      name: z.string().trim().min(1).max(60),
+      icon: z.string().min(1).max(8),
+      tier: z.enum(["standard", "supreme"]),
+    }),
+    response: z.object({ groupId: z.string(), inviteCode: z.string(), state: stateResponse }),
+    async handler(ctx, args) {
+            await seedIfEmpty(ctx);
+      const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      const isSupreme = args.tier === "supreme";
+      if (isSupreme && prof.coins < SUPREME_PRICE) throw new Error("Coins insuficientes para Grupo Supremo (2.500 Coins).");
+      const stamp = Date.now();
+      const groupId = `grp-${stamp}`;
+      const roomId = `room-${stamp}`;
+      const code = inviteCode();
+      const sortRows = await db.select().from(schema.groups);
+      await db.insert(schema.groups).values({
+        id: groupId,
+        name: args.name,
+        icon: args.icon,
+        unlocked: 1,
+        inviteCode: code,
+        isSupreme: isSupreme ? 1 : 0,
+        sort: sortRows.length,
+        createdAt: stamp,
+      });
+      await db.insert(schema.tags).values([
+        { id: `tag-admin-${stamp}`, groupId, name: "Admin", color: "rose" },
+        { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "amber" },
+      ]);
+      await db.insert(schema.members).values({
+        groupId,
+        id: "me",
+        name: "Você (Fundador)",
+        pawn: "👑",
+        magic: prof.equippedMagic,
+        isSelf: 1,
+        sort: 0,
+      });
+      await db.insert(schema.memberTags).values([
+        { groupId, memberId: "me", tagId: `tag-admin-${stamp}` },
+        { groupId, memberId: "me", tagId: `tag-vip-${stamp}` },
+      ]);
+      await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", restricted: 0, sort: 0 });
+      await db.insert(schema.messages).values({
+        roomId,
+        senderId: "me",
+        senderName: "Sistema FinFo",
+        pawn: "✨",
+        magic: "neon",
+        text: `Grupo privado "${args.name}" criado! Convite exclusivo: ${code}`,
+        createdAt: stamp,
+      });
+      if (isSupreme) {
+        await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
+      }
+            return { groupId, inviteCode: code, state: await loadState(ctx) };
+    },
+  }),
+
+  joinByInvite: defineAction({
+    description: "Unlocks a private group using its invite code.",
+    request: z.object({ code: z.string().trim().min(1).max(40) }),
+    response: z.object({ groupId: z.string(), groupName: z.string(), state: stateResponse }),
+    async handler(ctx, args) {
+            await seedIfEmpty(ctx);
+      const rows = await db.select().from(schema.groups);
+      const target = rows.find((g) => g.inviteCode.toUpperCase() === args.code.toUpperCase());
+      if (!target) throw new Error("Convite inválido ou revogado.");
+      await db.update(schema.groups).set({ unlocked: 1 }).where(eq(schema.groups.id, target.id));
+            return { groupId: target.id, groupName: target.name, state: await loadState(ctx) };
+    },
+  }),
+
+  regenerateInvite: defineAction({
+    description: "Generates a new invite code for a group, revoking the previous one.",
+    request: z.object({ groupId: z.string().min(1) }),
+    response: z.object({ inviteCode: z.string() }),
+    async handler(ctx, args) {
+            const code = inviteCode();
+      await db.update(schema.groups).set({ inviteCode: code }).where(eq(schema.groups.id, args.groupId));
+            return { inviteCode: code };
+    },
+  }),
+
+  upgradeSupreme: defineAction({
+    description: "Upgrades a group to Grupo Supremo for 2500 coins, activating all magics for its members.",
+    request: z.object({ groupId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      if (prof.coins < SUPREME_PRICE) throw new Error("Você precisa de 2.500 Coins para o Grupo Supremo.");
+      await db.update(schema.groups).set({ isSupreme: 1 }).where(eq(schema.groups.id, args.groupId));
+      await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
+            return { state: await loadState(ctx) };
+    },
+  }),
+
+  saveRoom: defineAction({
+    description: "Creates or edits a room (linked text + voice) with optional tag-restricted access.",
+    request: z.object({
+      groupId: z.string().min(1),
+      roomId: z.string().nullable(),
+      name: z.string().trim().min(1).max(60),
+      restricted: z.boolean(),
+      allowedTagIds: z.array(z.string()),
+    }),
+    response: z.object({ roomId: z.string(), state: stateResponse }),
+    async handler(ctx, args) {
+            let roomId = args.roomId;
+      if (roomId) {
+        await db
+          .update(schema.rooms)
+          .set({ name: args.name, restricted: args.restricted ? 1 : 0 })
+          .where(eq(schema.rooms.id, roomId));
+        await db.delete(schema.roomTags).where(eq(schema.roomTags.roomId, roomId));
+      } else {
+        roomId = `room-${Date.now()}`;
+        const existing = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
+        await db.insert(schema.rooms).values({
+          id: roomId,
+          groupId: args.groupId,
+          name: args.name,
+          restricted: args.restricted ? 1 : 0,
+          sort: existing.length,
+        });
+        await db.insert(schema.messages).values({
+          roomId,
+          senderId: "me",
+          senderName: "Sistema FinFo",
+          pawn: "✨",
+          magic: "neon",
+          text: `Sala "${args.name}" criada com chat de texto e voz vinculados.`,
+          createdAt: Date.now(),
+        });
+      }
+      if (args.restricted && args.allowedTagIds.length > 0) {
+        await db.insert(schema.roomTags).values(args.allowedTagIds.map((tagId) => ({ roomId: roomId as string, tagId })));
+      }
+            return { roomId, state: await loadState(ctx) };
+    },
+  }),
+
+  deleteRoom: defineAction({
+    description: "Deletes a room and its messages; a group always keeps at least one room.",
+    request: z.object({ groupId: z.string().min(1), roomId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const rooms = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
+      if (rooms.length <= 1) throw new Error("O grupo precisa de pelo menos uma sala.");
+      await db.delete(schema.messages).where(eq(schema.messages.roomId, args.roomId));
+      await db.delete(schema.roomTags).where(eq(schema.roomTags.roomId, args.roomId));
+      await db.delete(schema.rooms).where(eq(schema.rooms.id, args.roomId));
+            return { state: await loadState(ctx) };
+    },
+  }),
+
+  createTag: defineAction({
+    description: "Creates a new tag/role in a group.",
+    request: z.object({
+      groupId: z.string().min(1),
+      name: z.string().trim().min(1).max(30),
+      color: z.enum(["emerald", "sky", "amber", "rose", "purple"]),
+    }),
+    response: z.object({ tagId: z.string(), state: stateResponse }),
+    async handler(ctx, args) {
+            const tagId = `tag-${Date.now()}`;
+      await db.insert(schema.tags).values({ id: tagId, groupId: args.groupId, name: args.name, color: args.color });
+            return { tagId, state: await loadState(ctx) };
+    },
+  }),
+
+  toggleMemberTag: defineAction({
+    description: "Assigns or removes a tag on a group member (admin tag manager).",
+    request: z.object({ groupId: z.string().min(1), memberId: z.string().min(1), tagId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const existing = await db
+        .select()
+        .from(schema.memberTags)
+        .where(
+          and(
+            eq(schema.memberTags.groupId, args.groupId),
+            eq(schema.memberTags.memberId, args.memberId),
+            eq(schema.memberTags.tagId, args.tagId),
+          ),
+        );
+      if (existing.length > 0) {
+        await db
+          .delete(schema.memberTags)
+          .where(
+            and(
+              eq(schema.memberTags.groupId, args.groupId),
+              eq(schema.memberTags.memberId, args.memberId),
+              eq(schema.memberTags.tagId, args.tagId),
+            ),
+          );
+      } else {
+        await db.insert(schema.memberTags).values({ groupId: args.groupId, memberId: args.memberId, tagId: args.tagId });
+      }
+            return { state: await loadState(ctx) };
+    },
+  }),
+
+  getPowersCatalog: defineAction({
+    description: "Returns the full FinFo powers store catalog (xat powers validated on the official xat wiki, with combination rules and collection requirements) and its sources.",
+    request: z.object({}),
+    response: z.object({
+      powers: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          price: z.number(),
+          icon: z.string(),
+          desc: z.string(),
+          previewClass: z.string(),
+          category: z.string(),
+          limited: z.boolean(),
+          requires: z.array(z.string()),
+          combo: z.string(),
+        }),
+      ),
+      sources: z.array(z.object({ label: z.string(), url: z.string() })),
+    }),
+    async handler() {
+      return { powers: POWERS_CATALOG.map((m) => ({ ...m })), sources: POWER_SOURCES.map((x) => ({ ...x })) };
+    },
+  }),
+
+  buyMagic: defineAction({
+    description: "Buys a power from the FinFo store catalog with coins and equips it.",
+    request: z.object({ magicId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const magic = MAGICS_CATALOG.find((m) => m.id === args.magicId);
+      if (!magic) throw new Error("Power não encontrado na loja.");
+      const owned = await db.select().from(schema.ownedMagics);
+      if (owned.some((o) => o.magicId === magic.id)) throw new Error("Você já possui este Power.");
+      const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      if (prof.coins < magic.price) throw new Error("Coins insuficientes!");
+      await db.insert(schema.ownedMagics).values({ magicId: magic.id });
+      await db
+        .update(schema.profile)
+        .set({ coins: prof.coins - magic.price, equippedMagic: magic.id })
+        .where(eq(schema.profile.id, 1));
+            return { state: await loadState(ctx) };
+    },
+  }),
+
+  buyAllPowers: defineAction({
+    description: "Buys every power in the FinFo store catalog that the user does not own yet, in one purchase, deducting the combined price in coins.",
+    request: z.object({}),
+    response: z.object({ state: stateResponse, boughtCount: z.number(), totalSpent: z.number() }),
+    async handler(ctx) {
+            const owned = await db.select().from(schema.ownedMagics);
+      const ownedSet = new Set(owned.map((o) => o.magicId));
+      const missing = POWERS_CATALOG.filter((p) => !ownedSet.has(p.id));
+      if (missing.length === 0) throw new Error("Você já possui todos os powers da loja.");
+      const total = missing.reduce((sum, p) => sum + p.price, 0);
+      const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      if (prof.coins < total) {
+        throw new Error(
+          `Coins insuficientes para comprar todos os powers: faltam ${missing.length} powers por ${total.toLocaleString("pt-BR")} Coins e seu saldo é ${prof.coins.toLocaleString("pt-BR")} Coins.`,
+        );
+      }
+      // STANDALONE (bun:sqlite): o driver não tem db.batch — insere em
+      // sequência. São poucos powers por compra; se falhar no meio, o
+      // usuário tenta de novo e só faltam os restantes.
+      for (const p of missing) {
+        await db.insert(schema.ownedMagics).values({ magicId: p.id });
+      }
+      await db.update(schema.profile).set({ coins: prof.coins - total }).where(eq(schema.profile.id, 1));
+            return { state: await loadState(ctx), boughtCount: missing.length, totalSpent: total };
+    },
+  }),
+
+  equipMagic: defineAction({
+    description: "Equips an owned power so it styles the user's name in chat and member lists.",
+    request: z.object({ magicId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const owned = await db.select().from(schema.ownedMagics);
+      if (!owned.some((o) => o.magicId === args.magicId)) throw new Error("Você não possui este Power.");
+      await db.update(schema.profile).set({ equippedMagic: args.magicId }).where(eq(schema.profile.id, 1));
+            return { state: await loadState(ctx) };
+    },
+  }),
+
+  updateNickStyle: defineAction({
+    description: "Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + hat codes), status text, pawn effect (Purple/Pink/Blueman/Gold/AllPowers/EveryPower) and avatar photo on the profile, after validating every effect against the powers the user owns. Animated GIF avatars require the Animate power, like on xat.",
+    request: z.object({
+      nickCode: z.string().trim().max(240),
+      statusText: z.string().trim().max(110),
+      pawnFx: z.enum(["none", "purple", "pink", "blueman", "gold", "allpowers", "everypower"]),
+      avatarUrl: z.string().trim().max(450000),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            await seedIfEmpty(ctx);
+      const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      const ownedRows = await db.select().from(schema.ownedMagics);
+      const owned = new Set(ownedRows.map((o) => o.magicId));
+      const nameOf = (id: string) => POWERS_CATALOG.find((p) => p.id === id)?.name ?? id;
+      if (args.nickCode) {
+        const reqs = nickRequirements(args.nickCode);
+        const missing = reqs.filter((r) => !requirementMet(r, owned));
+        if (missing.length > 0) {
+          const labels = missing.map((r) =>
+            r === "allpowers" ? "AllPowers (conjunto completo)" : r === "everypower" ? "EveryPower (conjunto completo)" : r === "superfx" ? "Superfx (coleção completa)" : nameOf(r),
+          );
+          throw new Error(`Para usar essa combinação no nick você precisa de: ${labels.join(", ")}. Compre na Loja de Powers.`);
+        }
+      }
+      if (args.statusText && !owned.has("status")) {
+        throw new Error("Para mostrar um status abaixo do seu nome você precisa do power Status. Compre na Loja de Powers.");
+      }
+      // Status com cores, sintaxe do xat: TEXTO#GLOW#COR (e #fx:NOME para o
+      // Statusfx). O brilho exige Statusglow; a cor do texto exige
+      // Statuscolor; um efeito animado exige Statusfx.
+      if (args.statusText) {
+        const statusParts = args.statusText.split("#");
+        const fxMatch = /fx:([a-z-]+)/i.exec(args.statusText);
+        if (fxMatch && !owned.has("statusfx")) {
+          throw new Error("Status animado (efeito fx) precisa do power Statusfx. Compre na Loja de Powers ou remova o efeito.");
+        }
+        if (statusParts.length >= 2 && !owned.has("statusglow")) {
+          throw new Error("Status com brilho precisa do power Statusglow. Compre na Loja de Powers ou remova a cor do brilho.");
+        }
+        if (statusParts.length >= 3 && !owned.has("statuscolor")) {
+          throw new Error("Status com cor no texto precisa do power Statuscolor (que exige Status + Statusglow). Compre na Loja de Powers.");
+        }
+      }
+      // Pawn effects (the "bonequinho"): each one is gated by its power or set.
+      const PAWN_FX_REQS: Record<string, string> = {
+        purple: "purple",
+        pink: "pink",
+        blueman: "blueman",
+        gold: "goldpawn",
+        allpowers: "allpowers",
+        everypower: "everypower",
+      };
+      const pawnReq = PAWN_FX_REQS[args.pawnFx];
+      if (pawnReq && !requirementMet(pawnReq, owned)) {
+        const label =
+          pawnReq === "allpowers"
+            ? "o conjunto AllPowers completo"
+            : pawnReq === "everypower"
+              ? "o conjunto EveryPower completo"
+              : `o power ${nameOf(pawnReq)}`;
+        throw new Error(`Para usar esse efeito no seu peão você precisa de ${label}.`);
+      }
+      // Avatar photo: static images are free; animated GIF needs Animate.
+      if (args.avatarUrl) {
+        const isData = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(args.avatarUrl);
+        const isHttp = /^https?:\/\/.+/i.test(args.avatarUrl);
+        if (!isData && !isHttp) throw new Error("Foto inválida: envie uma imagem ou cole o link de uma imagem.");
+        const isGif = /^data:image\/gif/i.test(args.avatarUrl) || /\.gif(\?.*)?$/i.test(args.avatarUrl);
+        if (isGif && !owned.has("animate")) {
+          throw new Error("Avatar animado (GIF) precisa do power Animate, igual ao xat. Compre na Loja de Powers ou use uma foto parada.");
+        }
+      }
+      await db
+        .update(schema.profile)
+        .set({
+          nickCode: args.nickCode || null,
+          statusText: args.statusText || null,
+          pawnFx: args.pawnFx === "none" ? null : args.pawnFx,
+          avatarUrl: args.avatarUrl || null,
+        })
+        .where(eq(schema.profile.id, 1));
+            return { state: await loadState(ctx) };
+    },
+  }),
+
+  addCoins: defineAction({
+    description: "Adds coins to the user's balance (the prototype's +1000 test top-up).",
+    request: z.object({ amount: z.number().int().positive().max(100000) }),
+    response: z.object({ coins: z.number() }),
+    async handler(ctx, args) {
+            const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      const coins = prof.coins + args.amount;
+      await db.update(schema.profile).set({ coins }).where(eq(schema.profile.id, 1));
+            return { coins };
+    },
+  }),
+
+  toggleLifetime: defineAction({
+    description: "Toggles the lifetime pass status; while off, owned magics stop styling the user's name outside supreme groups.",
+    request: z.object({}),
+    response: z.object({ lifetimeActive: z.boolean() }),
+    async handler(ctx) {
+            const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      const next = prof.lifetimeActive === 1 ? 0 : 1;
+      await db.update(schema.profile).set({ lifetimeActive: next }).where(eq(schema.profile.id, 1));
+            return { lifetimeActive: next === 1 };
+    },
+  }),
+
+  setTheme: defineAction({
+    description: "Sets the app visual theme (dark, graphite or nebula).",
+    request: z.object({ theme: z.enum(["dark", "graphite", "nebula"]) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+            await db.update(schema.profile).set({ theme: args.theme }).where(eq(schema.profile.id, 1));
+      return { ok: true as const };
+    },
+  }),
+
+  listPv: defineAction({
+    description: "Lists the private chat history with one member.",
+    request: z.object({ peerId: z.string().min(1) }),
+    response: z.object({
+      messages: z.array(
+        z.object({ id: z.number(), fromSelf: z.boolean(), text: z.string(), usedPowers: z.array(z.string()), time: z.string() }),
+      ),
+    }),
+    async handler(ctx, args) {
+            const rows = await db
+        .select()
+        .from(schema.pvMessages)
+        .where(eq(schema.pvMessages.peerId, args.peerId))
+        .orderBy(asc(schema.pvMessages.id));
+      return {
+        messages: rows.map((r) => ({
+          id: r.id,
+          fromSelf: r.fromSelf === 1,
+          text: r.text,
+          usedPowers: parseUsedPowers(r.usedPowers),
+          time: timeLabel(r.createdAt),
+        })),
+      };
+    },
+  }),
+
+  sendPv: defineAction({
+    description: "Sends a private message to a member and persists the thread; power codes in the text take effect only for powers the sender owns.",
+    request: z.object({ peerId: z.string().min(1), text: z.string().trim().min(1).max(2000) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+            const ownedRows = await db.select().from(schema.ownedMagics);
+      const usedPowers = resolveUsedPowers(args.text, new Set(ownedRows.map((o) => o.magicId)));
+      await db.insert(schema.pvMessages).values({
+        peerId: args.peerId,
+        fromSelf: 1,
+        text: args.text,
+        usedPowers: JSON.stringify(usedPowers),
+        createdAt: Date.now(),
+      });
+            return { ok: true as const };
+    },
+  }),
+
+  createTrade: defineAction({
+    description: "Confirms a safe trade: deducts the offered coins and records the completed trade with the partner.",
+    request: z.object({
+      partnerId: z.string().min(1),
+      partnerName: z.string().min(1).max(80),
+      coinsOffered: z.number().int().min(0).max(1000000),
+      itemLabel: z.string().min(1).max(80),
+    }),
+    response: z.object({ tradeId: z.number(), coins: z.number() }),
+    async handler(ctx, args) {
+            const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      if (args.coinsOffered > prof.coins) throw new Error("Coins insuficientes para o Trade.");
+      const coins = prof.coins - args.coinsOffered;
+      await db.update(schema.profile).set({ coins }).where(eq(schema.profile.id, 1));
+      const inserted = await db
+        .insert(schema.trades)
+        .values({
+          partnerId: args.partnerId,
+          partnerName: args.partnerName,
+          coinsOffered: args.coinsOffered,
+          itemLabel: args.itemLabel,
+          status: "concluido",
+          createdAt: Date.now(),
+        })
+        .returning({ id: schema.trades.id });
+      const row = inserted[0];
+      if (!row) throw new Error("Falha ao registrar o trade.");
+            return { tradeId: row.id, coins };
+    },
+  }),
+
+  listTrades: defineAction({
+    description: "Lists completed safe trades, newest first.",
+    request: z.object({ limit: z.number().int().positive().max(50).default(10) }),
+    response: z.object({
+      trades: z.array(
+        z.object({
+          id: z.number(),
+          partnerName: z.string(),
+          coinsOffered: z.number(),
+          itemLabel: z.string(),
+          status: z.string(),
+          when: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+            const rows = await db.select().from(schema.trades).orderBy(asc(schema.trades.id));
+      return {
+        trades: rows
+          .slice(-args.limit)
+          .reverse()
+          .map((r) => ({
+            id: r.id,
+            partnerName: r.partnerName,
+            coinsOffered: r.coinsOffered,
+            itemLabel: r.itemLabel,
+            status: r.status,
+            when: new Date(r.createdAt).toLocaleString("pt-BR"),
+          })),
+      };
+    },
+  }),
+
+  // -------------------------------------------------------------------------
+  // Real voice: presence + WebRTC signaling
+  // -------------------------------------------------------------------------
+  voiceJoin: defineAction({
+    description: "Joins a room's voice call: registers this peer's presence and returns who else is in the call.",
+    request: z.object({
+      roomId: z.string().min(1),
+      peerId: z.string().min(1).max(80),
+      displayName: z.string().min(1).max(80),
+      pawn: z.string().min(1).max(8),
+    }),
+    response: participantsResponse,
+    async handler(ctx, args) {
+            const now = Date.now();
+      await db
+        .insert(schema.voiceParticipants)
+        .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, lastSeen: now })
+        .onConflictDoUpdate({
+          target: [schema.voiceParticipants.roomId, schema.voiceParticipants.peerId],
+          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now },
+        });
+      return { participants: await freshParticipants(ctx, args.roomId) };
+    },
+  }),
+
+  voiceHeartbeat: defineAction({
+    description: "Keeps a voice peer's presence alive with its mute/share state and returns the room's current call participants.",
+    request: z.object({
+      roomId: z.string().min(1),
+      peerId: z.string().min(1).max(80),
+      muted: z.boolean(),
+      sharing: z.boolean(),
+    }),
+    response: participantsResponse,
+    async handler(ctx, args) {
+            await db
+        .update(schema.voiceParticipants)
+        .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0 })
+        .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
+      return { participants: await freshParticipants(ctx, args.roomId) };
+    },
+  }),
+
+  voiceLeave: defineAction({
+    description: "Leaves a room's voice call: removes the peer's presence and its pending signals.",
+    request: z.object({ roomId: z.string().min(1), peerId: z.string().min(1).max(80) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+            await db
+        .delete(schema.voiceParticipants)
+        .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
+      await db
+        .delete(schema.voiceSignals)
+        .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.fromPeer, args.peerId)));
+      await db
+        .delete(schema.voiceSignals)
+        .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId)));
+      return { ok: true as const };
+    },
+  }),
+
+  voiceParticipants: defineAction({
+    description: "Lists who is currently in a room's voice call (presence fresher than 25 seconds).",
+    request: z.object({ roomId: z.string().min(1) }),
+    response: participantsResponse,
+    async handler(ctx, args) {
+      return { participants: await freshParticipants(ctx, args.roomId) };
+    },
+  }),
+
+  signalSend: defineAction({
+    description: "Stores one WebRTC signaling message (offer, answer or ICE candidate) for another peer in the same voice room.",
+    request: z.object({
+      roomId: z.string().min(1),
+      fromPeer: z.string().min(1).max(80),
+      toPeer: z.string().min(1).max(80),
+      kind: z.enum(["offer", "answer", "ice"]),
+      payload: z.string().min(1).max(60000),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+            await db.insert(schema.voiceSignals).values({
+        roomId: args.roomId,
+        fromPeer: args.fromPeer,
+        toPeer: args.toPeer,
+        kind: args.kind,
+        payload: args.payload,
+        createdAt: Date.now(),
+      });
+      return { ok: true as const };
+    },
+  }),
+
+  signalPoll: defineAction({
+    description: "Returns WebRTC signaling messages addressed to this peer in a voice room since the given signal id.",
+    request: z.object({ roomId: z.string().min(1), peerId: z.string().min(1).max(80), sinceId: z.number().int().min(0) }),
+    response: z.object({
+      signals: z.array(
+        z.object({ id: z.number(), fromPeer: z.string(), kind: z.string(), payload: z.string() }),
+      ),
+    }),
+    async handler(ctx, args) {
+            const rows = await db
+        .select()
+        .from(schema.voiceSignals)
+        .where(
+          and(
+            eq(schema.voiceSignals.roomId, args.roomId),
+            eq(schema.voiceSignals.toPeer, args.peerId),
+            gt(schema.voiceSignals.id, args.sinceId),
+          ),
+        )
+        .orderBy(asc(schema.voiceSignals.id))
+        .limit(100);
+      return { signals: rows.map((r) => ({ id: r.id, fromPeer: r.fromPeer, kind: r.kind, payload: r.payload })) };
+    },
+  }),
+} satisfies ActionsModule;
