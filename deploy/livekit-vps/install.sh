@@ -80,7 +80,7 @@ ufw allow 443/tcp
 ufw allow 7880/tcp
 ufw allow 3478/tcp
 ufw allow 3478/udp
-ufw allow 50000:60000/udp
+ufw allow 50000:50100/udp
 ufw --force enable
 log "Firewall ativo:"
 ufw status | sed 's/^/  /'

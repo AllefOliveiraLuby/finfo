@@ -19,7 +19,7 @@ services:
       - "7880:7880"
       - "3478:3478/tcp"
       - "3478:3478/udp"
-      - "50000-60000:50000-60000/udp"
+      - "50000-50100:50000-50100/udp"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     networks:

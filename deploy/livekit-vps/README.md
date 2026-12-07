@@ -34,7 +34,7 @@ O `install.sh` faz tudo sozinho, em pt-BR, e pode rodar de novo sem apagar as ch
 1. Instala Docker (repositório oficial para o Ubuntu 26.04; se não houver release,
    usa o pacote `docker.io` do Ubuntu) + `ufw`, `curl`, `openssl`, `dig`.
 2. Abre o firewall: `22/tcp` primeiro (para nunca travar o SSH), depois `80/tcp`,
-   `443/tcp`, `7880/tcp`, `3478/tcp+udp`, `50000-60000/udp`.
+   `443/tcp`, `7880/tcp`, `3478/tcp+udp`, `50000-50100/udp`.
 3. Define o domínio do vídeo: tenta o hostname da VPS (`srv2249740.hstgr.cloud`)
    **só se ele resolver para o IP da VPS**; sem domínio confirmado, ele para e
    explica que é preciso criar um subdomínio apontado para o IP — não sobe o
@@ -61,7 +61,11 @@ curl -sSL https://raw.githubusercontent.com/AllefOliveiraLuby/finfo/main/deploy/
    - `80/tcp` e `443/tcp` — site/TLS
    - `7880/tcp` — LiveKit (sinalização WebSocket)
    - `3478/tcp+udp` — TURN
-   - `50000-60000/udp` — mídia WebRTC (RTP)
+   - `50000-50100/udp` — mídia WebRTC (RTP). Faixa curta de propósito: mapear
+     10 mil portas (50000–60000) faz o Docker travar por ~10 minutos programando
+     regras de firewall e o `up` falha sem o container nem iniciar (foi o que
+     aconteceu na primeira tentativa, 2026-12-07); 101 portas bastam para o uso
+     do FinFo.
 3. Subir o LiveKit com o `docker-compose.yml` deste diretório.
 4. Gerar `LIVEKIT_API_KEY` e `LIVEKIT_API_SECRET` e anotar (sem commitar).
 5. Configurar o domínio do vídeo (ex.: `live.finfo.rtsystems.app` se a RTCloud permitir,

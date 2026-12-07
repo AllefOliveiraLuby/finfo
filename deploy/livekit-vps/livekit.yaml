@@ -6,7 +6,7 @@ bind_addresses:
 rtc:
   tcp_port: 7880
   port_range_start: 50000
-  port_range_end: 60000
+  port_range_end: 50100
   use_external_ip: true
 turn:
   enabled: true
