@@ -438,6 +438,10 @@ function roomMessageFields(r: typeof schema.messages.$inferSelect) {
 // State loading — isSelf é por usuário: quando o pedido traz a conta
 // (currentUserId), "eu" é a linha de membro daquela conta; sem conta
 // (tela de login / chamadas sem token), vale o isSelf gravado, como antes.
+//
+// Privacidade (modelo Discord): um usuário só vê os grupos em que tem
+// linha de membro. Sem sessão, o estado volta VAZIO (perfil padrão, zero
+// grupos, zero powers) — ninguém vê os grupos de ninguém sem entrar neles.
 // ---------------------------------------------------------------------------
 async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<StateResponse> {
     const [profileRows, groupRows, tagRows, memberRows, memberTagRows, roomRows, roomTagRows, ownedRows] =
@@ -452,21 +456,30 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       db.select().from(schema.ownedMagics),
     ]);
 
-  const prof = profileRows[0];
-  const profile: StateResponse["profile"] = prof
-    ? {
-        coins: prof.coins,
-        lifetimeActive: prof.lifetimeActive === 1,
-        equippedMagic: prof.equippedMagic,
-        theme: prof.theme,
-        nickCode: prof.nickCode,
-        statusText: prof.statusText,
-        pawnFx: prof.pawnFx,
-        avatarUrl: prof.avatarUrl,
-      }
-    : { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null };
+  // Só os grupos em que a conta tem linha de membro são visíveis. Sem
+  // conta, nenhum grupo é visível (nem o perfil/powers globais).
+  const visibleGroupIds = currentUserId
+    ? new Set(memberRows.filter((m) => m.userId === currentUserId).map((m) => m.groupId))
+    : new Set<string>();
+  const visibleGroups = groupRows.filter((g) => visibleGroupIds.has(g.id));
 
-  const groups: StateResponse["groups"] = groupRows.map((g) => ({
+  const prof = profileRows[0];
+  const profile: StateResponse["profile"] = !currentUserId
+    ? { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null }
+    : prof
+      ? {
+          coins: prof.coins,
+          lifetimeActive: prof.lifetimeActive === 1,
+          equippedMagic: prof.equippedMagic,
+          theme: prof.theme,
+          nickCode: prof.nickCode,
+          statusText: prof.statusText,
+          pawnFx: prof.pawnFx,
+          avatarUrl: prof.avatarUrl,
+        }
+      : { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null };
+
+  const groups: StateResponse["groups"] = visibleGroups.map((g) => ({
     id: g.id,
     name: g.name,
     icon: g.icon,
@@ -499,7 +512,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       })),
   }));
 
-  const ownedIds = ownedRows.map((o) => o.magicId);
+  const ownedIds = currentUserId ? ownedRows.map((o) => o.magicId) : [];
   const ownedSet = new Set(ownedIds);
   const collections = COLLECTIONS.map((c) => {
     const ownedCount = c.requiredIds.filter((id) => ownedSet.has(id)).length;
@@ -593,6 +606,45 @@ async function userForToken(ctx: Ctx, token: string): Promise<typeof schema.user
   }
   const users = await db.select().from(schema.users).where(eq(schema.users.id, session.userId));
   return users[0] ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Privacidade (modelo Discord): entrar num grupo só criando ou por convite.
+// Estas funções são o portão de todas as ações de grupo/sala: sem sessão
+// válida não há identidade; sem linha de membro naquele grupo não há
+// acesso — nem leitura, nem escrita, nem voz.
+// ---------------------------------------------------------------------------
+type UserRow = typeof schema.users.$inferSelect;
+
+async function requireUser(ctx: Ctx, token?: string | null): Promise<UserRow> {
+  if (!token) throw new Error("Sessão expirada. Faça login de novo.");
+  const user = await userForToken(ctx, token);
+  if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+  return user;
+}
+
+// A linha de membro da conta no grupo — ou o erro, sem revelar se o grupo
+// existe para quem não é membro (o grupo em si é devolvido como "não
+// encontrado" quando a sala não existe; aqui o grupo existe e a conta não
+// é membro).
+async function requireGroupMember(userId: string, groupId: string): Promise<MemberRow> {
+  const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, groupId)))[0];
+  if (!group) throw new Error("Grupo não encontrado.");
+  const row = (
+    await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
+  )[0];
+  if (!row) throw new Error("Você não é membro deste grupo.");
+  return row;
+}
+
+async function requireRoomMember(userId: string, roomId: string): Promise<{ groupId: string; member: MemberRow }> {
+  const room = (await db.select().from(schema.rooms).where(eq(schema.rooms.id, roomId)))[0];
+  if (!room) throw new Error("Sala não encontrada.");
+  const member = await requireGroupMember(userId, room.groupId);
+  return { groupId: room.groupId, member };
 }
 
 // Identidade por usuário: cada conta tem a SUA linha de membro em cada
@@ -695,13 +747,54 @@ async function ensureMemberRowForUserInGroup(
   return byId[0];
 }
 
-// No login, a conta garante a própria linha em TODOS os grupos (e
-// reivindica as linhas legadas sem dono). Um login nunca renomeia a linha
-// de outra conta: cada um só toca nas suas.
+// Reivindica a linha legada sem dono de UM grupo (o primeiro login leva
+// o grupo), sem nunca inserir linha nova: entrar num grupo só criando ou
+// por convite. Se a conta já tem linha no grupo, só atualiza o nome.
+async function claimLegacyRowForUserInGroup(
+  user: typeof schema.users.$inferSelect,
+  groupId: string,
+): Promise<void> {
+  const own = await db
+    .select()
+    .from(schema.members)
+    .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, user.id)));
+  if (own[0]) {
+    const next = `${user.displayName}${roleSuffix(own[0].name)}`;
+    if (next !== own[0].name) {
+      await db
+        .update(schema.members)
+        .set({ name: next })
+        .where(and(eq(schema.members.groupId, groupId), eq(schema.members.id, own[0].id)));
+    }
+    return;
+  }
+  const legacy = await db
+    .select()
+    .from(schema.members)
+    .where(and(eq(schema.members.groupId, groupId), isNull(schema.members.userId)));
+  const candidate = legacy.find((m) => m.id === "me") ?? legacy[0];
+  if (!candidate) return;
+  const next = `${user.displayName}${roleSuffix(candidate.name)}`;
+  await db
+    .update(schema.members)
+    .set({ userId: user.id, name: next })
+    .where(
+      and(
+        eq(schema.members.groupId, groupId),
+        eq(schema.members.id, candidate.id),
+        isNull(schema.members.userId),
+      ),
+    );
+}
+
+// No login, a conta só reivindica as linhas legadas sem dono (grupos
+// criados antes da identidade por usuário). Login NUNCA insere linha de
+// membro: quem não foi convidado não entra em grupo nenhum. Um login
+// nunca renomeia a linha de outra conta: cada um só toca nas suas.
 export async function ensureMemberRowsForUser(user: typeof schema.users.$inferSelect): Promise<void> {
   const groupRows = await db.select({ id: schema.groups.id }).from(schema.groups);
   for (const g of groupRows) {
-    await ensureMemberRowForUserInGroup(user, g.id, true);
+    await claimLegacyRowForUserInGroup(user, g.id);
   }
 }
 
@@ -976,11 +1069,12 @@ export const Actions = {
   }),
 
   listMessages: defineAction({
-    description: "Lists the persisted chat messages of one room, oldest first (with reply quotes, pins and grouped reactions).",
-    request: z.object({ roomId: z.string().min(1), limit: z.number().int().positive().max(300).default(200), token: z.string().max(200).optional() }),
+    description: "Lists the persisted chat messages of one room, oldest first (with reply quotes, pins and grouped reactions). Only group members can read a room.",
+    request: z.object({ roomId: z.string().min(1), limit: z.number().int().positive().max(300).default(200), token: z.string().min(1).max(200) }),
     response: z.object({ messages: z.array(messageShape) }),
     async handler(ctx, args) {
-      const me = args.token ? await userForToken(ctx, args.token) : null;
+      const me = await requireUser(ctx, args.token);
+      await requireRoomMember(me.id, args.roomId);
       const rows = await db
         .select()
         .from(schema.messages)
@@ -1004,23 +1098,23 @@ export const Actions = {
   }),
 
   sendMessage: defineAction({
-    description: "Sends a chat message to a room as the current user and persists it for everyone. Accepts text, an image (print), or both.",
+    description: "Sends a chat message to a room as the current user and persists it for everyone. Accepts text, an image (print), or both. Only group members can write in a room — membership comes from creating the group or joining via invite, never from sending a message.",
     request: z.object({
       groupId: z.string().min(1),
       roomId: z.string().min(1),
       text: z.string().trim().max(2000).default(""),
       image: z.string().max(MAX_IMAGE_DATA_URL).nullable().optional(),
       // Sessão de quem envia: registra o autor da mensagem (Task 5 — só o
-      // autor apaga/edita). Opcional para não quebrar chamadas antigas; sem
-      // token a mensagem fica sem autor e não pode ser apagada/editada.
-      token: z.string().max(200).optional(),
+      // autor apaga/edita). Obrigatória: sem sessão não há remetente.
+      token: z.string().min(1).max(200),
       // Resposta a outra mensagem da mesma sala (citação).
       replyTo: z.number().int().positive().optional(),
     }),
     response: z.object({ message: messageShape }),
     async handler(ctx, args) {
-      const author = args.token ? await userForToken(ctx, args.token) : null;
-      const authorId = author?.id ?? null;
+      const author = await requireUser(ctx, args.token);
+      const authorId = author.id;
+      const { member } = await requireRoomMember(author.id, args.roomId);
       const state = await loadState(ctx, authorId);
       const group = state.groups.find((g) => g.id === args.groupId);
       if (!group) throw new Error("Grupo não encontrado.");
@@ -1040,19 +1134,16 @@ export const Actions = {
         if (!t || t.roomId !== args.roomId) throw new Error("Mensagem respondida não encontrada nesta sala.");
         replyTarget = t;
       }
-      // Remetente = a linha de membro DESTA conta no grupo (criada na hora
-      // se faltar — ex.: grupo criado depois do último login). Sem sessão,
-      // cai no comportamento antigo (linha "eu" do grupo).
-      let sender: { id: string; name: string; pawn: string; tagIds: string[] };
-      if (author) {
-        const row = await ensureMemberRowForUserInGroup(author, args.groupId, false);
-        const inState = group.members.find((m) => m.id === row.id);
-        sender = { id: row.id, name: row.name, pawn: row.pawn, tagIds: inState?.tagIds ?? [] };
-      } else {
-        const legacy = group.members.find((m) => m.isSelf) ?? group.members[0];
-        if (!legacy) throw new Error("Membro não encontrado.");
-        sender = { id: "me", name: legacy.name, pawn: legacy.pawn, tagIds: legacy.tagIds };
-      }
+      // Remetente = a linha de membro DESTA conta no grupo (a associação
+      // foi verificada acima). Sem linha de membro, o envio é rejeitado —
+      // enviar mensagem nunca cria a associação.
+      const inState = group.members.find((m) => m.id === member.id);
+      const sender: { id: string; name: string; pawn: string; tagIds: string[] } = {
+        id: member.id,
+        name: member.name,
+        pawn: member.pawn,
+        tagIds: inState?.tagIds ?? [],
+      };
       if (room.restricted && room.allowedTagIds.length > 0 && !room.allowedTagIds.some((t) => sender.tagIds.includes(t))) {
         throw new Error("Você não possui a Tag necessária para falar nesta sala.");
       }
@@ -1123,6 +1214,7 @@ export const Actions = {
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const msg = rows[0];
       if (!msg) throw new Error("Mensagem não encontrada.");
+      await requireRoomMember(user.id, msg.roomId);
       if (msg.authorId === null || msg.authorId !== user.id) {
         throw new Error("Só quem escreveu a mensagem pode apagá-la.");
       }
@@ -1145,6 +1237,7 @@ export const Actions = {
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const msg = rows[0];
       if (!msg) throw new Error("Mensagem não encontrada.");
+      await requireRoomMember(user.id, msg.roomId);
       if (msg.authorId === null || msg.authorId !== user.id) {
         throw new Error("Só quem escreveu a mensagem pode editá-la.");
       }
@@ -1189,6 +1282,11 @@ export const Actions = {
       const table = args.kind === "room" ? schema.messages : schema.pvMessages;
       const target = await db.select().from(table).where(eq(table.id, args.messageId));
       if (!target[0]) throw new Error("Mensagem não encontrada.");
+      if (args.kind === "room") {
+        const roomId = (target[0] as unknown as { roomId?: string }).roomId;
+        if (!roomId) throw new Error("Mensagem não encontrada.");
+        await requireRoomMember(user.id, roomId);
+      }
       const key = and(
         eq(schema.messageReactions.messageId, args.messageId),
         eq(schema.messageReactions.kind, args.kind),
@@ -1226,6 +1324,7 @@ export const Actions = {
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const msg = rows[0];
       if (!msg) throw new Error("Mensagem não encontrada.");
+      await requireRoomMember(user.id, msg.roomId);
       const pinned = msg.pinned !== 1;
       await db.update(schema.messages).set({ pinned: pinned ? 1 : 0 }).where(eq(schema.messages.id, args.messageId));
       return { ok: true as const, pinned };
@@ -1233,18 +1332,19 @@ export const Actions = {
   }),
 
   listPinned: defineAction({
-    description: "Lists the pinned messages of a room, newest first.",
-    request: z.object({ roomId: z.string().min(1), token: z.string().max(200).optional() }),
+    description: "Lists the pinned messages of a room, newest first. Only group members can read a room.",
+    request: z.object({ roomId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ messages: z.array(messageShape) }),
     async handler(ctx, args) {
-      const me = args.token ? await userForToken(ctx, args.token) : null;
+      const me = await requireUser(ctx, args.token);
+      await requireRoomMember(me.id, args.roomId);
       const rows = await db
         .select()
         .from(schema.messages)
         .where(and(eq(schema.messages.roomId, args.roomId), eq(schema.messages.pinned, 1)))
         .orderBy(desc(schema.messages.id));
       const ids = rows.map((r) => r.id);
-      const reactions = await reactionsFor("room", ids, me?.id ?? null);
+      const reactions = await reactionsFor("room", ids, me.id);
       const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
       const replies = await roomReplyPreviews(replyIds);
       return {
@@ -1266,6 +1366,7 @@ export const Actions = {
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const user = await userForToken(ctx, args.token);
       if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      await requireRoomMember(user.id, args.roomId);
       const now = Date.now();
       await db.delete(schema.typingIndicators).where(lt(schema.typingIndicators.updatedAt, now - TYPING_TTL_MS));
       await db
@@ -1280,27 +1381,30 @@ export const Actions = {
   }),
 
   listTyping: defineAction({
-    description: "Lists who is typing in a room right now (marks older than ~6 s are gone).",
-    request: z.object({ roomId: z.string().min(1), token: z.string().max(200).optional() }),
+    description: "Lists who is typing in a room right now (marks older than ~6 s are gone). Only group members can see it.",
+    request: z.object({ roomId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ typing: z.array(z.object({ displayName: z.string() })) }),
     async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireRoomMember(me.id, args.roomId);
       const now = Date.now();
       await db.delete(schema.typingIndicators).where(lt(schema.typingIndicators.updatedAt, now - TYPING_TTL_MS));
       const rows = await db.select().from(schema.typingIndicators).where(eq(schema.typingIndicators.roomId, args.roomId));
-      const me = args.token ? await userForToken(ctx, args.token) : null;
-      return { typing: rows.filter((r) => r.userId !== me?.id).map((r) => ({ displayName: r.displayName })) };
+      return { typing: rows.filter((r) => r.userId !== me.id).map((r) => ({ displayName: r.displayName })) };
     },
   }),
 
   searchMessages: defineAction({
-    description: "Searches room messages by word, newest first (max 50).",
-    request: z.object({ roomId: z.string().min(1), query: z.string().trim().min(1).max(100) }),
+    description: "Searches room messages by word, newest first (max 50). Only group members can search a room.",
+    request: z.object({ roomId: z.string().min(1), query: z.string().trim().min(1).max(100), token: z.string().min(1).max(200) }),
     response: z.object({
       messages: z.array(
         z.object({ id: z.number(), senderName: z.string(), text: z.string(), image: z.string().nullable(), time: z.string(), createdAt: z.string() }),
       ),
     }),
     async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireRoomMember(me.id, args.roomId);
       // % e _ são curingas do LIKE: removidos da busca em vez de escapados.
       const q = args.query.replace(/[%_]/g, "").trim();
       if (!q) throw new Error("Digite uma palavra para buscar.");
@@ -1370,17 +1474,17 @@ export const Actions = {
   }),
 
   createGroup: defineAction({
-    description: "Creates a new private group with its own invite code, default tags and a main room; the supreme tier costs 2500 coins. With a session token, the founder member row belongs to the creating account.",
+    description: "Creates a new private group with its own invite code, default tags and a main room; the supreme tier costs 2500 coins. The founder member row belongs to the creating account — a session is required.",
     request: z.object({
       name: z.string().trim().min(1).max(60),
       icon: z.string().min(1).max(8),
       tier: z.enum(["standard", "supreme"]),
-      token: z.string().max(200).optional(),
+      token: z.string().min(1).max(200),
     }),
     response: z.object({ groupId: z.string(), inviteCode: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             await seedIfEmpty(ctx);
-      const creator = args.token ? await userForToken(ctx, args.token) : null;
+      const creator = await requireUser(ctx, args.token);
       const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
       const isSupreme = args.tier === "supreme";
@@ -1405,10 +1509,9 @@ export const Actions = {
         { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "amber" },
       ]);
       // A linha do fundador pertence a quem criou o grupo (com o nome da
-      // conta); sem sessão, fica a linha legada "me" sem dono, que o
-      // primeiro login depois reivindica.
-      const founderId = creator ? memberIdForUser(creator.id) : "me";
-      const founderName = creator ? `${creator.displayName} (Fundador)` : "Você (Fundador)";
+      // conta); a sessão é obrigatória, então não existe mais grupo sem dono.
+      const founderId = memberIdForUser(creator.id);
+      const founderName = `${creator.displayName} (Fundador)`;
       await db.insert(schema.members).values({
         groupId,
         id: founderId,
@@ -1417,7 +1520,7 @@ export const Actions = {
         magic: prof.equippedMagic,
         isSelf: 1,
         sort: 0,
-        userId: creator?.id ?? null,
+        userId: creator.id,
       });
       await db.insert(schema.memberTags).values([
         { groupId, memberId: founderId, tagId: `tag-admin-${stamp}` },
@@ -1436,13 +1539,13 @@ export const Actions = {
       if (isSupreme) {
         await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
       }
-            return { groupId, inviteCode: code, state: await loadState(ctx, creator?.id ?? null) };
+            return { groupId, inviteCode: code, state: await loadState(ctx, creator.id) };
     },
   }),
 
   joinByInvite: defineAction({
-    description: "Unlocks a private group using its invite code. With a session token, the joining account also gets its own member row in the group (with its display name) if it doesn't have one yet.",
-    request: z.object({ code: z.string().trim().min(1).max(40), token: z.string().max(200).optional() }),
+    description: "Joins a private group using its invite code. The joining account gets its own member row in the group (with its display name) if it doesn't have one yet. A session is required — the invite alone grants nothing.",
+    request: z.object({ code: z.string().trim().min(1).max(40), token: z.string().min(1).max(200) }),
     response: z.object({ groupId: z.string(), groupName: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             await seedIfEmpty(ctx);
@@ -1450,53 +1553,83 @@ export const Actions = {
       const target = rows.find((g) => g.inviteCode.toUpperCase() === args.code.toUpperCase());
       if (!target) throw new Error("Convite inválido ou revogado.");
       await db.update(schema.groups).set({ unlocked: 1 }).where(eq(schema.groups.id, target.id));
-      const user = args.token ? await userForToken(ctx, args.token) : null;
-      if (user) {
-        // Linha nova para quem entra — sem reivindicar a linha legada do
-        // fundador (isso só acontece no login).
-        await ensureMemberRowForUserInGroup(user, target.id, false);
-      }
-            return { groupId: target.id, groupName: target.name, state: await loadState(ctx, user?.id ?? null) };
+      const user = await requireUser(ctx, args.token);
+      // Linha nova para quem entra — sem reivindicar a linha legada do
+      // fundador (isso só acontece no login).
+      await ensureMemberRowForUserInGroup(user, target.id, false);
+            return { groupId: target.id, groupName: target.name, state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  // -------------------------------------------------------------------------
+  // Convite por LINK (task 2): a landing do link só precisa do essencial
+  // para mostrar o convite — nome, ícone e quantos membros. Nada de salas,
+  // mensagens, lista de membros ou qualquer outro dado do grupo. E o link
+  // sozinho não dá acesso nenhum: entrar exige joinByInvite com sessão.
+  // -------------------------------------------------------------------------
+  resolveInvite: defineAction({
+    description: "Resolves an invite code to the group's public preview (name, icon, member count) for the invite landing screen. Public and unauthenticated: reveals nothing else about the group and grants no access.",
+    request: z.object({ code: z.string().trim().min(1).max(40) }),
+    response: z.object({
+      group: z.object({ name: z.string(), icon: z.string(), memberCount: z.number() }),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const rows = await db.select().from(schema.groups);
+      const target = rows.find((g) => g.inviteCode.toUpperCase() === args.code.trim().toUpperCase());
+      if (!target) throw new Error("Convite inválido ou expirado.");
+      const members = await db
+        .select({ id: schema.members.id })
+        .from(schema.members)
+        .where(eq(schema.members.groupId, target.id));
+      return { group: { name: target.name, icon: target.icon, memberCount: members.length } };
     },
   }),
 
   regenerateInvite: defineAction({
-    description: "Generates a new invite code for a group, revoking the previous one.",
-    request: z.object({ groupId: z.string().min(1) }),
+    description: "Generates a new invite code for a group, revoking the previous one. Only group members can do it.",
+    request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ inviteCode: z.string() }),
     async handler(ctx, args) {
-            const code = inviteCode();
+            const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const code = inviteCode();
       await db.update(schema.groups).set({ inviteCode: code }).where(eq(schema.groups.id, args.groupId));
             return { inviteCode: code };
     },
   }),
 
   upgradeSupreme: defineAction({
-    description: "Upgrades a group to Grupo Supremo for 2500 coins, activating all magics for its members.",
-    request: z.object({ groupId: z.string().min(1) }),
+    description: "Upgrades a group to Grupo Supremo for 2500 coins, activating all magics for its members. Only group members can do it.",
+    request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-            const prof = await getProfileRow(ctx);
+            const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
       if (prof.coins < SUPREME_PRICE) throw new Error("Você precisa de 2.500 Coins para o Grupo Supremo.");
       await db.update(schema.groups).set({ isSupreme: 1 }).where(eq(schema.groups.id, args.groupId));
       await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
-            return { state: await loadState(ctx) };
+            return { state: await loadState(ctx, user.id) };
     },
   }),
 
   saveRoom: defineAction({
-    description: "Creates or edits a room (linked text + voice) with optional tag-restricted access.",
+    description: "Creates or edits a room (linked text + voice) with optional tag-restricted access. Only group members can do it.",
     request: z.object({
       groupId: z.string().min(1),
       roomId: z.string().nullable(),
       name: z.string().trim().min(1).max(60),
       restricted: z.boolean(),
       allowedTagIds: z.array(z.string()),
+      token: z.string().min(1).max(200),
     }),
     response: z.object({ roomId: z.string(), state: stateResponse }),
     async handler(ctx, args) {
-            let roomId = args.roomId;
+            const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      let roomId = args.roomId;
       if (roomId) {
         await db
           .update(schema.rooms)
@@ -1526,45 +1659,52 @@ export const Actions = {
       if (args.restricted && args.allowedTagIds.length > 0) {
         await db.insert(schema.roomTags).values(args.allowedTagIds.map((tagId) => ({ roomId: roomId as string, tagId })));
       }
-            return { roomId, state: await loadState(ctx) };
+            return { roomId, state: await loadState(ctx, user.id) };
     },
   }),
 
   deleteRoom: defineAction({
-    description: "Deletes a room and its messages; a group always keeps at least one room.",
-    request: z.object({ groupId: z.string().min(1), roomId: z.string().min(1) }),
+    description: "Deletes a room and its messages; a group always keeps at least one room. Only group members can do it.",
+    request: z.object({ groupId: z.string().min(1), roomId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-            const rooms = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
+            const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const rooms = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
       if (rooms.length <= 1) throw new Error("O grupo precisa de pelo menos uma sala.");
       await db.delete(schema.messages).where(eq(schema.messages.roomId, args.roomId));
       await db.delete(schema.roomTags).where(eq(schema.roomTags.roomId, args.roomId));
       await db.delete(schema.rooms).where(eq(schema.rooms.id, args.roomId));
-            return { state: await loadState(ctx) };
+            return { state: await loadState(ctx, user.id) };
     },
   }),
 
   createTag: defineAction({
-    description: "Creates a new tag/role in a group.",
+    description: "Creates a new tag/role in a group. Only group members can do it.",
     request: z.object({
       groupId: z.string().min(1),
       name: z.string().trim().min(1).max(30),
       color: z.enum(["emerald", "sky", "amber", "rose", "purple"]),
+      token: z.string().min(1).max(200),
     }),
     response: z.object({ tagId: z.string(), state: stateResponse }),
     async handler(ctx, args) {
-            const tagId = `tag-${Date.now()}`;
+            const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const tagId = `tag-${Date.now()}`;
       await db.insert(schema.tags).values({ id: tagId, groupId: args.groupId, name: args.name, color: args.color });
-            return { tagId, state: await loadState(ctx) };
+            return { tagId, state: await loadState(ctx, user.id) };
     },
   }),
 
   toggleMemberTag: defineAction({
-    description: "Assigns or removes a tag on a group member (admin tag manager).",
-    request: z.object({ groupId: z.string().min(1), memberId: z.string().min(1), tagId: z.string().min(1) }),
+    description: "Assigns or removes a tag on a group member (admin tag manager). Only group members can do it.",
+    request: z.object({ groupId: z.string().min(1), memberId: z.string().min(1), tagId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-            const existing = await db
+            const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const existing = await db
         .select()
         .from(schema.memberTags)
         .where(
@@ -1587,7 +1727,7 @@ export const Actions = {
       } else {
         await db.insert(schema.memberTags).values({ groupId: args.groupId, memberId: args.memberId, tagId: args.tagId });
       }
-            return { state: await loadState(ctx) };
+            return { state: await loadState(ctx, user.id) };
     },
   }),
 
@@ -1618,7 +1758,7 @@ export const Actions = {
 
   buyMagic: defineAction({
     description: "Buys a power from the FinFo store catalog with coins and equips it.",
-    request: z.object({ magicId: z.string().min(1) }),
+    request: z.object({ magicId: z.string().min(1), token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
             const magic = MAGICS_CATALOG.find((m) => m.id === args.magicId);
@@ -1633,15 +1773,16 @@ export const Actions = {
         .update(schema.profile)
         .set({ coins: prof.coins - magic.price, equippedMagic: magic.id })
         .where(eq(schema.profile.id, 1));
-            return { state: await loadState(ctx) };
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+            return { state: await loadState(ctx, me?.id ?? null) };
     },
   }),
 
   buyAllPowers: defineAction({
     description: "Buys every power in the FinFo store catalog that the user does not own yet, in one purchase, deducting the combined price in coins.",
-    request: z.object({}),
+    request: z.object({ token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse, boughtCount: z.number(), totalSpent: z.number() }),
-    async handler(ctx) {
+    async handler(ctx, args) {
             const owned = await db.select().from(schema.ownedMagics);
       const ownedSet = new Set(owned.map((o) => o.magicId));
       const missing = POWERS_CATALOG.filter((p) => !ownedSet.has(p.id));
@@ -1661,19 +1802,21 @@ export const Actions = {
         await db.insert(schema.ownedMagics).values({ magicId: p.id });
       }
       await db.update(schema.profile).set({ coins: prof.coins - total }).where(eq(schema.profile.id, 1));
-            return { state: await loadState(ctx), boughtCount: missing.length, totalSpent: total };
+      const meAll = args.token ? await userForToken(ctx, args.token) : null;
+            return { state: await loadState(ctx, meAll?.id ?? null), boughtCount: missing.length, totalSpent: total };
     },
   }),
 
   equipMagic: defineAction({
     description: "Equips an owned power so it styles the user's name in chat and member lists.",
-    request: z.object({ magicId: z.string().min(1) }),
+    request: z.object({ magicId: z.string().min(1), token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
             const owned = await db.select().from(schema.ownedMagics);
       if (!owned.some((o) => o.magicId === args.magicId)) throw new Error("Você não possui este Power.");
       await db.update(schema.profile).set({ equippedMagic: args.magicId }).where(eq(schema.profile.id, 1));
-            return { state: await loadState(ctx) };
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+            return { state: await loadState(ctx, me?.id ?? null) };
     },
   }),
 
@@ -1684,6 +1827,7 @@ export const Actions = {
       statusText: z.string().trim().max(110),
       pawnFx: z.enum(["none", "purple", "pink", "blueman", "gold", "allpowers", "everypower"]),
       avatarUrl: z.string().trim().max(450000),
+      token: z.string().max(200).optional(),
     }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
@@ -1760,7 +1904,8 @@ export const Actions = {
           avatarUrl: args.avatarUrl || null,
         })
         .where(eq(schema.profile.id, 1));
-            return { state: await loadState(ctx) };
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+            return { state: await loadState(ctx, me?.id ?? null) };
     },
   }),
 
@@ -2219,16 +2364,19 @@ export const Actions = {
   // Real voice: presence + WebRTC signaling
   // -------------------------------------------------------------------------
   voiceJoin: defineAction({
-    description: "Joins a room's voice call: registers this peer's presence and returns who else is in the call.",
+    description: "Joins a room's voice call: registers this peer's presence and returns who else is in the call. Only group members can join a room's voice.",
     request: z.object({
       roomId: z.string().min(1),
       peerId: z.string().min(1).max(80),
       displayName: z.string().min(1).max(80),
       pawn: z.string().min(1).max(8),
+      token: z.string().min(1).max(200),
     }),
     response: participantsResponse,
     async handler(ctx, args) {
-            const now = Date.now();
+            const user = await requireUser(ctx, args.token);
+      await requireRoomMember(user.id, args.roomId);
+      const now = Date.now();
       await db
         .insert(schema.voiceParticipants)
         .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, lastSeen: now })
@@ -2241,16 +2389,19 @@ export const Actions = {
   }),
 
   voiceHeartbeat: defineAction({
-    description: "Keeps a voice peer's presence alive with its mute/share state and returns the room's current call participants.",
+    description: "Keeps a voice peer's presence alive with its mute/share state and returns the room's current call participants. Only group members.",
     request: z.object({
       roomId: z.string().min(1),
       peerId: z.string().min(1).max(80),
       muted: z.boolean(),
       sharing: z.boolean(),
+      token: z.string().min(1).max(200),
     }),
     response: participantsResponse,
     async handler(ctx, args) {
-            await db
+            const user = await requireUser(ctx, args.token);
+      await requireRoomMember(user.id, args.roomId);
+      await db
         .update(schema.voiceParticipants)
         .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0 })
         .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
@@ -2259,11 +2410,13 @@ export const Actions = {
   }),
 
   voiceLeave: defineAction({
-    description: "Leaves a room's voice call: removes the peer's presence and its pending signals.",
-    request: z.object({ roomId: z.string().min(1), peerId: z.string().min(1).max(80) }),
+    description: "Leaves a room's voice call: removes the peer's presence and its pending signals. Only group members.",
+    request: z.object({ roomId: z.string().min(1), peerId: z.string().min(1).max(80), token: z.string().min(1).max(200) }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
-            await db
+            const user = await requireUser(ctx, args.token);
+      await requireRoomMember(user.id, args.roomId);
+      await db
         .delete(schema.voiceParticipants)
         .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
       await db
@@ -2277,26 +2430,31 @@ export const Actions = {
   }),
 
   voiceParticipants: defineAction({
-    description: "Lists who is currently in a room's voice call (presence fresher than 25 seconds).",
-    request: z.object({ roomId: z.string().min(1) }),
+    description: "Lists who is currently in a room's voice call (presence fresher than 25 seconds). Only group members can see it.",
+    request: z.object({ roomId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: participantsResponse,
     async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requireRoomMember(user.id, args.roomId);
       return { participants: await freshParticipants(ctx, args.roomId) };
     },
   }),
 
   signalSend: defineAction({
-    description: "Stores one WebRTC signaling message (offer, answer or ICE candidate) for another peer in the same voice room.",
+    description: "Stores one WebRTC signaling message (offer, answer or ICE candidate) for another peer in the same voice room. Only group members.",
     request: z.object({
       roomId: z.string().min(1),
       fromPeer: z.string().min(1).max(80),
       toPeer: z.string().min(1).max(80),
       kind: z.enum(["offer", "answer", "ice"]),
       payload: z.string().min(1).max(60000),
+      token: z.string().min(1).max(200),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
-            await db.insert(schema.voiceSignals).values({
+            const user = await requireUser(ctx, args.token);
+      await requireRoomMember(user.id, args.roomId);
+      await db.insert(schema.voiceSignals).values({
         roomId: args.roomId,
         fromPeer: args.fromPeer,
         toPeer: args.toPeer,
@@ -2309,15 +2467,17 @@ export const Actions = {
   }),
 
   signalPoll: defineAction({
-    description: "Returns WebRTC signaling messages addressed to this peer in a voice room since the given signal id.",
-    request: z.object({ roomId: z.string().min(1), peerId: z.string().min(1).max(80), sinceId: z.number().int().min(0) }),
+    description: "Returns WebRTC signaling messages addressed to this peer in a voice room since the given signal id. Only group members.",
+    request: z.object({ roomId: z.string().min(1), peerId: z.string().min(1).max(80), sinceId: z.number().int().min(0), token: z.string().min(1).max(200) }),
     response: z.object({
       signals: z.array(
         z.object({ id: z.number(), fromPeer: z.string(), kind: z.string(), payload: z.string() }),
       ),
     }),
     async handler(ctx, args) {
-            const rows = await db
+            const user = await requireUser(ctx, args.token);
+      await requireRoomMember(user.id, args.roomId);
+      const rows = await db
         .select()
         .from(schema.voiceSignals)
         .where(

@@ -98,7 +98,13 @@ async function handleAction(req: Request): Promise<Response> {
 }
 
 async function serveStatic(pathname: string): Promise<Response> {
-  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  // Links de convite (/invite/FNF-...) são rotas do app (SPA): servem o
+  // index.html para o cliente resolver o convite na tela de entrada.
+  // Outras rotas desconhecidas continuam 404.
+  const rel =
+    pathname === "/" || pathname === "/invite" || pathname.startsWith("/invite/")
+      ? "index.html"
+      : pathname.replace(/^\/+/, "");
   if (rel.includes("..")) return new Response("Not found", { status: 404 });
   const file = Bun.file(join(CLIENT_DIST, rel));
   if (await file.exists()) {
@@ -220,6 +226,17 @@ const server = Bun.serve({
         const users = await db.select().from(schema.users).where(eq(schema.users.id, session.userId));
         const user = users[0];
         if (!user) return json({ error: "Sessão expirada. Faça login de novo." }, 401);
+        // Privacidade: o token SFU só vale para a sala de voz de um grupo
+        // em que a conta é membro — assistir à tela alheia sem convite não
+        // existe, nem pelo SFU.
+        const roomRows = await db.select().from(schema.rooms).where(eq(schema.rooms.id, roomId));
+        const voiceRoom = roomRows[0];
+        if (!voiceRoom) return json({ error: "Sala não encontrada." }, 404);
+        const memberRows = await db
+          .select()
+          .from(schema.members)
+          .where(and(eq(schema.members.groupId, voiceRoom.groupId), eq(schema.members.userId, user.id)));
+        if (!memberRows[0]) return json({ error: "Você não é membro deste grupo." }, 403);
         const jwt = await mintLiveKitToken({
           identity: peerId,
           displayName: user.displayName,
