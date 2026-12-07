@@ -16,10 +16,14 @@ import { db } from "./db";
 import { POWERS_CATALOG } from "./powers";
 import * as schema from "./schema";
 import {
+  canonicalOrigin,
   exchangeCodeForSession,
+  getGoogleFailureReason,
   googleAuthUrl,
   googleNotConfiguredHtml,
   isGoogleConfigured,
+  oauthStateCookie,
+  readOAuthStateCookie,
 } from "./google-oauth";
 import {
   LIVEKIT_URL,
@@ -111,7 +115,11 @@ const server = Bun.serve({
   hostname: HOST,
   async fetch(req) {
     const url = new URL(req.url);
-    const origin = `${url.protocol}//${url.host}`;
+    // Origem pública canônica (PUBLIC_URL > RTCLOUD_URL > x-forwarded-proto
+    // > req.url): atrás do proxy da RTCloud, req.url chega como http://...,
+    // mas o Google precisa do MESMO redirect_uri no pedido e na troca do
+    // code — ver canonicalOrigin() em google-oauth.ts.
+    const origin = canonicalOrigin(req);
 
     if (req.method === "GET" && url.pathname === "/health") {
       try {
@@ -131,28 +139,47 @@ const server = Bun.serve({
     }
 
     if (req.method === "GET" && url.pathname === "/auth/google") {
-      const target = googleAuthUrl(origin);
-      if (!target) {
+      const auth = googleAuthUrl(origin);
+      if (!auth) {
         return new Response(googleNotConfiguredHtml(), {
           status: 503,
           headers: { "content-type": "text/html; charset=utf-8" },
         });
       }
-      return Response.redirect(target, 302);
+      // O state vai também num cookie HttpOnly de 10 min: se o processo
+      // reiniciar entre este pedido e o callback, o login não morre.
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: auth.url,
+          "set-cookie": oauthStateCookie(auth.state, origin),
+        },
+      });
     }
 
     if (req.method === "GET" && url.pathname === "/auth/google/callback") {
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
       const errParam = url.searchParams.get("error");
-      if (errParam || !code || !state) {
-        return Response.redirect(`/?google=erro`, 302);
+      if (errParam) {
+        console.error("[finfo] Google recusou o login no consentimento:", errParam);
+        return Response.redirect(`/?google=erro&motivo=google`, 302);
+      }
+      if (!code || !state) {
+        console.error("[finfo] Callback do Google sem code/state.");
+        return Response.redirect(`/?google=erro&motivo=state`, 302);
       }
       try {
-        const token = await exchangeCodeForSession(code, state, origin);
+        const token = await exchangeCodeForSession(code, state, origin, readOAuthStateCookie(req));
         return Response.redirect(`/?token=${encodeURIComponent(token)}`, 302);
-      } catch {
-        return Response.redirect(`/?google=erro`, 302);
+      } catch (err) {
+        // Nunca registrar code/token/segredo — só o motivo genérico.
+        console.error(
+          "[finfo] Falha no callback do Google:",
+          getGoogleFailureReason(err),
+          err instanceof Error ? err.message : "erro desconhecido",
+        );
+        return Response.redirect(`/?google=erro&motivo=${getGoogleFailureReason(err)}`, 302);
       }
     }
 
