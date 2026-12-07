@@ -81,6 +81,9 @@ ufw allow 7880/tcp
 ufw allow 3478/tcp
 ufw allow 3478/udp
 ufw allow 50000:50100/udp
+# Limpa a regra larga antiga (50000:60000), da primeira tentativa — inofensiva,
+# mas não é mais necessária com a faixa curta.
+ufw delete allow 50000:60000/udp 2>/dev/null || true
 ufw --force enable
 log "Firewall ativo:"
 ufw status | sed 's/^/  /'

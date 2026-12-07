@@ -15,7 +15,6 @@ turn:
 keys:
   ${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}
 room:
-  enabled: true
   auto_create: true
   empty_timeout: 300
   max_participants: 50
