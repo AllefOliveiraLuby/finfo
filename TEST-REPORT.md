@@ -1,5 +1,13 @@
 # TEST-REPORT — FinFo standalone
 
+## Correção 2026-12-07 12:53 — Painel do grupo com a caixa de convite quebrada
+
+- **Bug:** no painel do grupo (coluna estreita), a caixa "Chave de Convite do Grupo" ficava espremida numa linha horizontal: o rótulo quebrava palavra por palavra numa coluna vertical e o código aparecia cortado ("FN..."). Reportado pelo Allef com print.
+- **Causa:** `flex items-center justify-between` com os 3 botões (`shrink-0`) tomando ~150px dos ~240px da coluna, sobrando ~70px para rótulo + código.
+- **Correção:** `client/src/App.tsx` — caixa reestruturada em pilha vertical: rótulo numa linha, código inteiro numa linha (`break-all`, sem `truncate`), botões numa linha abaixo com `flex-wrap`.
+- **Verificação local:** `bun run typecheck` limpo; `bun run build` ok.
+- **Pendente:** subir ao GitHub, republicar na RTCloud (lembrar: o commit apaga o comando de início — regravar depois) e conferir o painel ao vivo com print.
+
 ## Correção 2026-12-07 12:36 — Link de convite abria página preta
 
 - **Bug:** `https://finfo.rtsystems.app/invite/FNF-...` abria página totalmente preta (título carregava, app não renderizava). Reproduzido ao vivo no Chrome do usuário com o link do grupo "tetste" (FNF-AZ83-91).
