@@ -43,7 +43,10 @@ jobs:
           projectPath: desktop/src-tauri
           # A URL do servidor vai em tauri.conf.json > app.windows[0].url.
           # Troque para o subdomínio real da RTCloud antes da primeira release.
-          args: --target nsis
+          # Sem --target: o Tauri compila para o alvo do runner e empacota em
+          # NSIS conforme bundle.targets do tauri.conf.json. "--target nsis"
+          # é inválido (nsis é formato de pacote, não alvo Rust) e quebrava
+          # o build com "Target nsis does not exist".
 
       - name: Publicar na Release
         uses: softprops/action-gh-release@v2
