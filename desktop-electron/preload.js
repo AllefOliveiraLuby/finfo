@@ -12,6 +12,25 @@
 //                                        links finfo://invite/<code>
 //                                        recebidos com o app aberto;
 //                                        retorna função para cancelar
+//   window.finfo.listCaptureSources() -> Promise<{ id, name, thumbnail,
+//                                        appIcon }[]> com as telas e
+//                                        janelas capturáveis (miniaturas
+//                                        como data URL; ver main.js)
+//   window.finfo.setCaptureSource(id, { audio }) -> grava a fonte para o
+//                                        próximo getDisplayMedia (o
+//                                        handler do main resolve com ela)
+//   window.finfo.getAudioInfo()     -> Promise<{ native: true, platform }>
+//                                        confirma o caminho de áudio
+//                                        nativo do desktop
+//   window.finfo.openGoogleAuth()   -> Promise<boolean>: abre o login
+//                                        Google no navegador do sistema
+//                                        (o Google bloqueia o login dentro
+//                                        da janela do Electron); o token
+//                                        volta por deep link finfo://auth
+//   window.finfo.onAuthToken(cb)    -> registra cb({ token?, error? })
+//                                        para o token do login Google que
+//                                        voltou pelo deep link; retorna
+//                                        função para cancelar
 //
 // Não há controles de janela aqui: a v1 usa a barra de título nativa.
 "use strict";
@@ -19,6 +38,12 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 const deepLinkListeners = new Set();
+const authTokenListeners = new Set();
+
+// Token do login Google que chegou antes de o cliente assinar onAuthToken
+// (a entrega acontece no did-finish-load e o React pode ainda não ter
+// montado o listener): fica guardado e é entregue na primeira assinatura.
+let pendingAuthToken = null;
 
 ipcRenderer.on("finfo:deep-link", (_event, payload) => {
   for (const listener of [...deepLinkListeners]) {
@@ -26,6 +51,23 @@ ipcRenderer.on("finfo:deep-link", (_event, payload) => {
       listener(payload);
     } catch (err) {
       console.error("[finfo] erro no listener de deep link:", err);
+    }
+  }
+});
+
+// Token do login Google que voltou pelo deep link finfo://auth
+// ({ token } no sucesso, { error } na falha). O main só envia depois
+// que o usuário completou o login no navegador do sistema.
+ipcRenderer.on("finfo:auth-token", (_event, payload) => {
+  if (authTokenListeners.size === 0) {
+    pendingAuthToken = payload;
+    return;
+  }
+  for (const listener of [...authTokenListeners]) {
+    try {
+      listener(payload);
+    } catch (err) {
+      console.error("[finfo] erro no listener de token de login:", err);
     }
   }
 });
@@ -44,6 +86,47 @@ contextBridge.exposeInMainWorld("finfo", {
     deepLinkListeners.add(callback);
     return () => {
       deepLinkListeners.delete(callback);
+    };
+  },
+
+  listCaptureSources: () => ipcRenderer.invoke("finfo:list-capture-sources"),
+
+  setCaptureSource: (id, opts) => {
+    if (typeof id !== "string" || !id) {
+      return Promise.reject(new TypeError("setCaptureSource espera um id de fonte"));
+    }
+    return ipcRenderer.invoke("finfo:set-capture-source", id, {
+      audio: opts?.audio === true,
+    });
+  },
+
+  getAudioInfo: () => ipcRenderer.invoke("finfo:get-audio-info"),
+
+  // Login Google no desktop: abre /auth/google?desktop=1 no navegador do
+  // sistema (o Google bloqueia o login dentro da janela do Electron) e
+  // o token volta por deep link finfo://auth (ver onAuthToken).
+  openGoogleAuth: () => ipcRenderer.invoke("finfo:open-google-auth"),
+
+  // Registra cb({ token?, error? }) para o token do login Google que
+  // voltou pelo deep link; retorna função para cancelar. Se o token já
+  // chegou antes da assinatura (a entrega é no did-finish-load e o React
+  // pode ainda não ter montado), entrega imediatamente.
+  onAuthToken: (callback) => {
+    if (typeof callback !== "function") {
+      throw new TypeError("onAuthToken espera uma função");
+    }
+    authTokenListeners.add(callback);
+    if (pendingAuthToken) {
+      const payload = pendingAuthToken;
+      pendingAuthToken = null;
+      try {
+        callback(payload);
+      } catch (err) {
+        console.error("[finfo] erro no listener de token de login:", err);
+      }
+    }
+    return () => {
+      authTokenListeners.delete(callback);
     };
   },
 });

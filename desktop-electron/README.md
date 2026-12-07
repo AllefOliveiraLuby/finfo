@@ -48,6 +48,33 @@ FINFO_SMOKE_TEST=1 xvfb-run -a npx electron . --no-sandbox
 Não há build do main/preload: são JavaScript puro, sem TypeScript, sem
 bundler.
 
+## Captura de tela e voz nativas (Electron)
+
+- **Captura de tela (`main.js` + `preload.js` + cliente):** o main libera
+  `media` e `display-capture` no handler da sessão e resolve todo
+  `getDisplayMedia` com `setDisplayMediaRequestHandler` — o renderer abre
+  o modal próprio (telas/janelas com miniaturas, opção de áudio do
+  sistema para telas), grava a escolha com `finfo:set-capture-source` e
+  só então chama `getDisplayMedia` (vale para P2P e SFU). O handler
+  valida o id contra um `getSources` fresco e, sem escolha gravada,
+  resolve com a primeira tela. Áudio do sistema = `loopback` (Windows).
+  O botão "⇄ Trocar fonte" no palco/PiP troca a fonte no meio da
+  transmissão sem sair da voz. No web, nada muda.
+- **Voz:** transporte continua WebRTC/Opus; o ganho nativo é a
+  enumeração/permissão pela sessão (rótulos sem a dança de permissão) e o
+  indicador "Áudio nativo (Electron)" em Configurações → Voz e Vídeo.
+- **RNNoise:** só o esqueleto em `native/rnnoise/` (`binding.gyp`,
+  `rnnoise.cc`, `index.js` com degradação graciosa, `README.md` com os
+  passos exatos para terminar no Windows + a alternativa WASM). O addon
+  NÃO é construído nem incluído no instalador; o workflow
+  `desktop-electron.yml` não ganhou passo de build nativo.
+- **Smoke test:** o `FINFO_SMOKE_TEST=1` agora também verifica no
+  renderer que `window.finfo` expõe `listCaptureSources` /
+  `setCaptureSource` / `getAudioInfo` e que `listCaptureSources`
+  responde (no Xvfb pode vir lista vazia ou só a tela — o que vale é não
+  travar e a superfície existir). Falha com exit code 1 se a superfície
+  estiver incompleta.
+
 ## Gerar o instalador (.exe)
 
 O build oficial é no GitHub Actions (abaixo) ou num PC Windows:
@@ -99,9 +126,38 @@ O renderer **não tem acesso ao Node** (`contextIsolation: true`,
 | `window.finfo.getVersion()` | `Promise<string>` — versão do app |
 | `window.finfo.getPlatform()` | `"win32"` / `"darwin"` / `"linux"` |
 | `window.finfo.onDeepLink(cb)` | registra `cb({ code, url })` para links `finfo://` recebidos com o app aberto; retorna função para cancelar |
+| `window.finfo.openGoogleAuth()` | `Promise<boolean>` — abre o login Google no navegador do sistema (ver abaixo) |
+| `window.finfo.onAuthToken(cb)` | registra `cb({ token?, error? })` para o token do login Google que voltou pelo deep link `finfo://auth`; retorna função para cancelar |
 
 Não há controles de janela na ponte: a v1 usa a barra de título nativa.
 Links externos (fora do domínio do FinFo) abrem no navegador padrão.
+
+## Login Google no desktop (navegador do sistema + deep link)
+
+O Google bloqueia o login dentro da janela do Electron: o user agent
+contém `Electron/…`, e o Google serve o fluxo restrito `GeneralOAuthLite`
+— na hora de entrar, mostra "This browser or app may not be secure"
+(erro `disallowed_useragent`). Por isso o login Google no app NÃO navega
+dentro da janela; o fluxo é:
+
+1. O botão "Continuar com o Google" chama `window.finfo.openGoogleAuth()`,
+   que abre `https://finfo.rtsystems.app/auth/google?desktop=1` no navegador
+   padrão do sistema.
+2. O servidor marca o fluxo desktop no `state` do OAuth (prefixo `d1.`)
+   e o Google autentica no navegador de verdade.
+3. O callback (`/auth/google/callback`) detecta o prefixo e, em vez de
+   redirecionar para `/?token=...` (que logaria no navegador, não no app),
+   serve uma página que volta para o app por `finfo://auth?token=<sessão>`
+   (com botão manual "Abrir o FinFo" se o redirecionamento automático
+   for bloqueado). Na falha, a página volta com `finfo://auth?error=<motivo>`.
+4. O main recebe o deep link (segunda instância no Windows, `open-url` no
+   macOS, argumento na abertura) e envia `finfo:auth-token` ao renderer;
+   o cliente guarda a sessão e entra, como no `/?token=...` do web.
+
+Não precisa de cliente OAuth novo no Google Cloud: o `redirect_uri`
+continua sendo `https://finfo.rtsystems.app/auth/google/callback` (o
+mesmo do cliente Web já registrado). O login web e o login por
+usuário/senha não mudam.
 
 ## Deep links (`finfo://invite/<code>`)
 
@@ -154,6 +210,9 @@ Bun → `bun install && bun run build` (raiz, compila o cliente) → `npm ci`
       num PC Windows e abrir o app
 - [ ] Clicar num link `finfo://invite/FNF-...` e confirmar que abre o app
       na tela do convite (app fechado e app aberto)
+- [ ] Login Google no `.exe`: clicar em "Continuar com o Google", entrar
+      com a conta no navegador do sistema e confirmar que o app abre já
+      logado (o login completo com conta real não foi testável no Linux)
 - [ ] Confirmar voz (WebRTC/LiveKit) e Go Live dentro da janela Electron
 - [ ] Decidir o updater (releases públicas vs. manual) e testar uma
       atualização de versão
