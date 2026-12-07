@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Bateria de testes da API standalone do FinFo (roda contra servidor local).
-# Uso: ./test-api.sh [base_url]  — padrão http://127.0.0.1:3123
+# Uso: ./test-api.sh [base_url] [db_path]  — padrões http://127.0.0.1:3123 e /tmp/finfo-test.db
+# O db_path (2º argumento) é o MESMO arquivo que o servidor sob teste usa
+# (DB_PATH): dois trechos do teste mexem direto no SQLite e precisam
+# acertar o banco certo — com o padrão fixo, o teste da interação expirada
+# atualizava um banco velho e falhava fora do caminho padrão.
 set -u
 BASE="${1:-http://127.0.0.1:3123}"
+DB="${2:-/tmp/finfo-test.db}"
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); echo "PASS: $1"; }
 bad()  { FAIL=$((FAIL+1)); echo "FAIL: $1 -- $2"; }
@@ -438,10 +443,731 @@ expect_err "trade sem item rejeitado" "itemLabel"
 act x createTrade '{"partnerId":"x","partnerName":"Ninguém","coinsOffered":999999,"itemLabel":"Power Rubi"}'
 expect_err "trade acima do saldo rejeitado" "Coins insuficientes"
 
+# 25. Plataforma de Desenvolvedores (Fase 1): portal + OAuth2 + bots
+# O segredo e os tokens vivem só em variáveis do shell — nunca vão para
+# arquivo nem para o log (nunca use `echo $SECRET` etc.).
+REDIR="http://localhost:9999/callback"
+act x createDevApp "{\"name\":\"App Teste Dev\",\"description\":\"App de teste da Fase 1\",\"token\":\"$TOKEN\"}"
+DEVAPPID=$(has "['data']['app']['id']")
+DEVCID=$(has "['data']['app']['clientId']")
+DEVSECRET=$(has "['data']['clientSecret']")
+[ -n "$DEVAPPID" ] && ok "createDevApp: $DEVAPPID" || bad "createDevApp" "$OUT"
+case "$DEVCID" in finfo_*) ok "createDevApp: clientId com prefixo finfo_";; *) bad "prefixo do clientId" "$DEVCID";; esac
+[ "${#DEVSECRET}" == "64" ] && ok "createDevApp: segredo em claro com 64 chars (só aqui)" || bad "segredo da app" "len=${#DEVSECRET}"
+act x listDevApps "{\"token\":\"$TOKEN\"}"
+case "$OUT" in
+  *client_secret_hash*|*clientSecretHash*|*clientSecret*) bad "listDevApps vaza segredo/hash" "$OUT" ;;
+  *) ok "listDevApps: sem segredo nem hash na resposta" ;;
+esac
+expect_eq "listDevApps: 1 app" "['data']['apps'].__len__()" "1"
+expect_eq "listDevApps: nome" "['data']['apps'][0]['name']" "App Teste Dev"
+act x getDevApp "{\"appId\":\"$DEVAPPID\",\"token\":\"$TOKEN_B\"}"
+expect_err "getDevApp de outro dono rejeitado" "Só o dono"
+act x updateDevApp "{\"appId\":\"$DEVAPPID\",\"redirectUris\":[\"http://evil.com/cb\"],\"token\":\"$TOKEN\"}"
+expect_err "redirect URI http público rejeitado" "Redirect URI inválido"
+act x updateDevApp "{\"appId\":\"$DEVAPPID\",\"redirectUris\":[\"$REDIR\"],\"token\":\"$TOKEN\"}"
+expect_eq "redirect URI localhost salvo" "['data']['app']['redirectUris'][0]" "$REDIR"
+# authorize: cliente ruim / redirect ruim / não-admin instalando bot
+CODE_HTTP=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/oauth2/authorize?client_id=finfo_nope&redirect_uri=$REDIR&response_type=code&scope=identify&state=s1&session=$TOKEN")
+[ "$CODE_HTTP" == "400" ] && ok "authorize com client_id ruim = 400" || bad "authorize client ruim" "$CODE_HTTP"
+CODE_HTTP=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/oauth2/authorize?client_id=$DEVCID&redirect_uri=http://evil.com/cb&response_type=code&scope=identify&state=s1&session=$TOKEN")
+[ "$CODE_HTTP" == "400" ] && ok "authorize com redirect_uri não registrado = 400" || bad "authorize redirect ruim" "$CODE_HTTP"
+OUT=$(curl -s "$BASE/oauth2/authorize?client_id=$DEVCID&redirect_uri=$REDIR&response_type=code&scope=identify%20bot&state=s1&group_id=$GID&session=$TOKEN_B")
+echo "$OUT" | grep -q "Só um admin pode instalar bots" && ok "authorize bot por não-admin = erro de admin" || bad "authorize bot não-admin" "$(echo "$OUT" | head -c 200)"
+# consentimento (round 1: scope identify) + negar
+rm -f /tmp/finfo-oauth-cookies.txt
+curl -s -c /tmp/finfo-oauth-cookies.txt "$BASE/oauth2/authorize?client_id=$DEVCID&redirect_uri=$REDIR&response_type=code&scope=identify&state=teste-estado&session=$TOKEN" -o /tmp/finfo-consent.html -w "%{http_code}" > /tmp/finfo-consent-code.txt
+[ "$(cat /tmp/finfo-consent-code.txt)" == "200" ] && ok "consentimento: 200" || bad "consentimento HTTP" "$(cat /tmp/finfo-consent-code.txt)"
+grep -q "App Teste Dev" /tmp/finfo-consent.html && ok "consentimento mostra o nome da app" || bad "consentimento sem nome" ""
+grep -q "identify" /tmp/finfo-consent.html && ok "consentimento mostra o scope pedido" || bad "consentimento sem scope" ""
+NONCE=$(grep -o 'name="nonce" value="[^"]*"' /tmp/finfo-consent.html | sed 's/.*value="//; s/"//')
+[ -n "$NONCE" ] && ok "consentimento traz nonce anti-CSRF" || bad "nonce do consentimento" ""
+LOC=$(curl -s -b /tmp/finfo-oauth-cookies.txt -o /dev/null -w "%{redirect_url}" -X POST "$BASE/oauth2/authorize" \
+  --data-urlencode "client_id=$DEVCID" --data-urlencode "redirect_uri=$REDIR" --data-urlencode "response_type=code" \
+  --data-urlencode "scope=identify" --data-urlencode "state=teste-estado" --data-urlencode "session=$TOKEN" \
+  --data-urlencode "nonce=$NONCE" --data-urlencode "decision=deny")
+case "$LOC" in
+  *"$REDIR?error=access_denied&state=teste-estado"*) ok "negar redireciona com error=access_denied + state" ;;
+  *) bad "negar" "$LOC" ;;
+esac
+# consentimento (round 1 de novo) + aprovar -> código
+curl -s -c /tmp/finfo-oauth-cookies.txt "$BASE/oauth2/authorize?client_id=$DEVCID&redirect_uri=$REDIR&response_type=code&scope=identify&state=teste-estado&session=$TOKEN" -o /tmp/finfo-consent.html
+NONCE=$(grep -o 'name="nonce" value="[^"]*"' /tmp/finfo-consent.html | sed 's/.*value="//; s/"//')
+LOC=$(curl -s -b /tmp/finfo-oauth-cookies.txt -o /dev/null -w "%{redirect_url}" -X POST "$BASE/oauth2/authorize" \
+  --data-urlencode "client_id=$DEVCID" --data-urlencode "redirect_uri=$REDIR" --data-urlencode "response_type=code" \
+  --data-urlencode "scope=identify" --data-urlencode "state=teste-estado" --data-urlencode "session=$TOKEN" \
+  --data-urlencode "nonce=$NONCE" --data-urlencode "decision=approve")
+case "$LOC" in
+  *"$REDIR?code="*"&state=teste-estado"*) ok "aprovar redireciona com code + state" ;;
+  *) bad "aprovar" "$LOC" ;;
+esac
+DEVCODE=$(echo "$LOC" | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
+[ "${#DEVCODE}" == "64" ] && ok "código de autorização com 64 chars" || bad "código" "len=${#DEVCODE}"
+# trocar o código por tokens + /oauth2/@me
+OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$DEVCID:$DEVSECRET" -d "grant_type=authorization_code&code=$DEVCODE&redirect_uri=$REDIR")
+DEVAT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+DEVRT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('refresh_token',''))")
+[ "${#DEVAT}" == "64" ] && [ "${#DEVRT}" == "64" ] && ok "troca do código: access + refresh tokens" || bad "troca do código" "$OUT"
+OUT=$(curl -s "$BASE/oauth2/@me" -H "Authorization: Bearer $DEVAT")
+expect_eq "@me: username do usuário" "['user']['username']" "usuario_teste"
+expect_eq "@me: nome da app" "['app']['name']" "App Teste Dev"
+expect_eq "@me: scopes" "['scopes']" "['identify']"
+OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$DEVCID:$DEVSECRET" -d "grant_type=authorization_code&code=$DEVCODE&redirect_uri=$REDIR")
+echo "$OUT" | grep -q "invalid_grant" && ok "reuso do mesmo código falha" || bad "reuso do código" "$OUT"
+# refresh rotaciona; o refresh antigo morre
+OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$DEVCID:$DEVSECRET" -d "grant_type=refresh_token&refresh_token=$DEVRT")
+DEVAT2=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+DEVRT2=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('refresh_token',''))")
+[ "${#DEVAT2}" == "64" ] && [ "$DEVAT2" != "$DEVAT" ] && ok "refresh rotaciona o access token" || bad "refresh" "$OUT"
+OUT=$(curl -s "$BASE/oauth2/@me" -H "Authorization: Bearer $DEVAT2")
+expect_eq "@me com o token renovado" "['user']['username']" "usuario_teste"
+OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$DEVCID:$DEVSECRET" -d "grant_type=refresh_token&refresh_token=$DEVRT")
+echo "$OUT" | grep -q "invalid_grant" && ok "refresh antigo não vale mais" || bad "refresh antigo" "$OUT"
+OUT=$(curl -s "$BASE/oauth2/@me" -H "Authorization: Bearer token-invalido")
+echo "$OUT" | grep -q "invalid_token" && ok "@me com token inválido = 401 invalid_token" || bad "@me inválido" "$OUT"
+# instalar o bot (round 2: scope identify+bot + group_id) — A é admin do grupo
+curl -s -c /tmp/finfo-oauth-cookies.txt "$BASE/oauth2/authorize?client_id=$DEVCID&redirect_uri=$REDIR&response_type=code&scope=identify%20bot&state=bot-estado&group_id=$GID&session=$TOKEN" -o /tmp/finfo-consent.html
+grep -q "App Teste Dev" /tmp/finfo-consent.html && grep -q "Cidadela Teste" /tmp/finfo-consent.html && ok "consentimento do bot mostra app + grupo" || bad "consentimento do bot" ""
+NONCE=$(grep -o 'name="nonce" value="[^"]*"' /tmp/finfo-consent.html | sed 's/.*value="//; s/"//')
+LOC=$(curl -s -b /tmp/finfo-oauth-cookies.txt -o /dev/null -w "%{redirect_url}" -X POST "$BASE/oauth2/authorize" \
+  --data-urlencode "client_id=$DEVCID" --data-urlencode "redirect_uri=$REDIR" --data-urlencode "response_type=code" \
+  --data-urlencode "scope=identify bot" --data-urlencode "state=bot-estado" --data-urlencode "group_id=$GID" \
+  --data-urlencode "session=$TOKEN" --data-urlencode "nonce=$NONCE" --data-urlencode "decision=approve")
+case "$LOC" in
+  *"$REDIR?code="*"&state=bot-estado"*) ok "aprovar com bot redireciona com code" ;;
+  *) bad "aprovar com bot" "$LOC" ;;
+esac
+act x getState "{\"token\":\"$TOKEN\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+bots=[m for m in ms if m['id']=='bot-$DEVAPPID']
+assert len(bots)==1 and bots[0]['name']=='App Teste Dev' and bots[0]['pawn']=='🤖', ms
+" <<<"$OUT" && ok "bot instalado: linha de membro bot-<app> com 🤖 no getState" || bad "bot no getState" "$OUT"
+act x listBotGroups "{\"appId\":\"$DEVAPPID\",\"token\":\"$TOKEN\"}"
+expect_eq "listBotGroups: 1 grupo" "['data']['groups'].__len__()" "1"
+expect_eq "listBotGroups: nome do grupo" "['data']['groups'][0]['name']" "Cidadela Teste"
+# token do bot vale no @me como bot
+act x rotateBotToken "{\"appId\":\"$DEVAPPID\",\"token\":\"$TOKEN\"}"
+DEVBOT=$(has "['data']['botToken']")
+[ "${#DEVBOT}" == "64" ] && ok "rotateBotToken: token com 64 chars" || bad "token do bot" "len=${#DEVBOT}"
+OUT=$(curl -s "$BASE/oauth2/@me" -H "Authorization: Bearer $DEVBOT")
+expect_eq "@me com token do bot: user null" "['user']" "None"
+expect_eq "@me com token do bot: bot true" "['bot']" "True"
+# regenerar o segredo invalida o antigo (round 3)
+act x regenerateDevAppSecret "{\"appId\":\"$DEVAPPID\",\"token\":\"$TOKEN\"}"
+DEVSECRET2=$(has "['data']['clientSecret']")
+[ "${#DEVSECRET2}" == "64" ] && [ "$DEVSECRET2" != "$DEVSECRET" ] && ok "regenerar segredo: novo segredo diferente" || bad "regenerar segredo" ""
+curl -s -c /tmp/finfo-oauth-cookies.txt "$BASE/oauth2/authorize?client_id=$DEVCID&redirect_uri=$REDIR&response_type=code&scope=identify&state=s3&session=$TOKEN" -o /tmp/finfo-consent.html
+NONCE=$(grep -o 'name="nonce" value="[^"]*"' /tmp/finfo-consent.html | sed 's/.*value="//; s/"//')
+LOC=$(curl -s -b /tmp/finfo-oauth-cookies.txt -o /dev/null -w "%{redirect_url}" -X POST "$BASE/oauth2/authorize" \
+  --data-urlencode "client_id=$DEVCID" --data-urlencode "redirect_uri=$REDIR" --data-urlencode "response_type=code" \
+  --data-urlencode "scope=identify" --data-urlencode "state=s3" --data-urlencode "session=$TOKEN" \
+  --data-urlencode "nonce=$NONCE" --data-urlencode "decision=approve")
+DEVCODE3=$(echo "$LOC" | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
+OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$DEVCID:$DEVSECRET" -d "grant_type=authorization_code&code=$DEVCODE3&redirect_uri=$REDIR")
+echo "$OUT" | grep -q "invalid_client" && ok "segredo antigo não troca mais o código" || bad "segredo antigo" "$OUT"
+OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$DEVCID:$DEVSECRET2" -d "grant_type=authorization_code&code=$DEVCODE3&redirect_uri=$REDIR")
+echo "$OUT" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d.get('access_token'), d" && ok "segredo novo troca o código" || bad "segredo novo" "$OUT"
+# remover o bot do grupo; apagar a app remove tudo
+act x removeBotFromGroup "{\"appId\":\"$DEVAPPID\",\"groupId\":\"$GID\",\"token\":\"$TOKEN\"}"
+expect_eq "removeBotFromGroup ok" "['data']['ok']" "True"
+act x getState "{\"token\":\"$TOKEN\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+assert not any(m['id']=='bot-$DEVAPPID' for m in ms), ms
+" <<<"$OUT" && ok "bot removido: some do getState" || bad "bot ainda no getState" "$OUT"
+act x deleteDevApp "{\"appId\":\"$DEVAPPID\",\"token\":\"$TOKEN\"}"
+expect_eq "deleteDevApp ok" "['data']['ok']" "True"
+act x getDevApp "{\"appId\":\"$DEVAPPID\",\"token\":\"$TOKEN\"}"
+expect_err "app apagada não existe mais" "não encontrada"
+act x listDevApps "{\"token\":\"$TOKEN\"}"
+expect_eq "listDevApps vazio após apagar" "['data']['apps'].__len__()" "0"
+OUT=$(curl -s "$BASE/oauth2/@me" -H "Authorization: Bearer $DEVAT2")
+echo "$OUT" | grep -q "invalid_token" && ok "tokens da app apagada morrem no @me" || bad "token após apagar app" "$OUT"
+
+# 26. REST API v1 (Fase 2): Bearer auth, scopes, membership, rate limit
+# Tokens da v1 vivem só em variáveis do shell — nunca vão para arquivo
+# nem para o log (nunca use `echo $V1AT` etc.).
+v1() { # v1 <method> <path> <token|-> [json-body] -> corpo em $OUT, HTTP em $V1HTTP
+  local m="$1" p="$2" tok="${3:-}" body="${4:-}"
+  local args=(-s -w "\n%{http_code}" -X "$m" "$BASE$p")
+  [ -n "$tok" ] && [ "$tok" != "-" ] && args+=(-H "Authorization: Bearer $tok")
+  [ -n "$body" ] && args+=(-H 'content-type: application/json' -d "$body")
+  local raw; raw=$(curl "${args[@]}")
+  V1HTTP="${raw##*$'\n'}"
+  OUT="${raw%$'\n'*}"
+}
+expect_v1_http() { # expect_v1_http <nome> <http-esperado>
+  [ "$V1HTTP" == "$2" ] && ok "$1" || bad "$1" "HTTP esperado [$2], veio [$V1HTTP] <- $OUT"
+}
+expect_v1_err() { # expect_v1_err <nome> <http> <trecho-da-mensagem>
+  if [ "$V1HTTP" == "$2" ] && echo "$OUT" | grep -F -q "\"code\":$2" && echo "$OUT" | grep -F -q "$3"; then ok "$1"; else bad "$1" "HTTP=$V1HTTP <- $OUT"; fi
+}
+oauth_code_v1() { # oauth_code_v1 <scope> <session> [group_id] [client_id] -> imprime o code
+  local scope="$1" sess="$2" gid="${3:-}" cid="${4:-$V1CID}"
+  local q="client_id=$cid&redirect_uri=$REDIR&response_type=code&scope=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$scope")&state=v1-estado&session=$sess"
+  [ -n "$gid" ] && q="$q&group_id=$gid"
+  curl -s -c /tmp/finfo-oauth-cookies.txt "$BASE/oauth2/authorize?$q" -o /tmp/finfo-consent.html
+  local nonce; nonce=$(grep -o 'name="nonce" value="[^"]*"' /tmp/finfo-consent.html | sed 's/.*value="//; s/"//')
+  local loc; loc=$(curl -s -b /tmp/finfo-oauth-cookies.txt -o /dev/null -w "%{redirect_url}" -X POST "$BASE/oauth2/authorize" \
+    --data-urlencode "client_id=$cid" --data-urlencode "redirect_uri=$REDIR" --data-urlencode "response_type=code" \
+    --data-urlencode "scope=$scope" --data-urlencode "state=v1-estado" --data-urlencode "session=$sess" \
+    ${gid:+--data-urlencode "group_id=$gid"} \
+    --data-urlencode "nonce=$nonce" --data-urlencode "decision=approve")
+  echo "$loc" | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p'
+}
+oauth_exchange_v1() { # oauth_exchange_v1 <code> <secret> -> token json em $OUT
+  OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$V1CID:$2" -d "grant_type=authorization_code&code=$1&redirect_uri=$REDIR")
+}
+# gateway (descoberta, sem auth) + app nova para a v1
+v1 GET /api/v1/gateway -
+expect_v1_http "v1 gateway: 200 sem auth" "200"
+# Origem http local -> ws:// (wss:// só em origem https, ver getGatewayUrl).
+echo "$OUT" | grep -F -q '"url":"ws://' && echo "$OUT" | grep -F -q '/gateway"' && ok "v1 gateway: url ws://.../gateway" || bad "v1 gateway url" "$OUT"
+act x createDevApp "{\"name\":\"App Teste API v1\",\"description\":\"App de teste da Fase 2\",\"token\":\"$TOKEN\"}"
+V1APPID=$(has "['data']['app']['id']"); V1CID=$(has "['data']['app']['clientId']"); V1SECRET=$(has "['data']['clientSecret']")
+[ -n "$V1APPID" ] && ok "v1: createDevApp $V1APPID" || bad "v1 createDevApp" "$OUT"
+act x updateDevApp "{\"appId\":\"$V1APPID\",\"redirectUris\":[\"$REDIR\"],\"token\":\"$TOKEN\"}"
+expect_eq "v1: redirect URI salvo" "['data']['app']['redirectUris'][0]" "$REDIR"
+# token de usuário A com todos os scopes de dados
+V1CODE=$(oauth_code_v1 "identify groups.read messages.read messages.write members.read" "$TOKEN")
+[ "${#V1CODE}" == "64" ] && ok "v1: código OAuth2 de A" || bad "v1 código de A" "len=${#V1CODE}"
+oauth_exchange_v1 "$V1CODE" "$V1SECRET"
+V1AT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+V1RT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('refresh_token',''))")
+[ "${#V1AT}" == "64" ] && [ "${#V1RT}" == "64" ] && ok "v1: token de usuário de A" || bad "v1 token de A" "$OUT"
+# token só com identify (scope insuficiente para o resto)
+V1IDCODE=$(oauth_code_v1 "identify" "$TOKEN")
+oauth_exchange_v1 "$V1IDCODE" "$V1SECRET"
+V1IDAT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+[ "${#V1IDAT}" == "64" ] && ok "v1: token só-identify" || bad "v1 token identify" "$OUT"
+# token de usuário B (membro, não-admin) com os scopes de dados
+V1BCODE=$(oauth_code_v1 "identify groups.read messages.read messages.write members.read" "$TOKEN_B")
+oauth_exchange_v1 "$V1BCODE" "$V1SECRET"
+V1BAT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+[ "${#V1BAT}" == "64" ] && ok "v1: token de usuário de B" || bad "v1 token de B" "$OUT"
+# instalar o bot no grupo (A é admin) + token do bot
+oauth_code_v1 "identify bot" "$TOKEN" "$GID" > /dev/null
+act x getState "{\"token\":\"$TOKEN\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+bots=[m for m in ms if m['id']=='bot-$V1APPID']
+assert len(bots)==1 and bots[0]['pawn']=='🤖', ms
+" <<<"$OUT" && ok "v1: bot instalado no grupo" || bad "v1 bot no grupo" "$OUT"
+act x rotateBotToken "{\"appId\":\"$V1APPID\",\"token\":\"$TOKEN\"}"
+V1BOT=$(has "['data']['botToken']")
+[ "${#V1BOT}" == "64" ] && ok "v1: token do bot" || bad "v1 token do bot" "len=${#V1BOT}"
+# /users/@me: auth e identidade
+v1 GET /api/v1/users/@me -
+expect_v1_err "v1 @me sem token = 401" "401" "Authorization"
+v1 GET /api/v1/users/@me "token-invalido"
+expect_v1_err "v1 @me com token inválido = 401" "401" "inválido"
+v1 GET /api/v1/users/@me "$V1AT"
+expect_v1_http "v1 @me usuário = 200" "200"
+expect_eq "v1 @me: username" "['username']" "usuario_teste"
+expect_eq "v1 @me: displayName" "['displayName']" "Usuário Renomeado"
+case "$OUT" in *email*) bad "v1 @me vaza e-mail" "$OUT" ;; *) ok "v1 @me: sem e-mail na resposta" ;; esac
+v1 GET /api/v1/users/@me "$V1BOT"
+expect_eq "v1 @me bot: bot true" "['bot']" "True"
+expect_eq "v1 @me bot: id bot-<app>" "['id']" "bot-$V1APPID"
+expect_eq "v1 @me bot: username = nome da app" "['username']" "App Teste API v1"
+# /users/:id: só quem compartilha um grupo
+v1 GET /api/v1/users/$UID_B "$V1AT"
+expect_v1_http "v1 GET /users/B (mesmo grupo) = 200" "200"
+expect_eq "v1 /users/B: displayName" "['displayName']" "Segundo Usuário"
+case "$OUT" in *email*) bad "v1 /users/B vaza e-mail" "$OUT" ;; *) ok "v1 /users/B: sem e-mail" ;; esac
+v1 GET /api/v1/users/$UID_A "$V1AT"
+expect_eq "v1 /users/A (eu mesmo)" "['username']" "usuario_teste"
+v1 GET /api/v1/users/usr-que-nao-existe "$V1AT"
+expect_v1_err "v1 /users/inexistente = 404" "404" "não encontrado"
+act x registerAccount '{"displayName":"Quinto Usuário","username":"usuario_e","email":"e@teste.com","password":"senha123"}'
+UID_E=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' -d "{\"action\":\"getSession\",\"args\":{\"token\":\"$(has "['data']['token']")\"}}" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['account']['id'])")
+v1 GET /api/v1/users/$UID_E "$V1AT"
+expect_v1_err "v1 /users/E (sem grupo em comum) = 404" "404" "não encontrado"
+# /groups: lista por scope e por identidade
+v1 GET /api/v1/groups "$V1IDAT"
+expect_v1_err "v1 /groups sem groups.read = 403" "403" "groups.read"
+v1 GET /api/v1/groups "$V1AT"
+expect_v1_http "v1 /groups usuário = 200" "200"
+python3 -c "
+import sys,json
+gs=json.load(sys.stdin)
+assert any(g['id']=='$GID' and g['name']=='Cidadela Teste' for g in gs), gs
+assert all(set(g)=={'id','name','icon','isSupreme'} for g in gs), gs
+" <<<"$OUT" && ok "v1 /groups: inclui o grupo de A, só campos públicos" || bad "v1 /groups" "$OUT"
+v1 GET /api/v1/groups "$V1BOT"
+python3 -c "
+import sys,json
+gs=json.load(sys.stdin)
+assert any(g['id']=='$GID' for g in gs), gs
+" <<<"$OUT" && ok "v1 /groups bot: inclui o grupo instalado" || bad "v1 /groups bot" "$OUT"
+# POST /groups: cria (usuário), bot não pode, nome inválido não pode
+v1 POST /api/v1/groups "$V1AT" '{"name":"Grupo via API v1","icon":"🚀"}'
+expect_v1_http "v1 POST /groups = 201" "201"
+V1GID=$(has "['id']"); V1GCODE=$(has "['inviteCode']")
+[ -n "$V1GID" ] && ok "v1: grupo criado $V1GID" || bad "v1 criar grupo" "$OUT"
+case "$V1GCODE" in FNF-*) ok "v1: convite do grupo novo com prefixo FNF-";; *) bad "v1 convite do grupo" "$V1GCODE";; esac
+v1 POST /api/v1/groups "$V1BOT" '{"name":"Grupo do bot"}'
+expect_v1_err "v1 POST /groups como bot = 403" "403" "Bots não podem criar grupos"
+v1 POST /api/v1/groups "$V1AT" '{"name":""}'
+expect_v1_err "v1 POST /groups sem nome = 400" "400" "1 a 60"
+v1 POST /api/v1/groups "$V1AT" "{\"name\":\"$(python3 -c "print('x'*61)")\"}"
+expect_v1_err "v1 POST /groups nome com 61 chars = 400" "400" "1 a 60"
+# GET /groups/:id: membros veem, bot fora do grupo não
+v1 GET /api/v1/groups/$GID "$V1AT"
+expect_v1_http "v1 GET /groups/:id = 200" "200"
+expect_eq "v1 /groups/:id: memberCount 5 (A,B,C,D + bot)" "['memberCount']" "5"
+expect_eq "v1 /groups/:id: inviteCode" "['inviteCode']" "$CODE"
+v1 GET /api/v1/groups/$V1GID "$V1BOT"
+expect_v1_err "v1 /groups/:id com bot não-instalado = 404" "404" "não encontrado"
+# /groups/:id/members: scope members.read + lista com o bot
+v1 GET /api/v1/groups/$GID/members "$V1IDAT"
+expect_v1_err "v1 /members sem members.read = 403" "403" "members.read"
+v1 GET /api/v1/groups/$GID/members "$V1AT"
+expect_v1_http "v1 /members = 200" "200"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)
+bots=[m for m in ms if m['isBot']]
+assert len(bots)==1 and bots[0]['id']=='bot-$V1APPID' and bots[0]['pawn']=='🤖', ms
+mine=[m for m in ms if m['userId']=='$UID_A']
+assert len(mine)==1 and mine[0]['name']=='Usuário Renomeado (Fundador)', ms
+assert all('email' not in m for m in ms), ms
+" <<<"$OUT" && ok "v1 /members: bot marcado isBot, fundador com userId, sem e-mail" || bad "v1 /members" "$OUT"
+# /groups/:id/rooms: listar e criar (só admin; bot e não-admin não)
+v1 GET /api/v1/groups/$GID/rooms "$V1AT"
+expect_v1_http "v1 /rooms = 200" "200"
+python3 -c "
+import sys,json
+rs=json.load(sys.stdin)
+assert any(r['id']=='$RID' and r['name']=='Sala Principal' for r in rs), rs
+" <<<"$OUT" && ok "v1 /rooms: inclui a Sala Principal" || bad "v1 /rooms" "$OUT"
+v1 POST /api/v1/groups/$GID/rooms "$V1BAT" '{"name":"Sala da B"}'
+expect_v1_err "v1 POST /rooms como não-admin = 403" "403" "admin"
+v1 POST /api/v1/groups/$GID/rooms "$V1BOT" '{"name":"Sala do bot"}'
+expect_v1_err "v1 POST /rooms como bot = 403" "403" "Bots não podem criar salas"
+v1 POST /api/v1/groups/$GID/rooms "$V1AT" '{"name":""}'
+expect_v1_err "v1 POST /rooms sem nome = 400" "400" "1 a 60"
+v1 POST /api/v1/groups/$GID/rooms "$V1AT" '{"name":"Sala via API v1"}'
+expect_v1_http "v1 POST /rooms como admin = 201" "201"
+V1RID2=$(has "['id']")
+[ -n "$V1RID2" ] && ok "v1: sala criada $V1RID2" || bad "v1 criar sala" "$OUT"
+# /rooms/:id/messages: listar (ordem cronológica), limit, scopes, não-membro
+v1 GET "/api/v1/rooms/$RID/messages" "$V1AT"
+expect_v1_http "v1 GET /messages = 200" "200"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)
+assert len(ms)>0, ms
+assert [m['id'] for m in ms]==sorted(m['id'] for m in ms), 'fora de ordem'
+assert any(m['text']=='Mensagem da A' for m in ms), ms
+assert all(set(m)=={'id','senderId','senderName','pawn','text','image','edited','createdAt','usedPowers'} for m in ms), ms
+" <<<"$OUT" && ok "v1 /messages: cronológica, com a msg da A, só campos públicos" || bad "v1 /messages" "$OUT"
+v1 GET "/api/v1/rooms/$RID/messages?limit=2" "$V1AT"
+expect_eq "v1 /messages?limit=2: 2 itens" ".__len__()" "2"
+v1 GET "/api/v1/rooms/$RID/messages?limit=0" "$V1AT"
+expect_v1_err "v1 /messages?limit=0 = 400" "400" "1 e 200"
+v1 GET "/api/v1/rooms/$RID/messages?limit=201" "$V1AT"
+expect_v1_err "v1 /messages?limit=201 = 400" "400" "1 e 200"
+v1 GET "/api/v1/rooms/$RID/messages?limit=abc" "$V1AT"
+expect_v1_err "v1 /messages?limit=abc = 400" "400" "número inteiro"
+v1 GET "/api/v1/rooms/$RID/messages" "$V1IDAT"
+expect_v1_err "v1 /messages sem messages.read = 403" "403" "messages.read"
+v1 GET "/api/v1/rooms/$RID/messages" "$V1BOT"
+expect_v1_http "v1 /messages como bot instalado = 200" "200"
+V1NEWROOM=$(curl -s "$BASE/api/v1/groups/$V1GID/rooms" -H "Authorization: Bearer $V1AT" | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['id'])")
+v1 GET "/api/v1/rooms/$V1NEWROOM/messages" "$V1BOT"
+expect_v1_err "v1 /messages do grupo sem o bot = 404" "404" "não encontrado"
+# POST /rooms/:id/messages: usuário, bot, validações
+v1 POST "/api/v1/rooms/$RID/messages" "$V1AT" '{"text":"Olá via API v1 (ruby) com power que não possuo"}'
+expect_v1_http "v1 POST /messages usuário = 201" "201"
+expect_eq "v1 msg usuário: remetente" "['senderName']" "Usuário Renomeado (Fundador)"
+expect_eq "v1 msg usuário: senderId" "['senderId']" "mem-$UID_A"
+expect_eq "v1 msg usuário: power não possuído fica puro (usedPowers vazio)" "['usedPowers']" "[]"
+V1MID_A=$(has "['id']")
+v1 POST "/api/v1/rooms/$RID/messages" "$V1BOT" '{"text":"Olá, sou o bot da API v1"}'
+expect_v1_http "v1 POST /messages bot = 201" "201"
+expect_eq "v1 msg bot: remetente = nome da app" "['senderName']" "App Teste API v1"
+expect_eq "v1 msg bot: peão 🤖" "['pawn']" "🤖"
+expect_eq "v1 msg bot: senderId" "['senderId']" "bot-$V1APPID"
+V1MID_BOT=$(has "['id']")
+# a mensagem do bot aparece no chat normal (mesma tabela messages)
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200,\"token\":\"$TOKEN\"}"
+python3 -c "
+import sys,json
+ms={m['id']: m for m in json.load(sys.stdin)['data']['messages']}
+b=ms[$V1MID_BOT]
+assert b['senderName']=='App Teste API v1' and b['senderId']=='bot-$V1APPID' and b['authorId'] is None, b
+a=ms[$V1MID_A]
+assert a['senderName']=='Usuário Renomeado (Fundador)' and a['authorId']=='$UID_A', a
+" <<<"$OUT" && ok "v1: msgs da API aparecem no chat normal (bot authorId null, usuário com authorId)" || bad "v1 msgs no chat" "$OUT"
+v1 POST "/api/v1/rooms/$RID/messages" "$V1AT" '{}'
+expect_v1_err "v1 POST /messages vazio = 400" "400" "Escreva uma mensagem"
+v1 POST "/api/v1/rooms/$RID/messages" "$V1AT" "{\"text\":\"$(python3 -c "print('x'*2001)")\"}"
+expect_v1_err "v1 POST /messages texto >2000 = 400" "400" "2000 caracteres"
+v1 POST "/api/v1/rooms/$RID/messages" "$V1AT" '{"text":"x","image":"data:image/png;base64,!!!"}'
+expect_v1_err "v1 POST /messages imagem inválida = 400" "400" "Imagem inválida"
+v1 POST "/api/v1/rooms/$RID/messages" "$V1IDAT" '{"text":"sem scope"}'
+expect_v1_err "v1 POST /messages sem messages.write = 403" "403" "messages.write"
+# DELETE /rooms/:id/messages/:id: autor, admin, bot (só a própria)
+v1 POST "/api/v1/rooms/$RID/messages" "$V1BAT" '{"text":"Mensagem da B via API v1"}'
+V1MID_B=$(has "['id']")
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_B" "$V1AT"
+expect_v1_http "v1 DELETE msg da B por A (admin) = 200" "200"
+expect_eq "v1 DELETE admin: ok" "['ok']" "True"
+v1 POST "/api/v1/rooms/$RID/messages" "$V1BAT" '{"text":"Mensagem da B 2 via API v1"}'
+V1MID_B2=$(has "['id']")
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_B2" "$V1BAT"
+expect_eq "v1 DELETE msg própria por B: ok" "['ok']" "True"
+v1 POST "/api/v1/rooms/$RID/messages" "$V1AT" '{"text":"Mensagem da A 2 via API v1"}'
+V1MID_A2=$(has "['id']")
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_A2" "$V1BAT"
+expect_v1_err "v1 DELETE msg de A por B (não-autor, não-admin) = 403" "403" "Só quem escreveu"
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_A2" "$V1BOT"
+expect_v1_err "v1 DELETE msg de A pelo bot = 403" "403" "próprias mensagens"
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_BOT" "$V1BOT"
+expect_eq "v1 DELETE msg própria do bot: ok" "['ok']" "True"
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_A2" "$V1AT"
+expect_eq "v1 DELETE msg própria de A: ok" "['ok']" "True"
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_A2" "$V1AT"
+expect_v1_err "v1 DELETE msg já apagada = 404" "404" "não encontrada"
+v1 DELETE "/api/v1/rooms/$RID/messages/$V1MID_A" "$V1AT"
+expect_eq "v1 DELETE msg (ruby) de A: ok" "['ok']" "True"
+# rate limit: token novo (via refresh) só para este teste — 120/min
+OUT=$(curl -s -X POST "$BASE/oauth2/token" -u "$V1CID:$V1SECRET" -d "grant_type=refresh_token&refresh_token=$V1RT")
+V1RLAT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+[ "${#V1RLAT}" == "64" ] && ok "v1: token novo para o teste de rate limit" || bad "v1 token rate limit" "$OUT"
+RL_LAST=""; RL_429=0
+for i in $(seq 1 121); do
+  RL_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/v1/users/@me" -H "Authorization: Bearer $V1RLAT")
+  [ "$RL_CODE" == "429" ] && RL_429=$((RL_429+1))
+  RL_LAST="$RL_CODE"
+done
+[ "$RL_LAST" == "429" ] && [ "$RL_429" == "1" ] && ok "v1 rate limit: 121ª chamada = 429 (só 1 bloqueio)" || bad "v1 rate limit" "última=$RL_LAST bloqueios=$RL_429"
+RL_HEADERS=$(curl -s -D - -o /dev/null "$BASE/api/v1/users/@me" -H "Authorization: Bearer $V1RLAT")
+echo "$RL_HEADERS" | grep -qi "retry-after" && ok "v1 rate limit: 429 traz Retry-After" || bad "v1 Retry-After" "$RL_HEADERS"
+
+# 27. Gateway + slash commands (Fase 3): opcodes, eventos, registro de
+# comandos, invocação, callback (resposta, efêmero, adiado, erros) e o
+# ping-bot de exemplo de ponta a ponta. Tokens vivem só em variáveis
+# do shell — nunca vão para arquivo nem para o log.
+P3ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# app nova para o ping-bot + token do bot + instalação no grupo
+act x createDevApp "{\"name\":\"App Ping Bot\",\"description\":\"App de teste da Fase 3\",\"token\":\"$TOKEN\"}"
+PINGAPPID=$(has "['data']['app']['id']"); PINGCID=$(has "['data']['app']['clientId']")
+[ -n "$PINGAPPID" ] && ok "p3: createDevApp ping-bot $PINGAPPID" || bad "p3 createDevApp" "$OUT"
+act x updateDevApp "{\"appId\":\"$PINGAPPID\",\"redirectUris\":[\"$REDIR\"],\"token\":\"$TOKEN\"}"
+expect_eq "p3: redirect URI do ping-bot salvo" "['data']['app']['redirectUris'][0]" "$REDIR"
+act x rotateBotToken "{\"appId\":\"$PINGAPPID\",\"token\":\"$TOKEN\"}"
+PINGBOT=$(has "['data']['botToken']")
+[ "${#PINGBOT}" == "64" ] && ok "p3: token do bot do ping-bot" || bad "p3 token do bot" "len=${#PINGBOT}"
+# O teste de refresh da §26 rotacionou (apagou) o V1AT: um token novo
+# de usuário A, com os scopes de dados, para os testes daqui em diante.
+P3CODE=$(oauth_code_v1 "identify groups.read messages.read messages.write members.read" "$TOKEN")
+oauth_exchange_v1 "$P3CODE" "$V1SECRET"
+P3AT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+[ "${#P3AT}" == "64" ] && ok "p3: token de usuário novo de A" || bad "p3 token de A" "$OUT"
+oauth_code_v1 "identify bot" "$TOKEN" "$GID" "$PINGCID" > /dev/null
+act x getState "{\"token\":\"$TOKEN\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+bots=[m for m in ms if m['id']=='bot-$PINGAPPID']
+assert len(bots)==1 and bots[0]['pawn']=='🤖', ms
+" <<<"$OUT" && ok "p3: bot do ping-bot instalado no grupo" || bad "p3 bot no grupo" "$OUT"
+# registro de comandos: ok, inválidos, upsert, limites
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"ping\",\"description\":\"Responde Pong!\",\"token\":\"$TOKEN\"}"
+PINGCMDID=$(has "['data']['command']['id']")
+[ -n "$PINGCMDID" ] && ok "p3: /ping registrado $PINGCMDID" || bad "p3 registrar ping" "$OUT"
+expect_eq "p3: /ping nome" "['data']['command']['name']" "ping"
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"Ping\",\"description\":\"maiúsculo\",\"token\":\"$TOKEN\"}"
+expect_err "p3: nome maiúsculo rejeitado" "Nome de comando inválido"
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"com espaco\",\"description\":\"com espaço\",\"token\":\"$TOKEN\"}"
+expect_err "p3: nome com espaço rejeitado" "Nome de comando inválido"
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"semdesc\",\"description\":\"\",\"token\":\"$TOKEN\"}"
+expect_err "p3: descrição vazia rejeitada" "description"
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"bad\",\"description\":\"tipo ruim\",\"options\":[{\"name\":\"x\",\"description\":\"x\",\"type\":8}],\"token\":\"$TOKEN\"}"
+expect_err "p3: tipo de opção inválido rejeitado" "Tipo de opção inválido"
+BIGARGS=$(PINGAPPID="$PINGAPPID" TOK="$TOKEN" python3 -c "
+import json,os
+opts=[{'name':f'o{i}','description':'d','type':3} for i in range(26)]
+print(json.dumps({'appId':os.environ['PINGAPPID'],'name':'big','description':'muitas opções','options':opts,'token':os.environ['TOK']}))
+")
+act x registerDevAppCommand "$BIGARGS"
+expect_err "p3: mais de 25 opções rejeitado" "no máximo 25"
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"ping\",\"description\":\"Responde Pong! (atualizado)\",\"token\":\"$TOKEN\"}"
+expect_eq "p3: upsert pelo nome mantém o id" "['data']['command']['id']" "$PINGCMDID"
+expect_eq "p3: upsert atualiza a descrição" "['data']['command']['description']" "Responde Pong! (atualizado)"
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"ping-eph\",\"description\":\"Responde só para você\",\"token\":\"$TOKEN\"}"
+[ -n "$(has "['data']['command']['id']")" ] && ok "p3: /ping-eph registrado" || bad "p3 registrar ping-eph" "$OUT"
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"ping-slow\",\"description\":\"Responde com atraso\",\"token\":\"$TOKEN\"}"
+[ -n "$(has "['data']['command']['id']")" ] && ok "p3: /ping-slow registrado" || bad "p3 registrar ping-slow" "$OUT"
+act x listDevAppCommands "{\"appId\":\"$PINGAPPID\",\"token\":\"$TOKEN\"}"
+expect_eq "p3: listDevAppCommands traz 3" "['data']['commands'].__len__()" "3"
+act x listDevAppCommands "{\"appId\":\"$PINGAPPID\",\"token\":\"$TOKEN_B\"}"
+expect_err "p3: listDevAppCommands de outro dono rejeitado" "Só o dono"
+# apagar: temporário, por não-dono, e apagar de novo
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"temp\",\"description\":\"temporário\",\"token\":\"$TOKEN\"}"
+TEMPCMD=$(has "['data']['command']['id']")
+act x deleteDevAppCommand "{\"appId\":\"$PINGAPPID\",\"commandId\":\"$TEMPCMD\",\"token\":\"$TOKEN_B\"}"
+expect_err "p3: apagar comando de outro dono rejeitado" "Só o dono"
+act x deleteDevAppCommand "{\"appId\":\"$PINGAPPID\",\"commandId\":\"$TEMPCMD\",\"token\":\"$TOKEN\"}"
+expect_eq "p3: deleteDevAppCommand ok" "['data']['ok']" "True"
+act x deleteDevAppCommand "{\"appId\":\"$PINGAPPID\",\"commandId\":\"$TEMPCMD\",\"token\":\"$TOKEN\"}"
+expect_err "p3: apagar comando já apagado rejeitado" "não encontrado"
+act x listDevAppCommands "{\"appId\":\"$PINGAPPID\",\"token\":\"$TOKEN\"}"
+expect_eq "p3: listDevAppCommands volta a 3" "['data']['commands'].__len__()" "3"
+# comandos do grupo: membro vê, não-membro não
+act x listGroupCommands "{\"groupId\":\"$GID\",\"token\":\"$TOKEN_B\"}"
+python3 -c "
+import sys,json
+cs=json.load(sys.stdin)['data']['commands']
+ping=[c for c in cs if c['name']=='ping']
+assert len(ping)==1 and ping[0]['appName']=='App Ping Bot' and ping[0]['appId']=='$PINGAPPID', cs
+assert len(cs)==3, cs
+" <<<"$OUT" && ok "p3: listGroupCommands traz os 3 comandos com appName" || bad "p3 listGroupCommands" "$OUT"
+act x loginAccount '{"identifier":"usuario_e","password":"senha123"}'
+TOKEN_E=$(has "['data']['token']")
+act x listGroupCommands "{\"groupId\":\"$GID\",\"token\":\"$TOKEN_E\"}"
+expect_err "p3: listGroupCommands de não-membro rejeitado" "não é membro"
+# gateway: url, Hello + Ready, token inválido, MESSAGE_CREATE, resume
+WSURL=$(curl -s "$BASE/api/v1/gateway" | python3 -c "import sys,json; print(json.load(sys.stdin)['url'])")
+case "$WSURL" in ws://*/gateway) ok "p3: gateway url $WSURL";; *) bad "p3 gateway url" "$WSURL";; esac
+node "$P3ROOT/test-gateway.mjs" "$WSURL" "$PINGBOT" ready > /tmp/finfo-gw-ready.log 2>&1
+if [ "$?" == "0" ] && grep -q "READY" /tmp/finfo-gw-ready.log && grep -q "HELLO" /tmp/finfo-gw-ready.log && grep -q "$GID" /tmp/finfo-gw-ready.log; then ok "p3: gateway Hello + Identify + Ready (grupo listado)"; else bad "p3 gateway ready" "$(cat /tmp/finfo-gw-ready.log)"; fi
+node "$P3ROOT/test-gateway.mjs" "$WSURL" "token-invalido" invalid > /tmp/finfo-gw-inv.log 2>&1
+if [ "$?" == "0" ] && grep -q "INVALID_SESSION" /tmp/finfo-gw-inv.log; then ok "p3: gateway token inválido = op 9"; else bad "p3 gateway invalid" "$(cat /tmp/finfo-gw-inv.log)"; fi
+node "$P3ROOT/test-gateway.mjs" "$WSURL" "$PINGBOT" message > /tmp/finfo-gw-msg.log 2>&1 &
+GW_PID=$!
+sleep 1
+v1 POST "/api/v1/rooms/$RID/messages" "$P3AT" '{"text":"Mensagem para o gateway"}'
+expect_v1_http "p3: msg postada via API para o gateway" "201"
+GW_OK=0
+for i in $(seq 1 24); do grep -q "MESSAGE_CREATE" /tmp/finfo-gw-msg.log && { GW_OK=1; break; }; sleep 0.5; done
+if [ "$GW_OK" == "1" ] && grep -F -q "Mensagem para o gateway" /tmp/finfo-gw-msg.log; then ok "p3: gateway MESSAGE_CREATE chega com o texto"; else bad "p3 gateway MESSAGE_CREATE" "$(cat /tmp/finfo-gw-msg.log)"; fi
+wait $GW_PID 2>/dev/null
+node "$P3ROOT/test-gateway.mjs" "$WSURL" "$PINGBOT" resume > /tmp/finfo-gw-resume.log 2>&1
+if [ "$?" == "0" ] && grep -q "RESUMED" /tmp/finfo-gw-resume.log; then ok "p3: gateway resume reanexa a sessão"; else bad "p3 gateway resume" "$(cat /tmp/finfo-gw-resume.log)"; fi
+# invocar sem bot conectado e comando inexistente
+act x registerDevAppCommand "{\"appId\":\"$V1APPID\",\"name\":\"solo\",\"description\":\"Sem bot conectado\",\"token\":\"$TOKEN\"}"
+act x runAppCommand "{\"token\":\"$TOKEN\",\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"commandName\":\"solo\"}"
+expect_err "p3: invocar sem bot conectado = erro claro" "O bot não está conectado ao gateway."
+act x runAppCommand "{\"token\":\"$TOKEN\",\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"commandName\":\"naoexiste\"}"
+expect_err "p3: comando inexistente rejeitado" "não encontrado neste grupo"
+act x runAppCommand "{\"token\":\"$TOKEN_B\",\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"commandName\":\"ping\"}"
+expect_err "p3: invocar sem bot conectado (ping) = erro claro" "O bot não está conectado ao gateway."
+# ping-bot de ponta a ponta
+FINFO_URL="$BASE" FINFO_BOT_TOKEN="$PINGBOT" FINFO_APP_ID="$PINGAPPID" node "$P3ROOT/examples/ping-bot/index.mjs" > /tmp/finfo-pingbot.log 2>&1 &
+PINGBOT_PID=$!
+BOT_OK=0
+for i in $(seq 1 20); do grep -q "pronto!" /tmp/finfo-pingbot.log && { BOT_OK=1; break; }; sleep 0.5; done
+[ "$BOT_OK" == "1" ] && ok "p3: ping-bot conectado e pronto" || bad "p3 ping-bot pronto" "$(cat /tmp/finfo-pingbot.log)"
+act x runAppCommand "{\"token\":\"$TOKEN\",\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"commandName\":\"ping\"}"
+expect_eq "p3: runAppCommand /ping: appId" "['data']['interaction']['appId']" "$PINGAPPID"
+INT_PING=$(has "['data']['interaction']['id']")
+case "$INT_PING" in int-*) ok "p3: runAppCommand devolve interaction int-...";; *) bad "p3 interaction id" "$INT_PING";; esac
+PONG_OK=0
+for i in $(seq 1 20); do
+  act x listMessages "{\"roomId\":\"$RID\",\"limit\":200,\"token\":\"$TOKEN\"}"
+  echo "$OUT" | grep -F -q "Pong!" && { PONG_OK=1; break; }
+  sleep 0.5
+done
+[ "$PONG_OK" == "1" ] && ok "p3: ping-bot responde Pong! no chat" || bad "p3 Pong no chat" "$OUT"
+grep -q "INTERACTION_CREATE /ping" /tmp/finfo-pingbot.log && ok "p3: ping-bot recebeu INTERACTION_CREATE" || bad "p3 bot log" "$(cat /tmp/finfo-pingbot.log)"
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200,\"token\":\"$TOKEN\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['messages']
+pong=[m for m in ms if m['text']=='Pong! 🏓']
+assert len(pong)==1 and pong[0]['senderId']=='bot-$PINGAPPID' and pong[0]['authorId'] is None, ms
+" <<<"$OUT" && ok "p3: Pong! é do bot (senderId bot-<app>, authorId null)" || bad "p3 Pong remetente" "$OUT"
+# efêmero: só quem invocou vê
+act x runAppCommand "{\"token\":\"$TOKEN\",\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"commandName\":\"ping-eph\"}"
+EPH_OK=0
+for i in $(seq 1 20); do
+  act x listMessages "{\"roomId\":\"$RID\",\"limit\":200,\"token\":\"$TOKEN\"}"
+  echo "$OUT" | grep -F -q "Pong secreto" && { EPH_OK=1; break; }
+  sleep 0.5
+done
+[ "$EPH_OK" == "1" ] && ok "p3: efêmero visível para quem invocou" || bad "p3 efêmero para A" "$OUT"
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200,\"token\":\"$TOKEN_B\"}"
+case "$OUT" in *"Pong secreto"*) bad "p3 efêmero: B não deveria ver (listMessages)" "$OUT";; *) ok "p3: efêmero invisível para B no listMessages";; esac
+v1 GET "/api/v1/rooms/$RID/messages?limit=200" "$V1BAT"
+case "$OUT" in *"Pong secreto"*) bad "p3 efêmero: B não deveria ver (API v1)" "$OUT";; *) ok "p3: efêmero invisível para B na API v1";; esac
+v1 GET "/api/v1/rooms/$RID/messages?limit=200" "$P3AT"
+case "$OUT" in *"Pong secreto"*) ok "p3: efêmero visível para A na API v1";; *) bad "p3 efêmero para A na v1" "$OUT";; esac
+# adiado: type 5 e depois type 4 posta uma vez; o segundo type 4 falha
+act x runAppCommand "{\"token\":\"$TOKEN\",\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"commandName\":\"ping-slow\"}"
+INT_SLOW=$(has "['data']['interaction']['id']")
+SLOW_OK=0
+for i in $(seq 1 20); do
+  act x listMessages "{\"roomId\":\"$RID\",\"limit\":200,\"token\":\"$TOKEN\"}"
+  echo "$OUT" | grep -F -q "Pong devagar" && { SLOW_OK=1; break; }
+  sleep 0.5
+done
+[ "$SLOW_OK" == "1" ] && ok "p3: adiado responde depois (Pong devagar no chat)" || bad "p3 Pong devagar" "$OUT"
+v1 POST "/api/v1/interactions/$INT_SLOW/callback" "$PINGBOT" '{"type":4,"data":{"content":"de novo"}}'
+expect_v1_err "p3: segundo type 4 na mesma interação = 400" "400" "já foi respondida"
+# callback: token de outra app = 403; token de usuário = 403; expirada = 410
+act x registerDevAppCommand "{\"appId\":\"$PINGAPPID\",\"name\":\"noop\",\"description\":\"O bot ignora\",\"token\":\"$TOKEN\"}"
+act x runAppCommand "{\"token\":\"$TOKEN\",\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"commandName\":\"noop\"}"
+INT_NOOP=$(has "['data']['interaction']['id']")
+case "$INT_NOOP" in int-*) ok "p3: interação /noop criada";; *) bad "p3 noop id" "$INT_NOOP";; esac
+v1 POST "/api/v1/interactions/$INT_NOOP/callback" "$V1BOT" '{"type":4,"data":{"content":"x"}}'
+expect_v1_err "p3: callback com token de outra app = 403" "403" "outra aplicação"
+v1 POST "/api/v1/interactions/$INT_NOOP/callback" "$P3AT" '{"type":4,"data":{"content":"x"}}'
+expect_v1_err "p3: callback com token de usuário = 403" "403" "Só o bot"
+v1 POST "/api/v1/interactions/int-que-nao-existe/callback" "$PINGBOT" '{"type":4,"data":{"content":"x"}}'
+expect_v1_err "p3: callback de interação inexistente = 404" "404" "não encontrada"
+python3 -c "
+import sqlite3, sys
+c=sqlite3.connect('$DB')
+c.execute('update dev_interactions set expires_at=1 where id=?', ('$INT_NOOP',))
+c.commit()
+n=c.execute('select count(*) from dev_interactions where id=? and expires_at=1', ('$INT_NOOP',)).fetchone()[0]
+print('expirada:', n)
+sys.exit(0 if n == 1 else 1)
+" || bad "p3: expirar interação no banco de teste" "o UPDATE não achou $INT_NOOP em $DB"
+v1 POST "/api/v1/interactions/$INT_NOOP/callback" "$PINGBOT" '{"type":4,"data":{"content":"tarde demais"}}'
+expect_v1_err "p3: callback de interação expirada = 410" "410" "expirada"
+kill $PINGBOT_PID 2>/dev/null; wait $PINGBOT_PID 2>/dev/null
+
+# 28. Activities + Rich Presence (Fase 4): registro de atividade no
+# portal, lançamento (só membros de grupos com o bot), SDK servido,
+# POST/GET/DELETE de presença, presença na lista de membros e
+# PRESENCE_UPDATE no gateway.
+# token de usuário de E (não-membro do grupo) com scopes de dados
+ECODE=$(oauth_code_v1 "identify groups.read members.read" "$TOKEN_E")
+oauth_exchange_v1 "$ECODE" "$V1SECRET"
+V1EAT=$(echo "$OUT" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))")
+[ "${#V1EAT}" == "64" ] && ok "p4: token de usuário de E" || bad "p4 token de E" "$OUT"
+# registrar atividade: ok, URLs inválidas, nome longo, não-dono, upsert
+act x registerDevAppActivity "{\"appId\":\"$V1APPID\",\"name\":\"Jogo da Velha\",\"description\":\"Velha de exemplo\",\"url\":\"https://exemplo.com/velha/\",\"token\":\"$TOKEN\"}"
+ACTID=$(has "['data']['activity']['id']")
+[ -n "$ACTID" ] && ok "p4: registerDevAppActivity $ACTID" || bad "p4 registrar atividade" "$OUT"
+expect_eq "p4: atividade nome" "['data']['activity']['name']" "Jogo da Velha"
+act x registerDevAppActivity "{\"appId\":\"$V1APPID\",\"name\":\"http-publico\",\"url\":\"http://example.com/velha/\",\"token\":\"$TOKEN\"}"
+expect_err "p4: URL http em host público rejeitada" "URL da atividade inválida"
+act x registerDevAppActivity "{\"appId\":\"$V1APPID\",\"name\":\"ftp\",\"url\":\"ftp://example.com/velha/\",\"token\":\"$TOKEN\"}"
+expect_err "p4: URL ftp rejeitada" "URL da atividade inválida"
+act x registerDevAppActivity "{\"appId\":\"$V1APPID\",\"name\":\"$(python3 -c "print('x'*61)")\",\"url\":\"https://exemplo.com/velha/\",\"token\":\"$TOKEN\"}"
+expect_err "p4: nome com 61 chars rejeitado" "60"
+act x registerDevAppActivity "{\"appId\":\"$V1APPID\",\"name\":\"de-outro\",\"url\":\"https://exemplo.com/velha/\",\"token\":\"$TOKEN_B\"}"
+expect_err "p4: registrar atividade de outro dono rejeitado" "Só o dono"
+act x registerDevAppActivity "{\"appId\":\"$V1APPID\",\"name\":\"Jogo da Velha\",\"url\":\"https://exemplo.com/velha-v2/\",\"token\":\"$TOKEN\"}"
+expect_eq "p4: upsert pelo nome mantém o id" "['data']['activity']['id']" "$ACTID"
+expect_eq "p4: upsert atualiza a URL" "['data']['activity']['url']" "https://exemplo.com/velha-v2/"
+act x listDevAppActivities "{\"appId\":\"$V1APPID\",\"token\":\"$TOKEN\"}"
+expect_eq "p4: listDevAppActivities traz 1" "['data']['activities'].__len__()" "1"
+act x listDevAppActivities "{\"appId\":\"$V1APPID\",\"token\":\"$TOKEN_B\"}"
+expect_err "p4: listDevAppActivities de outro dono rejeitado" "Só o dono"
+# atividades do grupo: membro vê, não-membro não, grupo sem bot vazio
+act x listGroupActivities "{\"groupId\":\"$GID\",\"token\":\"$TOKEN_B\"}"
+python3 -c "
+import sys,json
+aa=json.load(sys.stdin)['data']['activities']
+assert len(aa)==1 and aa[0]['name']=='Jogo da Velha' and aa[0]['appName']=='App Teste API v1' and aa[0]['url']=='https://exemplo.com/velha-v2/', aa
+" <<<"$OUT" && ok "p4: listGroupActivities traz a atividade com appName" || bad "p4 listGroupActivities" "$OUT"
+act x listGroupActivities "{\"groupId\":\"$GID\",\"token\":\"$TOKEN_E\"}"
+expect_err "p4: listGroupActivities de não-membro rejeitado" "não é membro"
+act x listGroupActivities "{\"groupId\":\"$V1GID\",\"token\":\"$TOKEN\"}"
+expect_eq "p4: grupo sem bot: lista de atividades vazia" "['data']['activities'].__len__()" "0"
+# SDK servido em /activity-sdk.js
+OUT=$(curl -s "$BASE/activity-sdk.js")
+if echo "$OUT" | grep -q "FinfoActivity" && echo "$OUT" | grep -q "postMessage" && echo "$OUT" | grep -q "getContext"; then ok "p4: /activity-sdk.js serve o SDK (FinfoActivity + getContext)"; else bad "p4 activity-sdk.js" "$(echo "$OUT" | head -c 200)"; fi
+# presença REST: definir, ler de volta, grupo, membros, validações
+v1 POST /api/v1/users/@me/presence "$P3AT" '{"name":"Jogo da Velha","details":"Você 2 × 1 FinFo","state":"Jogando"}'
+expect_v1_http "p4: POST presença = 200" "200"
+expect_eq "p4: POST presença devolve o nome" "['presence']['name']" "Jogo da Velha"
+expect_eq "p4: POST presença devolve details" "['presence']['details']" "Você 2 × 1 FinFo"
+v1 GET /api/v1/users/@me/presence "$P3AT"
+expect_v1_http "p4: GET minha presença = 200" "200"
+expect_eq "p4: GET presença de volta" "['presence']['name']" "Jogo da Velha"
+v1 GET "/api/v1/groups/$GID/presence" "$V1BAT"
+expect_v1_http "p4: GET presença do grupo = 200" "200"
+python3 -c "
+import sys,json
+ps=json.load(sys.stdin)
+assert any(p['user_id']=='$UID_A' and p['presence']['name']=='Jogo da Velha' and p['member_id']=='mem-$UID_A' for p in ps), ps
+" <<<"$OUT" && ok "p4: presença do grupo traz A com member_id" || bad "p4 presença do grupo" "$OUT"
+v1 GET "/api/v1/groups/$GID/members" "$V1BAT"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)
+mine=[m for m in ms if m['userId']=='$UID_A']
+assert len(mine)==1 and mine[0].get('presence') and mine[0]['presence']['name']=='Jogo da Velha', ms
+bots=[m for m in ms if m['isBot']]
+assert all(m.get('presence') is None for m in bots), ms
+" <<<"$OUT" && ok "p4: /members traz a presença de A e null no bot" || bad "p4 /members presença" "$OUT"
+v1 POST /api/v1/users/@me/presence "$P3AT" "{\"name\":\"$(python3 -c "print('x'*129)")\"}"
+expect_v1_err "p4: POST presença com nome >128 = 400" "400" "128 caracteres"
+v1 POST /api/v1/users/@me/presence "$P3AT" '{"details":"sem nome"}'
+expect_v1_err "p4: POST presença sem name = 400" "400" "name é obrigatório"
+v1 POST /api/v1/users/@me/presence "$V1BOT" '{"name":"Bot jogando"}'
+expect_v1_err "p4: POST presença como bot = 403" "403" "token de usuário"
+v1 GET "/api/v1/groups/$GID/presence" "$V1IDAT"
+expect_v1_err "p4: GET presença do grupo sem members.read = 403" "403" "members.read"
+v1 GET "/api/v1/groups/$GID/presence" "$V1EAT"
+expect_v1_err "p4: GET presença do grupo como não-membro = 404" "404" "não encontrado"
+v1 GET /api/v1/users/@me/presence -
+expect_v1_err "p4: GET presença sem token = 401" "401" "Authorization"
+# gateway: PRESENCE_UPDATE chega a quem está conectado no grupo
+node "$P3ROOT/test-gateway.mjs" "$WSURL" "$P3AT" presence > /tmp/finfo-gw-pres.log 2>&1 &
+GW_PRES_PID=$!
+PRES_READY=0
+for i in $(seq 1 20); do grep -q "READY" /tmp/finfo-gw-pres.log && { PRES_READY=1; break; }; sleep 0.5; done
+[ "$PRES_READY" == "1" ] && ok "p4: gateway cliente de presença conectado (READY)" || bad "p4 gateway presença READY" "$(cat /tmp/finfo-gw-pres.log)"
+v1 POST /api/v1/users/@me/presence "$P3AT" '{"name":"Presença Gateway","details":"teste","state":"Jogando"}'
+expect_v1_http "p4: POST presença para o gateway = 200" "200"
+PRES_OK=0
+for i in $(seq 1 24); do grep -q "PRESENCE_UPDATE" /tmp/finfo-gw-pres.log && { PRES_OK=1; break; }; sleep 0.5; done
+if [ "$PRES_OK" == "1" ] && grep -F -q "Presença Gateway" /tmp/finfo-gw-pres.log && grep -F -q "user=$UID_A" /tmp/finfo-gw-pres.log; then ok "p4: gateway PRESENCE_UPDATE chega com o nome e o usuário"; else bad "p4 gateway PRESENCE_UPDATE" "$(cat /tmp/finfo-gw-pres.log)"; fi
+wait $GW_PRES_PID 2>/dev/null
+# limpar: POST vazio, POST sem corpo e DELETE
+v1 POST /api/v1/users/@me/presence "$P3AT" '{}'
+expect_v1_http "p4: POST presença vazia = 200" "200"
+expect_eq "p4: POST vazio limpa a presença" "['presence']" "None"
+v1 GET /api/v1/users/@me/presence "$P3AT"
+expect_eq "p4: GET após limpar = null" "['presence']" "None"
+v1 GET "/api/v1/groups/$GID/presence" "$V1BAT"
+expect_eq "p4: presença do grupo vazia após limpar" ".__len__()" "0"
+v1 POST /api/v1/users/@me/presence "$P3AT" '{"name":"De novo"}'
+expect_eq "p4: presença definida de novo" "['presence']['name']" "De novo"
+v1 POST /api/v1/users/@me/presence "$P3AT"
+expect_v1_http "p4: POST presença sem corpo = 200" "200"
+expect_eq "p4: POST sem corpo limpa a presença" "['presence']" "None"
+v1 POST /api/v1/users/@me/presence "$P3AT" '{"name":"Para o DELETE"}'
+expect_eq "p4: presença definida para o DELETE" "['presence']['name']" "Para o DELETE"
+v1 DELETE /api/v1/users/@me/presence "$P3AT"
+expect_v1_http "p4: DELETE presença = 200" "200"
+expect_eq "p4: DELETE limpa a presença" "['presence']" "None"
+# action setMyPresence + presença no getState (lista de membros do cliente)
+act x setMyPresence "{\"name\":\"Jogo da Velha\",\"details\":\"Você 2 × 1 FinFo\",\"token\":\"$TOKEN\"}"
+expect_eq "p4: setMyPresence devolve a presença" "['data']['presence']['name']" "Jogo da Velha"
+act x getState "{\"token\":\"$TOKEN\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+mine=[m for m in ms if m.get('isSelf')]
+assert len(mine)==1 and mine[0].get('presence') and mine[0]['presence']['name']=='Jogo da Velha', ms
+" <<<"$OUT" && ok "p4: getState traz a presença na lista de membros" || bad "p4 getState presença" "$OUT"
+act x setMyPresence "{\"token\":\"$TOKEN\"}"
+expect_eq "p4: setMyPresence vazio limpa" "['data']['presence']" "None"
+# apagar atividade: ok, de novo rejeitado, lista vazia
+act x deleteDevAppActivity "{\"appId\":\"$V1APPID\",\"activityId\":\"$ACTID\",\"token\":\"$TOKEN\"}"
+expect_eq "p4: deleteDevAppActivity ok" "['data']['ok']" "True"
+act x deleteDevAppActivity "{\"appId\":\"$V1APPID\",\"activityId\":\"$ACTID\",\"token\":\"$TOKEN\"}"
+expect_err "p4: apagar atividade já apagada rejeitado" "não encontrada"
+act x listDevAppActivities "{\"appId\":\"$V1APPID\",\"token\":\"$TOKEN\"}"
+expect_eq "p4: listDevAppActivities vazio após apagar" "['data']['activities'].__len__()" "0"
+
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
 import sqlite3
-c = sqlite3.connect("/tmp/finfo-test.db")
+c = sqlite3.connect("$DB")
 print("users:", c.execute("select count(*) from users").fetchone()[0])
 print("groups:", [r[0] for r in c.execute("select name from groups")])
 print("messages:", c.execute("select count(*) from messages").fetchone()[0])

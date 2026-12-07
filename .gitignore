@@ -1,6 +1,7 @@
 node_modules/
 client/dist/
 server/dist/
+desktop-electron/dist/
 data/
 *.db
 *.db-wal
