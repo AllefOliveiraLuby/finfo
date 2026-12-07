@@ -37,9 +37,13 @@ expect_eq "estado inicial: 0 powers" "['data']['ownedMagics'].__len__()" "0"
 # de teste principal vira a conta nº 101, SEM o grant — os testes de
 # "sem power" (§7, §10, §26) dependem disso. O grant em si é testado
 # no §33 com a conta nº 1 e a nº 100 daqui.
+# LGPD (migração 0017): todo cadastro exige data de nascimento (18+) +
+# os dois aceites — por isso CADA registerAccount desta bateria leva
+# dateOfBirth 631152000000 (1990-01-01, 36 anos) + acceptedPrivacy e
+# acceptedTerms true. Sem eles o cadastro é rejeitado (ver §35).
 TOKEN_F1=""; TOKEN_F100=""
 for i in $(seq 1 100); do
-  act x registerAccount "{\"displayName\":\"Filler $i\",\"username\":\"filler$i\",\"email\":\"filler$i@teste.com\",\"password\":\"senha123\"}"
+  act x registerAccount "{\"displayName\":\"Filler $i\",\"username\":\"filler$i\",\"email\":\"filler$i@teste.com\",\"password\":\"senha123\",\"dateOfBirth\":631152000000,\"acceptedPrivacy\":true,\"acceptedTerms\":true}"
   T=$(has "['data']['token']")
   [ "$i" = "1" ] && TOKEN_F1="$T"
   [ "$i" = "100" ] && TOKEN_F100="$T"
@@ -47,13 +51,13 @@ done
 [ -n "$TOKEN_F1" ] && [ -n "$TOKEN_F100" ] && ok "100 fillers criados (vagas do grant)" || bad "fillers" "sem token"
 
 # 3. registro
-act x registerAccount '{"displayName":"Usuário Teste","username":"usuario_teste","email":"usuario@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Usuário Teste","username":"usuario_teste","email":"usuario@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 TOKEN=$(has "['data']['token']")
 [ -n "$TOKEN" ] && [ "$TOKEN" != "None" ] && ok "registro cria conta + token" || bad "registro" "$OUT"
 expect_eq "registro: username" "['data']['account']['username']" "usuario_teste"
 
 # 4. registro duplicado rejeitado
-act x registerAccount '{"displayName":"Outro","username":"usuario_teste","email":"outro@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Outro","username":"usuario_teste","email":"outro@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 expect_err "registro duplicado rejeitado" "já está em uso"
 
 # 5. sessão válida / login errado / login certo
@@ -230,7 +234,7 @@ act x updateDisplayName "{\"token\":\"sessao-invalida\",\"displayName\":\"X\"}"
 expect_err "updateDisplayName sem sessão rejeitado" "Sessão expirada"
 
 # 17. apagar/editar mensagem, só o autor (Task 5)
-act x registerAccount '{"displayName":"Segundo Usuário","username":"usuario_b","email":"b@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Segundo Usuário","username":"usuario_b","email":"b@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 TOKEN_B=$(has "['data']['token']")
 [ -n "$TOKEN_B" ] && [ "$TOKEN_B" != "None" ] && ok "segundo usuário registrado" || bad "segundo usuário" "$OUT"
 UID_A=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' -d "{\"action\":\"getSession\",\"args\":{\"token\":\"$TOKEN\"}}" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['account']['id'])")
@@ -401,7 +405,7 @@ expect_eq "getState sem token: 0 grupos" "['data']['groups'].__len__()" "0"
 # 22. privacidade (modelo Discord): só membros veem o grupo
 # C é uma terceira conta, nunca convidada: vê zero grupos e não consegue
 # nem ler nem escrever na sala de A/B.
-act x registerAccount '{"displayName":"Terceiro Usuário","username":"usuario_c","email":"c@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Terceiro Usuário","username":"usuario_c","email":"c@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 TOKEN_C=$(has "['data']['token']")
 [ -n "$TOKEN_C" ] && [ "$TOKEN_C" != "None" ] && ok "terceiro usuário registrado" || bad "terceiro usuário" "$OUT"
 act x getState "{\"token\":\"$TOKEN_C\"}"
@@ -446,7 +450,7 @@ expect_eq "C vê quem digita (outro membro)" "['data']['typing'][0]['displayName
 act x searchMessages "{\"roomId\":\"$RID\",\"query\":\"Olá FinFo\",\"token\":\"$TOKEN_C\"}"
 expect_eq "C busca após entrar e acha" "['data']['messages'].__len__()" "1"
 # D é um usuário novinho: começa vazio
-act x registerAccount '{"displayName":"Quarto Usuário","username":"usuario_d","email":"d@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Quarto Usuário","username":"usuario_d","email":"d@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 TOKEN_D=$(has "['data']['token']")
 act x getState "{\"token\":\"$TOKEN_D\"}"
 expect_eq "D (novo) vê 0 grupos" "['data']['groups'].__len__()" "0"
@@ -748,7 +752,7 @@ v1 GET /api/v1/users/$UID_A "$V1AT"
 expect_eq "v1 /users/A (eu mesmo)" "['username']" "usuario_teste"
 v1 GET /api/v1/users/usr-que-nao-existe "$V1AT"
 expect_v1_err "v1 /users/inexistente = 404" "404" "não encontrado"
-act x registerAccount '{"displayName":"Quinto Usuário","username":"usuario_e","email":"e@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Quinto Usuário","username":"usuario_e","email":"e@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 UID_E=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' -d "{\"action\":\"getSession\",\"args\":{\"token\":\"$(has "['data']['token']")\"}}" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['account']['id'])")
 v1 GET /api/v1/users/$UID_E "$V1AT"
 expect_v1_err "v1 /users/E (sem grupo em comum) = 404" "404" "não encontrado"
@@ -1370,13 +1374,13 @@ expect_eq "limpeza final do avatar" "['data']['state']['profile']['avatarUrl']" 
 # cursor zerado corrompia o peer novo com SDP de sessão morta).
 # Setup próprio: a §29 apagou o grupo original, então E cria um grupo novo
 # e F entra pelo convite.
-act x registerAccount '{"displayName":"Usuário Z","username":"usuario_z","email":"z@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Usuário Z","username":"usuario_z","email":"z@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 TOKEN_Z=$(has "['data']['token']")
 [ -n "$TOKEN_Z" ] && [ "$TOKEN_Z" != "None" ] && ok "Z registrado (§31)" || bad "E registrado (§31)" "$OUT"
 act x createGroup '{"name":"Grupo Voz Rejoin","icon":"🎙️","tier":"standard","token":"'$TOKEN_Z'"}'
 GID_Z=$(has "['data']['groupId']"); CODE_Z=$(has "['data']['inviteCode']")
 [ -n "$GID_Z" ] && ok "Z cria grupo (§31)" || bad "Z cria grupo (§31)" "$OUT"
-act x registerAccount '{"displayName":"Usuário Y","username":"usuario_y","email":"y@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Usuário Y","username":"usuario_y","email":"y@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
 TOKEN_Y=$(has "['data']['token']")
 act x joinByInvite "{\"code\":\"$CODE_Z\",\"token\":\"$TOKEN_Y\"}"
 expect_eq "Y entra no grupo (§31)" "['data']['groupId']" "$GID_Z"
@@ -1483,6 +1487,171 @@ expect_eq "pedido visível nos Pedidos do destinatário" "['data']['incoming']._
 expect_eq "pedido veio do usuário certo" "['data']['incoming'][0]['fromDisplayName']" "Terceiro Usuário"
 act x listFriendRequests "{\"token\":\"$TOKEN_C\"}"
 expect_eq "pedido visível nos enviados de quem pediu" "['data']['outgoing'].__len__()" "1"
+
+# 35. LGPD: idade mínima (18+), consentimento, exportação e exclusão
+# (migração 0017 + server/src/lgpd.ts + actions exportMyData,
+# deleteMyAccount, confirmLgpdConsent + GET /privacidade e /termos).
+# A 0017 já tem os marcadores `--> statement-breakpoint` — num banco
+# limpo as 4 colunas têm de existir; se faltar alguma, a migração não
+# foi aplicada e nada desta seção é confiável (o teste falha aqui).
+DOB_ADULTO=631152000000  # 1990-01-01, 36 anos
+DOB_MENOR=$(python3 -c "import time; print(int((time.time() - 15*365.25*24*3600) * 1000))")  # 15 anos
+python3 - <<PYEOF
+import sqlite3, sys
+cols = {r[1] for r in sqlite3.connect("$DB").execute("pragma table_info(users)")}
+missing = {"date_of_birth", "consent_privacy_at", "consent_terms_at", "consent_version"} - cols
+if missing:
+    print("FAIL: faltam colunas LGPD em users:", sorted(missing)); sys.exit(1)
+print("migração 0017 aplicada — 4 colunas LGPD em users")
+PYEOF
+[ "$?" == "0" ] && ok "migração 0017: 4 colunas LGPD existem" || bad "migração 0017" "coluna LGPD ausente em users"
+# (a) menor de 18 rejeitado
+act x registerAccount "{\"displayName\":\"Menor Teste\",\"username\":\"lgpd_menor\",\"email\":\"menor@teste.com\",\"password\":\"senha123\",\"dateOfBirth\":$DOB_MENOR,\"acceptedPrivacy\":true,\"acceptedTerms\":true}"
+expect_err "cadastro menor de 18 rejeitado" "18 anos ou mais"
+# (b) sem aceite rejeitado — nenhum aceite, e só um dos dois
+act x registerAccount "{\"displayName\":\"Sem Aceite\",\"username\":\"lgpd_semaceite\",\"email\":\"semaceite@teste.com\",\"password\":\"senha123\",\"dateOfBirth\":$DOB_ADULTO}"
+expect_err "cadastro sem aceite rejeitado" "aceitar a Política de Privacidade"
+act x registerAccount "{\"displayName\":\"Só Um Aceite\",\"username\":\"lgpd_umaceite\",\"email\":\"umaceite@teste.com\",\"password\":\"senha123\",\"dateOfBirth\":$DOB_ADULTO,\"acceptedPrivacy\":true,\"acceptedTerms\":false}"
+expect_err "cadastro com só um aceite rejeitado" "aceitar a Política de Privacidade"
+# (c) sem data de nascimento rejeitado (com os dois aceites)
+act x registerAccount '{"displayName":"Sem DOB","username":"lgpd_semdob","email":"semdob@teste.com","password":"senha123","acceptedPrivacy":true,"acceptedTerms":true}'
+expect_err "cadastro sem data de nascimento rejeitado" "Informe sua data de nascimento"
+# Nenhum dos cadastros rejeitados acima criou conta.
+python3 - <<PYEOF
+import sqlite3, sys
+c = sqlite3.connect("$DB")
+n = c.execute("select count(*) from users where username in ('lgpd_menor','lgpd_semaceite','lgpd_umaceite','lgpd_semdob')").fetchone()[0]
+sys.exit(0 if n == 0 else 1)
+PYEOF
+[ "$?" == "0" ] && ok "cadastros LGPD rejeitados não criaram conta" || bad "cadastro rejeitado criou conta" ""
+# (d) cadastro válido registra o consentimento com versão "1.0"
+act x registerAccount '{"displayName":"LGPD Válido","username":"lgpd_valido","email":"valido-lgpd@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_LGPD=$(has "['data']['token']")
+[ -n "$TOKEN_LGPD" ] && [ "$TOKEN_LGPD" != "None" ] && ok "cadastro válido com consentimento cria conta + token" || bad "cadastro LGPD válido" "$OUT"
+act x getState "{\"token\":\"$TOKEN_LGPD\"}"
+expect_eq "cadastro válido: needsLgpdConsent false" "['data']['needsLgpdConsent']" "False"
+expect_eq "cadastro válido: policyVersion 1.0" "['data']['lgpd']['policyVersion']" "1.0"
+expect_eq "cadastro válido: DPO" "['data']['lgpd']['dpoName']" "Allef Oliveira"
+expect_eq "cadastro válido: e-mail do DPO" "['data']['lgpd']['dpoEmail']" "allef.oliveira.silva@gmail.com"
+expect_eq "cadastro válido: consent version 1.0" "['data']['lgpd']['consent']['version']" "1.0"
+expect_eq "cadastro válido: privacyAt registrado" "['data']['lgpd']['consent']['privacyAt'] is not None" "True"
+expect_eq "cadastro válido: termsAt registrado" "['data']['lgpd']['consent']['termsAt'] is not None" "True"
+python3 - <<PYEOF
+import sqlite3, sys
+c = sqlite3.connect("$DB")
+row = c.execute("select date_of_birth, consent_version, consent_privacy_at, consent_terms_at from users where username='lgpd_valido'").fetchone()
+sys.exit(0 if row and row[0] == 631152000000 and row[1] == "1.0" and row[2] and row[3] else 1)
+PYEOF
+[ "$?" == "0" ] && ok "cadastro válido: DOB + consent_version 1.0 gravados no banco" || bad "consentimento no banco" ""
+# (e) conta legada: sem DOB/consentimento no banco, o gate acende e o
+# confirmLgpdConsent desbloqueia (menor e sem aceite continuam barrados).
+act x registerAccount '{"displayName":"Conta Legada","username":"lgpd_legado","email":"legado-lgpd@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_LEG=$(has "['data']['token']")
+[ -n "$TOKEN_LEG" ] && [ "$TOKEN_LEG" != "None" ] && ok "conta legada criada (antes de zerar os campos)" || bad "conta legada" "$OUT"
+python3 - <<PYEOF
+import sqlite3
+c = sqlite3.connect("$DB")
+c.execute("update users set date_of_birth=NULL, consent_privacy_at=NULL, consent_terms_at=NULL, consent_version=NULL where username='lgpd_legado'")
+c.commit()
+PYEOF
+act x getState "{\"token\":\"$TOKEN_LEG\"}"
+expect_eq "conta legada: needsLgpdConsent true" "['data']['needsLgpdConsent']" "True"
+expect_eq "conta legada: consent null" "['data']['lgpd']['consent']" "None"
+expect_eq "conta legada: policyVersion continua 1.0" "['data']['lgpd']['policyVersion']" "1.0"
+act x confirmLgpdConsent "{\"token\":\"$TOKEN_LEG\",\"dateOfBirth\":$DOB_MENOR,\"acceptedPrivacy\":true,\"acceptedTerms\":true}"
+expect_err "legada: confirm de menor rejeitado" "18 anos ou mais"
+act x confirmLgpdConsent "{\"token\":\"$TOKEN_LEG\",\"dateOfBirth\":$DOB_ADULTO,\"acceptedPrivacy\":true,\"acceptedTerms\":false}"
+expect_err "legada: confirm sem aceite rejeitado" "aceitar a Política de Privacidade"
+act x confirmLgpdConsent "{\"token\":\"$TOKEN_LEG\",\"dateOfBirth\":$DOB_ADULTO,\"acceptedPrivacy\":true,\"acceptedTerms\":true}"
+expect_eq "legada: confirm válido desbloqueia" "['data']['ok']" "True"
+expect_eq "legada: state sem gate após confirm" "['data']['state']['needsLgpdConsent']" "False"
+expect_eq "legada: consent version 1.0 após confirm" "['data']['state']['lgpd']['consent']['version']" "1.0"
+act x getState "{\"token\":\"$TOKEN_LEG\"}"
+expect_eq "legada: getState confirma o desbloqueio" "['data']['needsLgpdConsent']" "False"
+# (f) exportMyData só devolve dados do próprio usuário: A e B no mesmo
+# grupo, cada um com a sua mensagem; o export de A não pode conter o
+# texto da mensagem de B nem o e-mail de B (e vice-versa).
+act x registerAccount '{"displayName":"Export A","username":"lgpd_a","email":"a-lgpd@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_EA=$(has "['data']['token']")
+[ -n "$TOKEN_EA" ] && [ "$TOKEN_EA" != "None" ] && ok "usuário A do export registrado" || bad "usuário A do export" "$OUT"
+act x registerAccount '{"displayName":"Export B","username":"lgpd_b","email":"b-lgpd@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_EB=$(has "['data']['token']")
+[ -n "$TOKEN_EB" ] && [ "$TOKEN_EB" != "None" ] && ok "usuário B do export registrado" || bad "usuário B do export" "$OUT"
+act x createGroup '{"name":"Grupo Export LGPD","icon":"🔒","tier":"standard","token":"'$TOKEN_EA'"}'
+GID_LG=$(has "['data']['groupId']"); CODE_LG=$(has "['data']['inviteCode']")
+[ -n "$GID_LG" ] && ok "grupo do export criado" || bad "grupo do export" "$OUT"
+act x joinByInvite "{\"code\":\"$CODE_LG\",\"token\":\"$TOKEN_EB\"}"
+expect_eq "B entra no grupo do export" "['data']['groupId']" "$GID_LG"
+act x getState "{\"token\":\"$TOKEN_EA\"}"
+RID_LG=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([r['id'] for g in d['data']['groups'] if g['id']=='$GID_LG' for r in g['rooms']][0])" <<<"$OUT" 2>/dev/null)
+[ -n "$RID_LG" ] && ok "sala do export: $RID_LG" || bad "sala do export" "$OUT"
+act x sendMessage "{\"groupId\":\"$GID_LG\",\"roomId\":\"$RID_LG\",\"text\":\"SEGREDO_GRUPO_A_UNICO_7f3a\",\"token\":\"$TOKEN_EA\"}"
+[ -n "$(has "['data']['message']['id']")" ] && [ "$(has "['data']['message']['id']")" != "None" ] && ok "A envia mensagem no grupo do export" || bad "mensagem de A" "$OUT"
+act x sendMessage "{\"groupId\":\"$GID_LG\",\"roomId\":\"$RID_LG\",\"text\":\"SEGREDO_GRUPO_B_UNICO_9c1e\",\"token\":\"$TOKEN_EB\"}"
+[ -n "$(has "['data']['message']['id']")" ] && [ "$(has "['data']['message']['id']")" != "None" ] && ok "B envia mensagem no grupo do export" || bad "mensagem de B" "$OUT"
+act x exportMyData "{\"token\":\"$TOKEN_EA\"}"
+expect_eq "export de A: policyVersion 1.0" "['data']['policyVersion']" "1.0"
+expect_eq "export de A: e-mail próprio" "['data']['account']['email']" "a-lgpd@teste.com"
+expect_eq "export de A: consent version 1.0" "['data']['consent']['version']" "1.0"
+expect_eq "export de A: dados compartilhados sinalizados" "['data']['sharedData']['fields'].__contains__('powers')" "True"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+raw=json.dumps(d)
+assert 'SEGREDO_GRUPO_A_UNICO_7f3a' in raw, 'falta a própria mensagem no export'
+assert 'SEGREDO_GRUPO_B_UNICO_9c1e' not in raw, 'export vazou a mensagem de B'
+assert 'b-lgpd@teste.com' not in raw, 'export vazou o e-mail de B'
+assert any(m['text']=='SEGREDO_GRUPO_A_UNICO_7f3a' for m in d['groupMessages']), d['groupMessages']
+" <<<"$OUT" && ok "export de A: só dados de A (sem texto nem e-mail de B)" || bad "export de A vazou dados de B" "$OUT"
+act x exportMyData "{\"token\":\"$TOKEN_EB\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+raw=json.dumps(d)
+assert 'SEGREDO_GRUPO_B_UNICO_9c1e' in raw, 'falta a própria mensagem no export'
+assert 'SEGREDO_GRUPO_A_UNICO_7f3a' not in raw, 'export vazou a mensagem de A'
+assert 'a-lgpd@teste.com' not in raw, 'export vazou o e-mail de A'
+" <<<"$OUT" && ok "export de B: só dados de B (sem texto nem e-mail de A)" || bad "export de B vazou dados de A" "$OUT"
+act x exportMyData '{"token":"sessao-invalida"}'
+expect_err "export sem sessão rejeitado" "Sessão expirada"
+# (g) deleteMyAccount: sem confirm não apaga; com confirm apaga a conta,
+# anonimiza a mensagem em grupo e mantém o grupo (e a mensagem de A).
+act x deleteMyAccount "{\"token\":\"$TOKEN_EB\",\"confirm\":false}"
+expect_err "excluir sem confirm rejeitado" "Confirme a exclusão"
+act x loginAccount '{"identifier":"lgpd_b","password":"senha123"}'
+[ -n "$(has "['data']['token']")" ] && [ "$(has "['data']['token']")" != "None" ] && ok "B ainda loga após a tentativa sem confirm" || bad "B deveria continuar existindo" "$OUT"
+act x deleteMyAccount "{\"token\":\"$TOKEN_EB\",\"confirm\":true}"
+expect_eq "excluir com confirm ok" "['data']['ok']" "True"
+act x loginAccount '{"identifier":"lgpd_b","password":"senha123"}'
+expect_err "login após exclusão recusa a conta" "Conta não encontrada"
+act x getState "{\"token\":\"$TOKEN_EB\"}"
+expect_eq "token morto após exclusão: 0 grupos" "['data']['groups'].__len__()" "0"
+python3 - <<PYEOF
+import sqlite3, sys
+c = sqlite3.connect("$DB")
+assert c.execute("select count(*) from users where username='lgpd_b'").fetchone()[0] == 0, "usuário B ainda existe"
+row = c.execute("select sender_id, sender_name from messages where text='SEGREDO_GRUPO_B_UNICO_9c1e'").fetchone()
+assert row == ("deleted", "Usuário excluído"), row
+assert c.execute("select count(*) from groups where id=?", ("$GID_LG",)).fetchone()[0] == 1, "grupo sumiu"
+rowA = c.execute("select sender_name from messages where text='SEGREDO_GRUPO_A_UNICO_7f3a'").fetchone()
+assert rowA and rowA[0].startswith("Export A") and rowA[0] != "Usuário excluído", rowA
+assert c.execute("select count(*) from sessions where user_id not in (select id from users)").fetchone()[0] == 0, "sessão órfã"
+PYEOF
+[ "$?" == "0" ] && ok "exclusão: conta some, msg de B anonimizada, msg de A intacta, grupo mantido" || bad "exclusão no banco" ""
+# (h) GET /privacidade e /termos servem o documento real (os dois .md
+# existem em docs/ — o teste confirma o conteúdo do .md, não o
+# fallback: "não vende dados" só existe na política e "Limitação de
+# responsabilidade" só existe nos termos).
+CODE_HTTP=$(curl -s -o /tmp/finfo-priv.html -w "%{http_code}" "$BASE/privacidade")
+[ "$CODE_HTTP" == "200" ] && ok "GET /privacidade = 200" || bad "GET /privacidade" "HTTP $CODE_HTTP"
+grep -q "Allef Oliveira" /tmp/finfo-priv.html && grep -q "18 anos" /tmp/finfo-priv.html && ok "GET /privacidade: DPO + 18 anos no texto" || bad "GET /privacidade conteúdo" "$(head -c 200 /tmp/finfo-priv.html)"
+grep -q "não vende dados" /tmp/finfo-priv.html && ok "GET /privacidade: conteúdo do .md (não o fallback)" || bad "GET /privacidade .md" "$(head -c 200 /tmp/finfo-priv.html)"
+[ "$(wc -c < /tmp/finfo-priv.html)" -gt 1000 ] && ok "GET /privacidade: conteúdo real (não em branco)" || bad "GET /privacidade tamanho" ""
+CODE_HTTP=$(curl -s -o /tmp/finfo-termos.html -w "%{http_code}" "$BASE/termos")
+[ "$CODE_HTTP" == "200" ] && ok "GET /termos = 200" || bad "GET /termos" "HTTP $CODE_HTTP"
+grep -q "18 anos" /tmp/finfo-termos.html && grep -q "Allef Oliveira" /tmp/finfo-termos.html && ok "GET /termos: 18 anos + DPO no texto" || bad "GET /termos conteúdo" "$(head -c 200 /tmp/finfo-termos.html)"
+grep -q "Limitação de responsabilidade" /tmp/finfo-termos.html && ok "GET /termos: conteúdo do .md (não o fallback)" || bad "GET /termos .md" "$(head -c 200 /tmp/finfo-termos.html)"
+[ "$(wc -c < /tmp/finfo-termos.html)" -gt 1000 ] && ok "GET /termos: conteúdo real (não em branco)" || bad "GET /termos tamanho" ""
 
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
