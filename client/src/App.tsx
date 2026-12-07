@@ -4,6 +4,11 @@ import { FIELDS } from "./fields";
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import type { LiveKitHealth, ScreenShareSession } from "./livekit";
+// Sons de voz (Task 9): o som de entrada é o arquivo divine-drop.mp3
+// (som estilo Divine do PoE, do vídeo indicado pelo usuário); o de saída é
+// o arquivo chaos-saida.wav (estilo Chaos). Viram assets do build.
+import divineDropUrl from "./sounds/divine-drop.mp3";
+import chaosSaidaUrl from "./sounds/chaos-saida.wav";
 
 // O SDK do LiveKit (Go Live) pesa ~1 MB e só faz sentido para quem entra na
 // voz ou transmite tela: ele é carregado sob demanda, e o bundle inicial do
@@ -445,7 +450,7 @@ function bareComboInner(word: string, powerIds: Set<string>): string | null {
   return word.toLowerCase();
 }
 
-function PowerText({ text, usedPowers, powers }: { text: string; usedPowers: string[]; powers: PowerCatalogItem[] }) {
+function PowerText({ text, usedPowers, powers, memberNames, selfBaseName }: { text: string; usedPowers: string[]; powers: PowerCatalogItem[]; memberNames?: string[]; selfBaseName?: string }) {
   const used = new Set(usedPowers);
   const powerIds = new Set(powers.map((p) => p.id));
   const chunks = text.split(/(\([^()]*\))/g);
@@ -457,14 +462,20 @@ function PowerText({ text, usedPowers, powers }: { text: string; usedPowers: str
         if (!chunk) return null;
         // Combinação solta, sem parênteses — como o usuário escreve: Six#hat
         const words = chunk.split(/(\s+)/g);
-        if (!words.some((w) => bareComboInner(w.replace(/[.,!?;:]+$/, ""), powerIds))) return <span key={i}>{chunk}</span>;
+        if (!words.some((w) => bareComboInner(w.replace(/[.,!?;:]+$/, ""), powerIds))) {
+          return (
+            <span key={i}>
+              {renderPlainChat(chunk, memberNames, selfBaseName)}
+            </span>
+          );
+        }
         return (
           <span key={i}>
             {words.map((w, j) => {
               const trail = /[.,!?;:]+$/.exec(w)?.[0] ?? "";
               const core = trail ? w.slice(0, -trail.length) : w;
               const inner = bareComboInner(core, powerIds);
-              if (!inner) return <span key={j}>{w}</span>;
+              if (!inner) return <span key={j}>{renderPlainChat(w, memberNames, selfBaseName)}</span>;
               return (
                 <span key={j}>
                   {renderPowerToken(inner, used, powers, j, core)}
@@ -794,6 +805,185 @@ function canAccessRoom(group: Group, room: Group["rooms"][number]): boolean {
   return room.allowedTagIds.some((t) => self.tagIds.includes(t));
 }
 
+// Hora da mensagem no horário do computador de quem está vendo (Task 4):
+// o servidor manda createdAt em ISO (UTC); o cliente formata no fuso
+// local. O `time` do servidor só vale como fallback se createdAt faltar.
+function formatMessageTime(createdAt: string | undefined | null, fallback: string): string {
+  if (createdAt) {
+    const d = new Date(createdAt);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+    }
+  }
+  return fallback;
+}
+
+// Chat estilo Discord: separador de dia, agrupamento, menções e links.
+function dayLabel(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  const same = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (same(d, today)) return "Hoje";
+  if (same(d, yesterday)) return "Ontem";
+  return d.toLocaleDateString("pt-BR", { day: "numeric", month: "long", year: "numeric" });
+}
+
+function sameDayIso(a: string, b: string): boolean {
+  const da = new Date(a);
+  const db = new Date(b);
+  return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+}
+
+// Nome base do membro, sem o sufixo de cargo ("Você (Fundador)" -> "Você").
+function baseMemberName(name: string): string {
+  const idx = name.indexOf(" (");
+  return (idx >= 0 ? name.slice(0, idx) : name).trim();
+}
+
+function extractFirstLink(text: string): string | null {
+  const m = text.match(/\bhttps?:\/\/[^\s<>"')]+/);
+  return m ? m[0] : null;
+}
+
+// Divide texto simples em trechos: links clicáveis + @menções destacadas.
+// A menção casa com o nome base mais longo ("@Usuário Novo" antes de "@Usuário").
+function renderPlainChat(text: string, memberNames: string[] | undefined, selfBaseName: string | undefined): ReactNode {
+  const urlParts = text.split(/(\bhttps?:\/\/[^\s<>"')]+)/g);
+  const names = [...(memberNames ?? [])].sort((a, b) => b.length - a.length);
+  return (
+    <>
+      {urlParts.map((part, i) => {
+        if (/^https?:\/\//.test(part)) {
+          return (
+            <a key={i} href={part} target="_blank" rel="noreferrer" className="text-sky-300 underline break-all">
+              {part}
+            </a>
+          );
+        }
+        if (!names.length || !part.includes("@")) return <span key={i}>{part}</span>;
+        const segs: ReactNode[] = [];
+        let rest = part;
+        let k = 0;
+        while (rest.length > 0) {
+          const at = rest.indexOf("@");
+          if (at < 0) {
+            segs.push(<span key={k++}>{rest}</span>);
+            break;
+          }
+          if (at > 0) segs.push(<span key={k++}>{rest.slice(0, at)}</span>);
+          const after = rest.slice(at + 1);
+          const hit = names.find((n) => after.toLowerCase().startsWith(n.toLowerCase()));
+          if (!hit) {
+            segs.push(<span key={k++}>@</span>);
+            rest = after;
+            continue;
+          }
+          const isSelf = selfBaseName !== undefined && hit.toLowerCase() === selfBaseName.toLowerCase();
+          segs.push(
+            <span key={k++} className={isSelf ? "bg-amber-500/30 text-amber-200 rounded px-0.5 font-semibold" : "bg-sky-500/25 text-sky-200 rounded px-0.5 font-semibold"}>
+              @{hit}
+            </span>,
+          );
+          rest = after.slice(hit.length);
+        }
+        return <span key={i}>{segs}</span>;
+      })}
+    </>
+  );
+}
+
+const REACTION_EMOJIS = ["❤️", "😂", "🔥", "👍", "😮", "😢"] as const;
+
+// Pré-visualizar link: busca título/imagem no servidor (com cache por URL);
+// quando não dá para ler a página, o cartão mostra só domínio + URL.
+const linkPreviewCache = new Map<string, { domain: string; title: string | null; image: string | null } | null>();
+function LinkPreviewCard({ url }: { url: string | null }) {
+  const [preview, setPreview] = useState<{ domain: string; title: string | null; image: string | null } | null>(() => linkPreviewCache.get(url ?? "") ?? null);
+  useEffect(() => {
+    if (!url) return;
+    if (linkPreviewCache.has(url)) {
+      setPreview(linkPreviewCache.get(url) ?? null);
+      return;
+    }
+    let alive = true;
+    void api
+      .linkPreview({ url })
+      .then((res) => {
+        linkPreviewCache.set(url, res);
+        if (alive) setPreview(res);
+      })
+      .catch(() => {
+        linkPreviewCache.set(url, null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [url]);
+  if (!url) return null;
+  let domain = "";
+  try {
+    domain = new URL(url).hostname;
+  } catch {
+    domain = url;
+  }
+  return (
+    <a href={url} target="_blank" rel="noreferrer" className="mt-1.5 flex items-stretch gap-2.5 rounded-lg border border-[var(--border)] bg-black/30 overflow-hidden max-w-md hover:border-[var(--border-strong)]">
+      {preview?.image && <img src={preview.image} alt="" className="w-24 object-cover shrink-0" />}
+      <span className="min-w-0 py-2 pr-2.5">
+        <span className="block text-xs font-semibold text-zinc-200 truncate">{preview?.title ?? domain}</span>
+        <span className="block text-[11px] text-[var(--muted)] truncate">{preview?.title ? domain : url}</span>
+      </span>
+    </a>
+  );
+}
+
+// Prints no chat: reduz a imagem no navegador antes de enviar (máx. 1280px
+// no maior lado, JPEG 0.82, teto de ~2 MB em base64). GIF animado não passa
+// pelo canvas — reduzir mataria a animação — então vai como está se já
+// couber no limite; se for grande demais, recusa em vez de quebrar o GIF.
+const CHAT_IMAGE_MAX_DATA_URL = 2_800_000;
+async function processChatImage(file: File): Promise<string> {
+  if (!file.type.startsWith("image/")) {
+    throw new Error("Só dá para enviar imagens (PNG, JPEG, GIF ou WebP).");
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error("Essa imagem é grande demais (máx. 8 MB antes de reduzir).");
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("Não consegui ler essa imagem."));
+    reader.readAsDataURL(file);
+  });
+  if (file.type === "image/gif") {
+    if (dataUrl.length > CHAT_IMAGE_MAX_DATA_URL) {
+      throw new Error("Esse GIF é grande demais (máx. 2 MB).");
+    }
+    return dataUrl;
+  }
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Não consegui abrir essa imagem."));
+    el.src = dataUrl;
+  });
+  const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(img.width * scale));
+  canvas.height = Math.max(1, Math.round(img.height * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Não consegui processar essa imagem.");
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const out = canvas.toDataURL("image/jpeg", 0.82);
+  if (out.length > CHAT_IMAGE_MAX_DATA_URL) {
+    throw new Error("Essa imagem continua grande demais mesmo reduzida (máx. 2 MB).");
+  }
+  return out;
+}
+
 function myPeerId(): string {
   const key = "tracfe_peer_id";
   let id = sessionStorage.getItem(key);
@@ -829,6 +1019,10 @@ type PeerConn = {
   videoSender: RTCRtpSender | null;
   analyser: AnalyserNode | null;
   remoteStream: MediaStream;
+  // Volume individual (Task 8): cadeia MediaElementSource -> GainNode ->
+  // destino, criada só quando o volume sai de 100% ou o peer é silenciado.
+  gain: GainNode | null;
+  source: MediaElementAudioSourceNode | null;
 };
 
 type VoiceApi = {
@@ -858,6 +1052,14 @@ type VoiceApi = {
   toggleNoiseReduction: () => void;
   toggleShare: () => Promise<void>;
   registerAudioHost: (el: HTMLDivElement | null) => void;
+  // Volume individual por participante (Task 8): 0–200% por nome de exibição.
+  peerVolumes: Record<string, number>;
+  peerMuted: Record<string, boolean>;
+  setPeerVolume: (displayName: string, volume: number) => void;
+  togglePeerMute: (displayName: string) => void;
+  // Sons de entrada/saída da voz (Task 9): estilo Divine / estilo Chaos.
+  voiceSounds: boolean;
+  toggleVoiceSounds: () => void;
 };
 
 // Maps a getUserMedia failure to what the user can actually do about it, in
@@ -925,6 +1127,39 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     }
   });
   const [joining, setJoining] = useState(false);
+  // Volume individual por participante (Task 8): lembrado entre sessões
+  // por nome de exibição — o peerId muda a cada sessão do navegador, o
+  // nome não. 100 = normal; 0–200 no slider.
+  const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>(() => {
+    try {
+      return (JSON.parse(localStorage.getItem("finfo_peer_volumes") ?? "{}") ?? {}) as Record<string, number>;
+    } catch {
+      return {};
+    }
+  });
+  const [peerMuted, setPeerMuted] = useState<Record<string, boolean>>(() => {
+    try {
+      return (JSON.parse(localStorage.getItem("finfo_peer_muted") ?? "{}") ?? {}) as Record<string, boolean>;
+    } catch {
+      return {};
+    }
+  });
+  const peerVolumesRef = useRef(peerVolumes);
+  const peerMutedRef = useRef(peerMuted);
+  // Sons de entrada/saída (Task 9): ligados por padrão, lembrados.
+  const [voiceSounds, setVoiceSounds] = useState(() => {
+    try {
+      return localStorage.getItem("finfo_voice_sounds") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const voiceSoundsRef = useRef(voiceSounds);
+  const participantsRef = useRef<Participant[]>([]);
+  // Última lista de participantes vista: o diff dela dispara os sons de
+  // entrada/saída. null = ainda não entramos (não toca som de quem já
+  // estava na sala quando chegamos).
+  const prevParticipantsRef = useRef<Participant[] | null>(null);
 
   const roomRef = useRef<string | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -960,6 +1195,115 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     }
     return audioCtxRef.current;
   };
+
+  // Volume individual (Task 8): aplica o volume/mute lembrados de um
+  // participante no elemento de áudio dele. Até 100% usa o volume do
+  // elemento; acima de 100% passa por um GainNode (amplifica até 2x).
+  const applyPeerVolume = useCallback((entry: PeerConn, displayName: string) => {
+    const vol = peerVolumesRef.current[displayName] ?? 100;
+    const muted = peerMutedRef.current[displayName] ?? false;
+    if (vol === 100 && !muted && !entry.source) {
+      entry.audioEl.volume = 1;
+      return;
+    }
+    const ctx = ensureAudioCtx();
+    if (!ctx) {
+      entry.audioEl.volume = muted ? 0 : Math.min(1, vol / 100);
+      return;
+    }
+    if (!entry.source) {
+      try {
+        entry.source = ctx.createMediaElementSource(entry.audioEl);
+        entry.gain = ctx.createGain();
+        entry.source.connect(entry.gain);
+        entry.gain.connect(ctx.destination);
+      } catch {
+        entry.audioEl.volume = muted ? 0 : Math.min(1, vol / 100);
+        return;
+      }
+    }
+    if (entry.gain) entry.gain.gain.value = muted ? 0 : vol / 100;
+    entry.audioEl.volume = 1;
+  }, []);
+
+  const setPeerVolume = useCallback(
+    (displayName: string, volume: number) => {
+      const v = Math.max(0, Math.min(200, Math.round(volume)));
+      peerVolumesRef.current = { ...peerVolumesRef.current, [displayName]: v };
+      setPeerVolumes(peerVolumesRef.current);
+      try {
+        localStorage.setItem("finfo_peer_volumes", JSON.stringify(peerVolumesRef.current));
+      } catch {
+        /* best-effort */
+      }
+      const peer = participantsRef.current.find((x) => x.displayName === displayName);
+      const entry = peer ? pcsRef.current.get(peer.peerId) : undefined;
+      if (entry) applyPeerVolume(entry, displayName);
+    },
+    [applyPeerVolume],
+  );
+
+  const togglePeerMute = useCallback(
+    (displayName: string) => {
+      const next = !(peerMutedRef.current[displayName] ?? false);
+      peerMutedRef.current = { ...peerMutedRef.current, [displayName]: next };
+      setPeerMuted(peerMutedRef.current);
+      try {
+        localStorage.setItem("finfo_peer_muted", JSON.stringify(peerMutedRef.current));
+      } catch {
+        /* best-effort */
+      }
+      const peer = participantsRef.current.find((x) => x.displayName === displayName);
+      const entry = peer ? pcsRef.current.get(peer.peerId) : undefined;
+      if (entry) applyPeerVolume(entry, displayName);
+    },
+    [applyPeerVolume],
+  );
+
+  const toggleVoiceSounds = useCallback(() => {
+    const next = !voiceSoundsRef.current;
+    voiceSoundsRef.current = next;
+    setVoiceSounds(next);
+    try {
+      localStorage.setItem("finfo_voice_sounds", next ? "1" : "0");
+    } catch {
+      /* best-effort */
+    }
+  }, []);
+
+  // Sons de entrada/saída (Task 9): tocam para quem JÁ está na sala quando
+  // outro entra/sai; nunca para quem está entrando/saindo, e nunca quando
+  // ensurdecido. O áudio só toca depois de um gesto do usuário (entrar na
+  // voz), então o autoplay não bloqueia.
+  const playVoiceCue = useCallback((kind: "join" | "leave") => {
+    if (!voiceSoundsRef.current || deafenedRef.current) return;
+    try {
+      const audio = new Audio(kind === "join" ? divineDropUrl : chaosSaidaUrl);
+      audio.volume = 0.6;
+      void audio.play().catch(() => undefined);
+    } catch {
+      /* sem som */
+    }
+  }, []);
+
+  // Diff da lista de participantes: entrada/saída de outro membro toca o
+  // som correspondente. A primeira lista (quando entramos) não toca nada.
+  const handleParticipantChange = useCallback(
+    (next: Participant[]) => {
+      const prev = prevParticipantsRef.current;
+      prevParticipantsRef.current = next;
+      participantsRef.current = next;
+      setParticipants(next);
+      if (!prev) return;
+      for (const pt of next) {
+        if (pt.peerId !== peerId && !prev.some((q) => q.peerId === pt.peerId)) playVoiceCue("join");
+      }
+      for (const pt of prev) {
+        if (pt.peerId !== peerId && !next.some((q) => q.peerId === pt.peerId)) playVoiceCue("leave");
+      }
+    },
+    [peerId, playVoiceCue],
+  );
 
   const attachAnalyser = useCallback((key: string, stream: MediaStream) => {
     const ctx = ensureAudioCtx();
@@ -1152,6 +1496,8 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         videoSender: null,
         analyser: null,
         remoteStream: new MediaStream(),
+        gain: null,
+        source: null,
       };
       pcsRef.current.set(remoteId, entry);
 
@@ -1268,12 +1614,15 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const syncPeers = useCallback(
     (list: Participant[]) => {
       const others = list.filter((p) => p.peerId !== peerId);
-      for (const p of others) createPeer(p.peerId);
+      for (const p of others) {
+        const entry = createPeer(p.peerId);
+        applyPeerVolume(entry, p.displayName);
+      }
       for (const remoteId of Array.from(pcsRef.current.keys())) {
         if (!others.some((p) => p.peerId === remoteId)) closePeer(remoteId);
       }
     },
-    [closePeer, createPeer, peerId],
+    [applyPeerVolume, closePeer, createPeer, peerId],
   );
 
   // Tears down the current room's call state. With stopMic=false the local
@@ -1283,6 +1632,8 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       const roomId = roomRef.current;
       roomRef.current = null;
       setVoiceRoomId(null);
+      prevParticipantsRef.current = null;
+      participantsRef.current = [];
       setParticipants([]);
       setSpeaking(new Set());
       setSharing(false);
@@ -1450,7 +1801,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       setVoiceRoomId(roomId);
       try {
         const res = await api.voiceJoin({ roomId, peerId, displayName: selfName, pawn: selfPawn });
-        setParticipants(res.participants);
+        handleParticipantChange(res.participants);
         syncPeers(res.participants);
         maybeJoinLkWatch(res.participants);
         notify("Conectado na voz da sala! 🎙️");
@@ -1463,7 +1814,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       }
       joinInFlightRef.current = false;
     },
-    [acquireMic, attachAnalyser, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, syncPeers, teardownRoom],
+    [acquireMic, attachAnalyser, handleParticipantChange, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, syncPeers, teardownRoom],
   );
 
   // Heartbeat + signaling poll while connected
@@ -1475,7 +1826,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       try {
         const res = await api.voiceHeartbeat({ roomId, peerId, muted: mutedRef.current, sharing: sharingRef.current });
         if (roomRef.current === roomId) {
-          setParticipants(res.participants);
+          handleParticipantChange(res.participants);
           syncPeers(res.participants);
           maybeJoinLkWatch(res.participants);
         }
@@ -1513,7 +1864,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       window.clearInterval(sp);
       window.clearInterval(speak);
     };
-  }, [voiceRoomId, peerId, handleSignal, maybeJoinLkWatch, syncPeers]);
+  }, [voiceRoomId, peerId, handleParticipantChange, handleSignal, maybeJoinLkWatch, syncPeers]);
 
   // Leave cleanly when the page closes
   useEffect(() => {
@@ -1744,7 +2095,201 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     registerAudioHost: (el: HTMLDivElement | null) => {
       audioHostRef.current = el;
     },
+    peerVolumes,
+    peerMuted,
+    setPeerVolume,
+    togglePeerMute,
+    voiceSounds,
+    toggleVoiceSounds,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Amigos (Task 10): lista, pedidos e adicionar — centro estilo Discord.
+// ---------------------------------------------------------------------------
+type Friend = ApiResponse<typeof api, "listFriends">["friends"][number];
+type FriendRequestIn = ApiResponse<typeof api, "listFriendRequests">["incoming"][number];
+type FriendRequestOut = ApiResponse<typeof api, "listFriendRequests">["outgoing"][number];
+
+function FriendsCenter({
+  friends,
+  incoming,
+  outgoing,
+  friendsTab,
+  onTab,
+  addFriendName,
+  onAddFriendName,
+  friendsError,
+  onAddFriend,
+  addPending,
+  onRespond,
+  onRemove,
+  confirmingRemoveFriend,
+  onConfirmRemove,
+  onOpenPv,
+}: {
+  friends: Friend[];
+  incoming: FriendRequestIn[];
+  outgoing: FriendRequestOut[];
+  friendsTab: "all" | "online" | "pending" | "add";
+  onTab: (tab: "all" | "online" | "pending" | "add") => void;
+  addFriendName: string;
+  onAddFriendName: (v: string) => void;
+  friendsError: string;
+  onAddFriend: () => void;
+  addPending: boolean;
+  onRespond: (fromUserId: string, accept: boolean) => void;
+  onRemove: (friendUserId: string) => void;
+  confirmingRemoveFriend: string | null;
+  onConfirmRemove: (friendUserId: string | null) => void;
+  onOpenPv: (f: Friend) => void;
+}) {
+  const list = friendsTab === "online" ? friends.filter((f) => f.online) : friends;
+  return (
+    <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0" aria-label="Amigos">
+      <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0">
+        <h2 className="font-bold text-base">👥 Amigos</h2>
+        <p className="text-xs text-[var(--dim)]">Adicione amigos pelo nome de usuário e converse no privado com um clique.</p>
+        <div className="flex gap-1.5 mt-2.5 flex-wrap" role="tablist" aria-label="Listas de amigos">
+          {(
+            [
+              ["all", "Todos"],
+              ["online", "Online"],
+              ["pending", `Pendentes${incoming.length > 0 ? ` (${incoming.length})` : ""}`],
+              ["add", "Adicionar amigo"],
+            ] as const
+          ).map(([tab, label]) => (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              aria-selected={friendsTab === tab}
+              onClick={() => onTab(tab)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
+                friendsTab === tab ? "bg-white text-zinc-950 border-white" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="flex-1 overflow-y-auto custom-scroll p-4 space-y-2 min-h-0">
+        {friendsTab === "add" && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              onAddFriend();
+            }}
+            className="rounded-xl border border-[var(--border)] bg-black/30 p-3.5 space-y-2.5 max-w-md"
+          >
+            <label htmlFor="add-friend-username" className="block text-xs font-semibold">
+              Nome de usuário do amigo
+            </label>
+            <div className="flex gap-2">
+              <input
+                id="add-friend-username"
+                value={addFriendName}
+                onChange={(e) => onAddFriendName(e.target.value)}
+                type="text"
+                placeholder="ex.: seu_usuario"
+                autoComplete="off"
+                className={inputCls}
+              />
+              <button type="submit" className={btnPrimary} disabled={addPending || !addFriendName.trim()}>
+                {addPending ? "Enviando…" : "Adicionar"}
+              </button>
+            </div>
+            {friendsError && <p className="text-xs text-rose-300">{friendsError}</p>}
+            <p className="text-[11px] text-[var(--dim)]">O pedido aparece na aba Pendentes da outra pessoa. Vocês só viram amigos quando ela aceitar.</p>
+          </form>
+        )}
+        {friendsTab === "pending" && (
+          <>
+            <p className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Pedidos recebidos</p>
+            {incoming.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Nenhum pedido recebido.</p>
+            ) : (
+              incoming.map((r) => (
+                <div key={r.fromUserId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
+                  <span className="w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center font-bold shrink-0">
+                    {r.fromDisplayName.charAt(0).toUpperCase()}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-bold truncate">{r.fromDisplayName}</p>
+                    <p className="text-[11px] text-[var(--dim)] truncate">@{r.fromUsername} quer ser seu amigo</p>
+                  </div>
+                  <button type="button" onClick={() => onRespond(r.fromUserId, true)} className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold">
+                    Aceitar
+                  </button>
+                  <button type="button" onClick={() => onRespond(r.fromUserId, false)} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
+                    Recusar
+                  </button>
+                </div>
+              ))
+            )}
+            <p className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] pt-2">Pedidos enviados</p>
+            {outgoing.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Nenhum pedido enviado.</p>
+            ) : (
+              outgoing.map((r) => (
+                <div key={r.toUserId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
+                  <span className="w-9 h-9 rounded-full bg-[var(--surface-3)] flex items-center justify-center font-bold shrink-0">
+                    {r.toDisplayName.charAt(0).toUpperCase()}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-bold truncate">{r.toDisplayName}</p>
+                    <p className="text-[11px] text-[var(--dim)] truncate">@{r.toUsername} · aguardando resposta…</p>
+                  </div>
+                </div>
+              ))
+            )}
+          </>
+        )}
+        {(friendsTab === "all" || friendsTab === "online") && (
+          <>
+            {list.length === 0 ? (
+              <p className="text-sm text-[var(--muted)]">
+                {friendsTab === "online" ? "Nenhum amigo online agora." : "Você ainda não tem amigos. Adicione pelo nome de usuário na aba Adicionar amigo."}
+              </p>
+            ) : (
+              list.map((f) => (
+                <div key={f.userId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
+                  <span className="relative w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center font-bold shrink-0">
+                    {f.displayName.charAt(0).toUpperCase()}
+                    <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] ${f.online ? "bg-emerald-400" : "bg-zinc-600"}`} title={f.online ? "Online" : "Offline"} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-bold truncate">{f.displayName}</p>
+                    <p className="text-[11px] text-[var(--dim)] truncate">
+                      @{f.username} · {f.inVoice ? "🎙️ Na voz agora" : f.online ? "Online" : "Offline"}
+                    </p>
+                  </div>
+                  <button type="button" onClick={() => onOpenPv(f)} className={`${btnPrimary} text-xs px-3 py-1.5`}>
+                    💬 Conversar
+                  </button>
+                  {confirmingRemoveFriend === f.userId ? (
+                    <span className="flex items-center gap-1">
+                      <button type="button" onClick={() => onRemove(f.userId)} className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+                        Remover?
+                      </button>
+                      <button type="button" onClick={() => onConfirmRemove(null)} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
+                        Não
+                      </button>
+                    </span>
+                  ) : (
+                    <button type="button" onClick={() => onConfirmRemove(f.userId)} title="Remover amigo" aria-label={`Remover ${f.displayName} dos amigos`} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
+                      ✕
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,9 +2440,53 @@ export function App() {
   const [reactions, setReactions] = useState<{ id: number; emoji: string; left: number }[]>([]);
   const [chatText, setChatText] = useState("");
   const [chatError, setChatError] = useState("");
+  // Print anexado ao chat da sala (data URL já reduzida, pronta para enviar).
+  const [chatImage, setChatImage] = useState<string | null>(null);
+  const [chatImageName, setChatImageName] = useState("");
+  const chatImageInputRef = useRef<HTMLInputElement | null>(null);
+  // Print aberto em tamanho grande (lightbox) e edição/exclusão de mensagem.
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
+  const [editText, setEditText] = useState("");
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState<number | null>(null);
   const [powerPaletteOpen, setPowerPaletteOpen] = useState(false);
   const [pvText, setPvText] = useState("");
   const [pvError, setPvError] = useState("");
+  // Task 7 — responder, reações, fixadas, busca, menções.
+  const [replyTo, setReplyTo] = useState<{ id: number; senderName: string; text: string } | null>(null);
+  const [reactPickerFor, setReactPickerFor] = useState<number | null>(null);
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [chatSearch, setChatSearch] = useState("");
+  const [searchResults, setSearchResults] = useState<{ id: number; senderName: string; text: string; image: string | null; time: string; createdAt: string }[] | null>(null);
+  const [highlightId, setHighlightId] = useState<number | null>(null);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionCandidates, setMentionCandidates] = useState<string[]>([]);
+  // Task 6 — PV com print/resposta/edição + lista de conversas.
+  const [pvReplyTo, setPvReplyTo] = useState<{ id: number; senderName: string; text: string } | null>(null);
+  const [pvImage, setPvImage] = useState<string | null>(null);
+  const [pvImageName, setPvImageName] = useState("");
+  const pvImageInputRef = useRef<HTMLInputElement | null>(null);
+  const [pvEditingId, setPvEditingId] = useState<number | null>(null);
+  const [pvEditText, setPvEditText] = useState("");
+  const [pvConfirmingDeleteId, setPvConfirmingDeleteId] = useState<number | null>(null);
+  const [pvReactPickerFor, setPvReactPickerFor] = useState<number | null>(null);
+  const [dmListOpen, setDmListOpen] = useState(true);
+  const [pvSeen, setPvSeen] = useState<Record<string, number>>(() => {
+    try {
+      return (JSON.parse(localStorage.getItem("finfo_pv_seen") ?? "{}") ?? {}) as Record<string, number>;
+    } catch {
+      return {};
+    }
+  });
+  // Task 8 — popover de volume aberto (nome de exibição do participante).
+  const [volumeFor, setVolumeFor] = useState<string | null>(null);
+  // Task 10 — navegação estilo Discord: Amigos x grupo.
+  const [navMode, setNavMode] = useState<"group" | "friends">("group");
+  const [friendsTab, setFriendsTab] = useState<"all" | "online" | "pending" | "add">("all");
+  const [addFriendName, setAddFriendName] = useState("");
+  const [friendsError, setFriendsError] = useState("");
+  const [confirmingRemoveFriend, setConfirmingRemoveFriend] = useState<string | null>(null);
+  const lastTypingSentRef = useRef(0);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -1918,12 +2507,43 @@ export function App() {
 
   const messagesQuery = useQuery({
     queryKey: ["messages", room?.id],
-    queryFn: () => api.listMessages({ roomId: room?.id ?? "", limit: 200 }),
+    queryFn: () => api.listMessages({ roomId: room?.id ?? "", limit: 200, token: sessionToken ?? undefined }),
     enabled: Boolean(room) && allowed,
     refetchInterval: 3000,
   });
   const messages = messagesQuery.data?.messages ?? [];
 
+  // "Digitando..." na sala (Task 7): quem está digitando agora, sem mim.
+  const typingQuery = useQuery({
+    queryKey: ["typing", room?.id],
+    queryFn: () => api.listTyping({ roomId: room?.id ?? "", token: sessionToken ?? undefined }),
+    enabled: Boolean(room) && allowed,
+    refetchInterval: 3000,
+  });
+  // Mensagens fixadas da sala (Task 7).
+  const pinnedQuery = useQuery({
+    queryKey: ["pinned", room?.id],
+    queryFn: () => api.listPinned({ roomId: room?.id ?? "", token: sessionToken ?? undefined }),
+    enabled: pinnedOpen && Boolean(room),
+  });
+  // Conversas privadas recentes (Task 6) e amigos (Task 10).
+  const pvThreadsQuery = useQuery({
+    queryKey: ["pv-threads"],
+    queryFn: () => api.listPvThreads({}),
+    refetchInterval: 5000,
+  });
+  const friendsQuery = useQuery({
+    queryKey: ["friends", sessionToken],
+    queryFn: () => api.listFriends({ token: sessionToken ?? "" }),
+    enabled: Boolean(sessionToken),
+    refetchInterval: 15000,
+  });
+  const friendRequestsQuery = useQuery({
+    queryKey: ["friend-requests", sessionToken],
+    queryFn: () => api.listFriendRequests({ token: sessionToken ?? "" }),
+    enabled: Boolean(sessionToken),
+    refetchInterval: 15000,
+  });
   const presenceQuery = useQuery({
     queryKey: ["voice-participants", room?.id],
     queryFn: () => api.voiceParticipants({ roomId: room?.id ?? "" }),
@@ -1982,10 +2602,39 @@ export function App() {
   const sendMessageMut = useMutation({
     mutationFn: async () => {
       if (!group || !room) throw new Error("Sala não selecionada.");
-      return api.sendMessage({ groupId: group.id, roomId: room.id, text: chatText });
+      return api.sendMessage({ groupId: group.id, roomId: room.id, text: chatText, image: chatImage, replyTo: replyTo?.id, token: sessionToken ?? undefined });
     },
     onSuccess: () => {
       setChatText("");
+      setChatImage(null);
+      setChatImageName("");
+      setReplyTo(null);
+      setMentionOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
+    },
+    onError: onErr,
+  });
+
+  // Apagar e editar valem só para as próprias mensagens (o servidor confere
+  // o autor pela sessão; aqui o botão nem aparece para mensagem alheia).
+  const deleteMessageMut = useMutation({
+    mutationFn: async (messageId: number) => api.deleteMessage({ token: sessionToken ?? "", messageId }),
+    onSuccess: () => {
+      setConfirmingDeleteId(null);
+      void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
+      notify("🗑️ Mensagem apagada.");
+    },
+    onError: onErr,
+  });
+
+  const editMessageMut = useMutation({
+    mutationFn: async () => {
+      if (editingMessageId === null) throw new Error("Nenhuma mensagem em edição.");
+      return api.editMessage({ token: sessionToken ?? "", messageId: editingMessageId, text: editText });
+    },
+    onSuccess: () => {
+      setEditingMessageId(null);
+      setEditText("");
       void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
     },
     onError: onErr,
@@ -2136,19 +2785,168 @@ export function App() {
 
   const pvQuery = useQuery({
     queryKey: ["pv", pvTarget?.id],
-    queryFn: () => api.listPv({ peerId: pvTarget?.id ?? "" }),
+    queryFn: () => api.listPv({ peerId: pvTarget?.id ?? "", token: sessionToken ?? undefined }),
     enabled: Boolean(pvTarget),
     refetchInterval: 3000,
   });
 
   const sendPvMut = useMutation({
-    mutationFn: async () => api.sendPv({ peerId: pvTarget?.id ?? "", text: pvText }),
+    mutationFn: async () => api.sendPv({ peerId: pvTarget?.id ?? "", text: pvText, image: pvImage, replyTo: pvReplyTo?.id, token: sessionToken ?? undefined }),
     onSuccess: () => {
       setPvText("");
+      setPvImage(null);
+      setPvImageName("");
+      setPvReplyTo(null);
+      void queryClient.invalidateQueries({ queryKey: ["pv", pvTarget?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["pv-threads"] });
+    },
+    onError: onErr,
+  });
+
+  // Apagar/editar PV (Task 6): mesma regra do chat da sala, só o autor.
+  const deletePvMut = useMutation({
+    mutationFn: async (messageId: number) => api.deletePvMessage({ token: sessionToken ?? "", messageId }),
+    onSuccess: () => {
+      setPvConfirmingDeleteId(null);
+      void queryClient.invalidateQueries({ queryKey: ["pv", pvTarget?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["pv-threads"] });
+      notify("🗑️ Mensagem privada apagada.");
+    },
+    onError: onErr,
+  });
+
+  const editPvMut = useMutation({
+    mutationFn: async () => {
+      if (pvEditingId === null) throw new Error("Nenhuma mensagem em edição.");
+      return api.editPvMessage({ token: sessionToken ?? "", messageId: pvEditingId, text: pvEditText });
+    },
+    onSuccess: () => {
+      setPvEditingId(null);
+      setPvEditText("");
       void queryClient.invalidateQueries({ queryKey: ["pv", pvTarget?.id] });
     },
     onError: onErr,
   });
+
+  // Reações e fixadas (Task 7).
+  const toggleReactionMut = useMutation({
+    mutationFn: (args: { kind: "room" | "pv"; messageId: number; emoji: string }) =>
+      api.toggleReaction({ token: sessionToken ?? "", ...args }),
+    onSuccess: (_res, v) => {
+      void queryClient.invalidateQueries({ queryKey: v.kind === "room" ? ["messages", room?.id] : ["pv", pvTarget?.id] });
+    },
+    onError: onErr,
+  });
+
+  const togglePinMut = useMutation({
+    mutationFn: (messageId: number) => api.togglePin({ token: sessionToken ?? "", messageId }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
+      void queryClient.invalidateQueries({ queryKey: ["pinned", room?.id] });
+      notify(res.pinned ? "📌 Mensagem fixada." : "📌 Mensagem desafixada.");
+    },
+    onError: onErr,
+  });
+
+  // Alterar o nome de exibição (Task 3): invalida sessão, grupos e chat.
+  const updateDisplayNameMut = useMutation({
+    mutationFn: (displayName: string) => api.updateDisplayName({ token: sessionToken ?? "", displayName }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["session"] });
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
+      notify("✅ Nome de exibição alterado!");
+    },
+    onError: onErr,
+  });
+
+  // Amigos (Task 10).
+  const sendFriendRequestMut = useMutation({
+    mutationFn: (username: string) => api.sendFriendRequest({ token: sessionToken ?? "", username }),
+    onSuccess: (res) => {
+      setAddFriendName("");
+      setFriendsError("");
+      void queryClient.invalidateQueries({ queryKey: ["friend-requests"] });
+      notify(`👥 Pedido de amizade enviado para ${res.toDisplayName}!`);
+    },
+    onError: (e) => setFriendsError(e instanceof Error ? e.message : "Algo deu errado. Tente de novo."),
+  });
+
+  const respondFriendMut = useMutation({
+    mutationFn: (args: { fromUserId: string; accept: boolean }) =>
+      api.respondFriendRequest({ token: sessionToken ?? "", ...args }),
+    onSuccess: (_res, v) => {
+      void queryClient.invalidateQueries({ queryKey: ["friends"] });
+      void queryClient.invalidateQueries({ queryKey: ["friend-requests"] });
+      notify(v.accept ? "👥 Amizade aceita!" : "Pedido de amizade recusado.");
+    },
+    onError: onErr,
+  });
+
+  const removeFriendMut = useMutation({
+    mutationFn: (friendUserId: string) => api.removeFriend({ token: sessionToken ?? "", friendUserId }),
+    onSuccess: () => {
+      setConfirmingRemoveFriend(null);
+      void queryClient.invalidateQueries({ queryKey: ["friends"] });
+      notify("Amigo removido.");
+    },
+    onError: onErr,
+  });
+
+  // Heartbeat de "digitando..." (Task 7): no máximo 1 a cada 2,5 s.
+  const sendTypingHeartbeat = useCallback(() => {
+    if (!room || !sessionToken) return;
+    const now = Date.now();
+    if (now - lastTypingSentRef.current < 2500) return;
+    lastTypingSentRef.current = now;
+    void api.setTyping({ token: sessionToken, roomId: room.id }).catch(() => undefined);
+  }, [room, sessionToken]);
+
+  // Pular até uma mensagem (resposta, fixada ou resultado da busca).
+  const jumpToMessage = useCallback((id: number) => {
+    setHighlightId(id);
+    document.getElementById(`msg-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    window.setTimeout(() => setHighlightId((cur) => (cur === id ? null : cur)), 2500);
+  }, []);
+
+  // PV lido: marca a conversa como vista para o indicador de mensagem nova.
+  const markPvSeen = useCallback((peerId: string, lastId: number) => {
+    setPvSeen((prev) => {
+      if ((prev[peerId] ?? 0) >= lastId) return prev;
+      const next = { ...prev, [peerId]: lastId };
+      try {
+        localStorage.setItem("finfo_pv_seen", JSON.stringify(next));
+      } catch {
+        /* best-effort */
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const msgs = pvQuery.data?.messages ?? [];
+    const last = msgs[msgs.length - 1];
+    if (pvTarget && last) markPvSeen(pvTarget.id, last.id);
+  }, [pvTarget, pvQuery.data, markPvSeen]);
+
+  // Abre o PV com um membro do grupo ou com um amigo (conta). Para amigos,
+  // o peerId é o id da conta; o painel do PV aceita os dois.
+  const openPv = useCallback((target: Member) => {
+    setPvTarget(target);
+    setPvReplyTo(null);
+    setPvEditingId(null);
+    setPvConfirmingDeleteId(null);
+    setPvReactPickerFor(null);
+  }, []);
+
+  const memberForPeer = useCallback(
+    (peerId: string, peerName: string): Member => {
+      const fromGroup = group?.members.find((m) => m.id === peerId);
+      if (fromGroup) return fromGroup;
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [] };
+    },
+    [group],
+  );
 
   const powersQuery = useQuery({
     queryKey: ["powers-catalog"],
@@ -2241,7 +3039,7 @@ export function App() {
   // retorno, o App ficaria preso em "Carregando a Cidadela FinFo…".
   if (!stateQuery.isPending && state && state.groups.length === 0 && profile) {
     return (
-      <div data-theme={profile.theme} className="h-screen min-w-[1180px] bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6 overflow-hidden">
+      <div data-theme={profile.theme} className="h-screen min-w-[1180px] bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6 overflow-y-auto">
         <div className="text-center max-w-md">
           <div className="text-4xl mb-2 finfo-logo-icon-glow" aria-hidden="true">🎮</div>
           <h1 className="text-3xl finfo-logo-glow">FinFo</h1>
@@ -2309,10 +3107,70 @@ export function App() {
   const allPowersUnlocked = group.isSupreme || (state.collections.find((c) => c.id === "allpowers")?.unlocked ?? false);
   const ownedModifiers = Object.entries(MODIFIER_POWERS).filter(([, pid]) => group.isSupreme || ownedPowerSet.has(pid));
   const hatFxPawns = usablePowers.filter((p) => p.category === "Efeitos FX");
+  const memberBaseNames = group.members.map((m) => baseMemberName(m.name));
+  const selfBase = baseMemberName(account.displayName);
+
+  const doChatSearch = useCallback(async () => {
+    if (!room || !chatSearch.trim()) return;
+    try {
+      const res = await api.searchMessages({ roomId: room.id, query: chatSearch.trim() });
+      setSearchResults(res.messages);
+    } catch (e) {
+      onErr(e);
+    }
+  }, [room, chatSearch]);
+
+  // Linha de conversa privada (Task 6): usada na coluna de Amigos e na
+  // coluna do grupo — última mensagem + indicador de mensagem nova.
+  const dmThreads = pvThreadsQuery.data?.threads ?? [];
+  const renderDmThread = (t: (typeof dmThreads)[number]) => {
+    const unread = t.lastId > (pvSeen[t.peerId] ?? 0);
+    return (
+      <button
+        key={t.peerId}
+        type="button"
+        onClick={() => openPv(memberForPeer(t.peerId, t.peerName))}
+        className="w-full text-left px-2.5 py-2 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] hover:bg-white/5"
+      >
+        <span className="flex items-center gap-2">
+          <span className="w-6 h-6 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-xs shrink-0">💬</span>
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center gap-1.5 text-xs font-bold truncate">
+              {t.peerName}
+              {unread && <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" title="Mensagem nova" />}
+            </span>
+            <span className="block text-[11px] text-[var(--dim)] truncate">{t.lastText}</span>
+          </span>
+          <span className="text-[10px] text-[var(--muted)] mono shrink-0">{formatMessageTime(t.lastAt, "")}</span>
+        </span>
+      </button>
+    );
+  };
+
+  // Menções @ (Task 7): insere "@Nome " no lugar do "@..." digitado.
+  const insertMention = useCallback((name: string) => {
+    const pos = chatInputRef.current?.selectionStart ?? chatText.length;
+    const before = chatText.slice(0, pos);
+    const after = chatText.slice(pos);
+    setChatText(before.replace(/@[^@]{0,40}$/, `@${name} `) + after);
+    setMentionOpen(false);
+    chatInputRef.current?.focus();
+  }, [chatText]);
+
+  // Anexar print (Task 1): arquivo ou Ctrl+V, com redução antes de enviar.
+  const handleChatImageFile = useCallback(async (file: File) => {
+    try {
+      const dataUrl = await processChatImage(file);
+      setChatImage(dataUrl);
+      setChatImageName(file.name || "print");
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : "Não consegui anexar essa imagem.");
+    }
+  }, []);
 
   return (
     <ZoomContext.Provider value={group.isSupreme || ownedPowerSet.has("zoom")}>
-    <div data-theme={profile.theme} className="h-screen min-w-[1180px] flex bg-[var(--bg)] text-[var(--text)] overflow-hidden">
+    <div data-theme={profile.theme} className="h-screen min-w-[1180px] flex bg-[var(--bg)] text-[var(--text)] overflow-x-auto overflow-y-hidden">
       <div ref={voice.registerAudioHost} className="hidden" aria-hidden="true" />
 
       {/* ===== Coluna de servidores (estilo Discord) ===== */}
@@ -2322,7 +3180,24 @@ export function App() {
       >
         <button
           type="button"
-          onClick={() => setView("arena")}
+          onClick={() => {
+            setNavMode("friends");
+            setView("arena");
+          }}
+          title="Amigos e conversas privadas"
+          aria-label="Amigos"
+          className={`w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
+            navMode === "friends" ? "bg-white text-zinc-950 font-bold rounded-xl ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] hover:bg-white/10"
+          }`}
+        >
+          👥
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setNavMode("group");
+            setView("arena");
+          }}
           title="FinFo"
           aria-label="FinFo — início"
           className="w-12 h-12 rounded-2xl bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-xl font-black hover:rounded-xl transition-all"
@@ -2335,6 +3210,7 @@ export function App() {
             key={g.id}
             type="button"
             onClick={() => {
+              setNavMode("group");
               selectGroup(g);
               setView("arena");
             }}
@@ -2538,21 +3414,34 @@ export function App() {
       {view === "arena" ? (
         <main
           className="flex-1 grid min-h-0"
-          style={{ gridTemplateColumns: stageExpanded ? "240px 1fr" : "240px 1fr 240px" }}
+          style={{ gridTemplateColumns: navMode === "friends" || stageExpanded ? "240px 1fr" : "240px 1fr 240px" }}
         >
           {/* --- Left rail: rooms + group --- */}
           <div className="flex flex-col min-h-0 bg-[var(--surface)] border-r border-[var(--border)]">
-            <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
-              <span className="font-bold text-sm truncate">{group.name}</span>
-              {group.isSupreme && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold shrink-0">
-                  SUPREMO
+            {navMode === "friends" ? (
+              <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center gap-2 shrink-0">
+                <span className="text-base" aria-hidden="true">
+                  👥
                 </span>
-              )}
-            </div>
+                <div className="min-w-0">
+                  <span className="font-bold text-sm block truncate">Amigos</span>
+                  <span className="text-[11px] text-[var(--dim)] block truncate">Conversas e pedidos de amizade</span>
+                </div>
+              </div>
+            ) : (
+              <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+                <span className="font-bold text-sm truncate">{group.name}</span>
+                {group.isSupreme && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold shrink-0">
+                    SUPREMO
+                  </span>
+                )}
+              </div>
+            )}
+            {navMode === "group" && (
             <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Salas do grupo">
               <div className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] flex items-center justify-between">
-                <span>Salas · Texto + Voz</span>
+                <span>Salas de texto</span>
                 <span>{group.rooms.length}</span>
               </div>
               <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
@@ -2594,19 +3483,83 @@ export function App() {
                 </div>
               )}
               <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className={`${btnPrimary} w-full mt-2`}>
-                + Nova Sala
+                + Nova sala
               </button>
             </section>
+            )}
+
+            {navMode === "friends" && (
+              <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Amigos e conversas">
+                <div className="space-y-1">
+                  {(
+                    [
+                      ["all", "👥 Todos os amigos"],
+                      ["online", "🟢 Online"],
+                      ["pending", "📩 Pedidos"],
+                      ["add", "➕ Adicionar amigo"],
+                    ] as const
+                  ).map(([tab, label]) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => setFriendsTab(tab)}
+                      className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${
+                        friendsTab === tab ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                      }`}
+                    >
+                      <span className="truncate flex-1">{label}</span>
+                      {tab === "pending" && (friendRequestsQuery.data?.incoming.length ?? 0) > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold">
+                          {friendRequestsQuery.data?.incoming.length}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+                <div className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] flex items-center justify-between mt-2">
+                  <span>Conversas</span>
+                  <span>{dmThreads.length}</span>
+                </div>
+                <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
+                  {dmThreads.length === 0 && (
+                    <p className="text-[11px] text-[var(--muted)] px-2 py-1">Nenhuma conversa ainda. Adicione um amigo e toque em 💬 Conversar.</p>
+                  )}
+                  {dmThreads.map(renderDmThread)}
+                </div>
+              </section>
+            )}
+
+            {navMode === "group" && (
+            <>
+            {/* Conversas privadas (Task 6): recentes, com última mensagem e novas */}
+            <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-2" aria-label="Conversas privadas">
+              <button type="button" onClick={() => setDmListOpen((v) => !v)} className="w-full flex items-center justify-between" aria-expanded={dmListOpen}>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Conversas privadas</h3>
+                <span className="text-[var(--dim)] text-xs">{dmListOpen ? "▾" : "▸"}</span>
+              </button>
+              {dmListOpen && (
+                <div className="space-y-1 max-h-56 overflow-y-auto custom-scroll">
+                  {(pvThreadsQuery.data?.threads ?? []).length === 0 && (
+                    <p className="text-[11px] text-[var(--muted)]">Nenhuma conversa ainda. Toque em 💬 num membro ou num amigo para começar.</p>
+                  )}
+                  {dmThreads.map(renderDmThread)}
+                </div>
+              )}
+            </section>
+            </>
+            )}
 
             {/* Painel de voz (estilo Discord) — mic, fone e tela embaixo dos canais */}
             <div className="bg-black/40 border-t border-[var(--border)] p-2.5 flex items-center gap-2 shrink-0" aria-label="Painel de voz">
-              <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-sm font-bold shrink-0">
-                {account.displayName.charAt(0).toUpperCase()}
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-bold truncate">{account.displayName}</p>
-                <p className="text-[10px] text-emerald-400 truncate">{inThisRoomVoice ? `Na voz · ${room.name}` : "Fora da voz"}</p>
-              </div>
+              <button type="button" onClick={() => setModal("account")} title="Minha Conta — clique para alterar seu nome" aria-label="Minha conta" className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-lg hover:bg-white/5 px-1 py-0.5 -ml-1">
+                <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-sm font-bold shrink-0">
+                  {account.displayName.charAt(0).toUpperCase()}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-bold truncate">{account.displayName}</span>
+                  <span className="block text-[10px] text-emerald-400 truncate">{inThisRoomVoice ? `Na voz · ${room.name}` : "Fora da voz"}</span>
+                </span>
+              </button>
               {inThisRoomVoice ? (
                 <>
                   <button type="button" onClick={voice.toggleMute} title="Silenciar microfone (Ctrl+M)" aria-label="Silenciar microfone" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
@@ -2623,6 +3576,15 @@ export function App() {
                   </button>
                   <button type="button" onClick={voice.toggleDeafen} title="Ensurdecer (não ouvir ninguém)" aria-label="Ensurdecer" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     {voice.deafened ? "🔕" : "🔊"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={voice.toggleVoiceSounds}
+                    title="Sons de entrada/saída da voz (estilo Divine ao entrar, estilo Chaos ao sair)"
+                    aria-label="Sons de entrada e saída da voz"
+                    className={`px-2 py-1.5 rounded-lg border text-xs hover:bg-white/10 ${voice.voiceSounds ? "bg-violet-500/20 border-violet-500/40 text-violet-300" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                  >
+                    🔔
                   </button>
                   <button type="button" onClick={() => void voice.toggleShare()} title="Transmitir tela (Ctrl+Shift+S)" aria-label="Transmitir tela" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     🖥️
@@ -2644,6 +3606,7 @@ export function App() {
               )}
             </div>
 
+            {navMode === "group" && (
             <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3" aria-label="Grupo privado">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-xs px-2 py-0.5 rounded bg-[var(--surface-3)] text-[var(--dim)] border border-[var(--border)] font-medium">🔒 Grupo Privado</span>
@@ -2678,9 +3641,31 @@ export function App() {
                 🏷️ Gerenciar Tags & Cargos
               </button>
             </section>
+            )}
           </div>
 
-          {/* --- Center: active room --- */}
+          {/* --- Center: Amigos ou sala ativa --- */}
+          {navMode === "friends" ? (
+            <FriendsCenter
+              friends={friendsQuery.data?.friends ?? []}
+              incoming={friendRequestsQuery.data?.incoming ?? []}
+              outgoing={friendRequestsQuery.data?.outgoing ?? []}
+              friendsTab={friendsTab}
+              onTab={setFriendsTab}
+              addFriendName={addFriendName}
+              onAddFriendName={setAddFriendName}
+              friendsError={friendsError}
+              onAddFriend={() => {
+                if (addFriendName.trim()) sendFriendRequestMut.mutate(addFriendName.trim());
+              }}
+              addPending={sendFriendRequestMut.isPending}
+              onRespond={(fromUserId, accept) => respondFriendMut.mutate({ fromUserId, accept })}
+              onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
+              confirmingRemoveFriend={confirmingRemoveFriend}
+              onConfirmRemove={setConfirmingRemoveFriend}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [] })}
+            />
+          ) : (
           <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0" aria-label="Sala ativa">
             <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] space-y-3 shrink-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2716,6 +3701,64 @@ export function App() {
                   )}
                 </div>
               </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+                  <span aria-hidden="true">🔍</span>
+                  <input
+                    value={chatSearch}
+                    onChange={(e) => {
+                      setChatSearch(e.target.value);
+                      setSearchResults(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void doChatSearch();
+                    }}
+                    placeholder="Buscar no chat…"
+                    aria-label="Buscar no chat"
+                    className="flex-1 bg-black/40 border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                  />
+                  <button type="button" onClick={() => void doChatSearch()} className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
+                    Buscar
+                  </button>
+                  {searchResults && (
+                    <button type="button" onClick={() => { setSearchResults(null); setChatSearch(""); }} aria-label="Limpar busca" className="px-2 py-1.5 rounded-lg text-xs text-[var(--dim)] hover:text-white">
+                      ✕
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPinnedOpen((v) => !v)}
+                  aria-expanded={pinnedOpen}
+                  title="Ver mensagens fixadas da sala"
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-amber-500/20 text-amber-200 border-amber-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                >
+                  📌 Fixadas{(pinnedQuery.data?.messages.length ?? 0) > 0 ? ` (${pinnedQuery.data?.messages.length})` : ""}
+                </button>
+              </div>
+              {searchResults && (
+                <div className="rounded-lg border border-[var(--border)] bg-black/40 max-h-48 overflow-y-auto custom-scroll" aria-label="Resultados da busca">
+                  {searchResults.length === 0 ? (
+                    <p className="text-xs text-[var(--dim)] px-3 py-2">Nada encontrado para “{chatSearch}”.</p>
+                  ) : (
+                    searchResults.map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => {
+                          setSearchResults(null);
+                          jumpToMessage(r.id);
+                        }}
+                        className="w-full text-left px-3 py-2 text-xs hover:bg-white/5 border-b border-[var(--border)] last:border-0"
+                      >
+                        <span className="font-semibold">{r.senderName}</span>
+                        <span className="text-[var(--dim)]"> · {formatMessageTime(r.createdAt, r.time)}</span>
+                        <span className="block text-zinc-300 truncate">{r.text || "📷 Print"}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
 
               {/* Linked voice bar */}
               {allowed && (
@@ -2733,11 +3776,54 @@ export function App() {
                           const isMe = p.peerId === voice.peerId;
                           const speakingNow = inThisRoomVoice && voice.speaking.has(p.peerId) && !p.muted;
                           return (
-                            <div key={p.peerId} className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-xs">
+                            <div key={p.peerId} className="relative flex items-center gap-1.5 px-2 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-xs">
                               <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
                               <span className="font-medium">{isMe ? "Você" : p.displayName.split(" ")[0]}</span>
                               {p.sharing && <span className="text-[10px] text-rose-300">🖥️ ao vivo</span>}
                               {p.muted && <span className="text-[10px] text-rose-400">🔇</span>}
+                              {!isMe && inThisRoomVoice && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setVolumeFor(volumeFor === p.displayName ? null : p.displayName)}
+                                    title={`Volume de ${p.displayName} (0–200%)`}
+                                    aria-label={`Volume de ${p.displayName}`}
+                                    className="px-1 rounded hover:bg-white/10"
+                                  >
+                                    {(voice.peerMuted[p.displayName] ?? false) ? "🔇" : "🔊"}
+                                  </button>
+                                  {volumeFor === p.displayName && (
+                                    <div className="absolute left-0 top-full mt-1.5 z-40 w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] shadow-2xl p-3">
+                                      <p className="text-xs font-bold truncate">🔊 {p.displayName}</p>
+                                      <p className="text-[11px] text-[var(--dim)] mt-0.5">
+                                        Volume só desta pessoa: {voice.peerVolumes[p.displayName] ?? 100}% (100% = normal; até 200% amplifica).
+                                      </p>
+                                      <input
+                                        type="range"
+                                        min={0}
+                                        max={200}
+                                        step={5}
+                                        value={voice.peerVolumes[p.displayName] ?? 100}
+                                        onChange={(e) => voice.setPeerVolume(p.displayName, Number(e.target.value))}
+                                        aria-label={`Volume de ${p.displayName}`}
+                                        className="w-full mt-2"
+                                      />
+                                      <div className="flex items-center justify-between gap-2 mt-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => voice.togglePeerMute(p.displayName)}
+                                          className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-semibold text-left"
+                                        >
+                                          {(voice.peerMuted[p.displayName] ?? false) ? "🔇 Silenciado — clicar para ouvir" : "🔊 Silenciar só esta pessoa"}
+                                        </button>
+                                        <button type="button" onClick={() => setVolumeFor(null)} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] shrink-0">
+                                          Fechar
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </>
+                              )}
                             </div>
                           );
                         })
@@ -2805,6 +3891,14 @@ export function App() {
                           className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.deafened ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
                           {voice.deafened ? "🔕 Ensurdecido" : "🔊 Ouvir"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={voice.toggleVoiceSounds}
+                          title="Sons de entrada/saída da voz (estilo Divine ao entrar, estilo Chaos ao sair). Não toca quando ensurdecido."
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.voiceSounds ? "bg-violet-500/20 text-violet-300 border-violet-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                        >
+                          🔔 {voice.voiceSounds ? "Sons: Ligados" : "Sons: Desligados"}
                         </button>
                         <button
                           type="button"
@@ -2961,34 +4055,255 @@ export function App() {
               </div>
             ) : (
               <>
-                <div className="flex-1 p-4 space-y-3 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
-                  {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
-                  {messages.map((msg) => (
-                    <div key={msg.id} className="flex items-start gap-2.5">
-                      {msg.senderId === "me" ? (
-                        <PawnBadge pawn={msg.pawn} nickCode={msg.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
-                      ) : (
-                        <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-sm shrink-0 mt-0.5">
-                          {msg.pawn}
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          {msg.senderId === "me" ? (
-                            <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-xs font-bold" />
-                          ) : (
-                            <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
-                          )}
-                          <span className="text-[10px] text-[var(--muted)] mono">{msg.time}</span>
-                        </div>
-                        <p className="text-sm text-zinc-200 break-words mt-0.5 leading-relaxed">
-                          <PowerText text={msg.text} usedPowers={msg.usedPowers} powers={powersQuery.data?.powers ?? []} />
-                        </p>
-                      </div>
+                {pinnedOpen && (
+                  <div className="shrink-0 border-b border-[var(--border)] bg-black/25 px-4 py-2 max-h-56 overflow-y-auto custom-scroll" aria-label="Mensagens fixadas">
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-bold">📌 Mensagens fixadas ({pinnedQuery.data?.messages.length ?? 0})</p>
+                      <button type="button" onClick={() => setPinnedOpen(false)} aria-label="Fechar fixadas" className="text-[var(--dim)] hover:text-white text-xs px-1">
+                        ✕
+                      </button>
                     </div>
-                  ))}
+                    {(pinnedQuery.data?.messages ?? []).length === 0 && (
+                      <p className="text-xs text-[var(--dim)] py-1.5">Nenhuma mensagem fixada nesta sala. Passe o mouse sobre uma mensagem e toque em 📌.</p>
+                    )}
+                    {(pinnedQuery.data?.messages ?? []).map((pm) => (
+                      <button
+                        key={pm.id}
+                        type="button"
+                        onClick={() => {
+                          setPinnedOpen(false);
+                          jumpToMessage(pm.id);
+                        }}
+                        className="w-full text-left px-2 py-1.5 text-xs hover:bg-white/5 rounded-lg"
+                      >
+                        <span className="font-semibold">{pm.senderName}</span>
+                        <span className="text-[var(--dim)]"> · {formatMessageTime(pm.createdAt, pm.time)}</span>
+                        <span className="block text-zinc-300 truncate">{pm.text || "📷 Print"}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="flex-1 p-4 space-y-0.5 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
+                  {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
+                  {messages.map((msg, idx) => {
+                    const prev = messages[idx - 1];
+                    const dayChanged = !prev || !sameDayIso(prev.createdAt, msg.createdAt);
+                    const grouped =
+                      !dayChanged &&
+                      !!prev &&
+                      prev.senderId === msg.senderId &&
+                      prev.senderName === msg.senderName &&
+                      new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime() < 5 * 60 * 1000;
+                    const isOwn = msg.authorId !== null && msg.authorId === account.id;
+                    const mentionsMe = msg.text.toLowerCase().includes(`@${selfBase.toLowerCase()}`);
+                    const reply = msg.reply;
+                    return (
+                      <div key={msg.id}>
+                        {dayChanged && (
+                          <div className="flex items-center gap-3 py-2" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
+                            <div className="flex-1 border-t border-[var(--border)]" />
+                            <span className="text-[11px] font-semibold text-[var(--dim)]">{dayLabel(msg.createdAt)}</span>
+                            <div className="flex-1 border-t border-[var(--border)]" />
+                          </div>
+                        )}
+                        <div
+                          id={`msg-${msg.id}`}
+                          className={`group flex items-start gap-2.5 rounded-lg px-1.5 py-0.5 hover:bg-white/[0.03] ${highlightId === msg.id ? "bg-amber-500/15 ring-1 ring-amber-500/40" : ""} ${mentionsMe ? "bg-amber-500/10 border-l-2 border-amber-400/60" : ""}`}
+                        >
+                          {!grouped ? (
+                            msg.senderId === "me" ? (
+                              <PawnBadge pawn={msg.pawn} nickCode={msg.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
+                            ) : (
+                              <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-sm shrink-0 mt-0.5">
+                                {msg.pawn}
+                              </div>
+                            )
+                          ) : (
+                            <div className="w-8 shrink-0" aria-hidden="true" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            {!grouped && (
+                              <div className="flex items-center gap-2 flex-wrap">
+                                {msg.senderId === "me" ? (
+                                  <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-xs font-bold" />
+                                ) : (
+                                  <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
+                                )}
+                                <span className="text-[10px] text-[var(--muted)] mono">{formatMessageTime(msg.createdAt, msg.time)}</span>
+                                {msg.pinned && (
+                                  <span className="text-[10px]" title="Mensagem fixada">
+                                    📌
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {reply && (
+                              <button
+                                type="button"
+                                onClick={() => jumpToMessage(reply.id)}
+                                className="block text-left text-[11px] text-[var(--dim)] border-l-2 border-[var(--border-strong)] pl-2 mb-0.5 hover:text-white truncate max-w-full"
+                              >
+                                ↩️ {reply.senderName}: {reply.text || "📷 Print"}
+                              </button>
+                            )}
+                            {editingMessageId === msg.id ? (
+                              <form
+                                onSubmit={(e: FormEvent) => {
+                                  e.preventDefault();
+                                  if (editText.trim()) editMessageMut.mutate();
+                                }}
+                                className="flex items-center gap-1.5 mt-0.5"
+                              >
+                                <input
+                                  value={editText}
+                                  onChange={(e) => setEditText(e.target.value)}
+                                  className="flex-1 bg-black/50 border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-sm outline-none"
+                                  aria-label="Editar mensagem"
+                                  autoFocus
+                                />
+                                <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`} disabled={editMessageMut.isPending}>
+                                  Salvar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMessageId(null);
+                                    setEditText("");
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                                >
+                                  Cancelar
+                                </button>
+                              </form>
+                            ) : (
+                              <>
+                                {msg.text && (
+                                  <p className="text-sm text-zinc-200 break-words mt-0.5 leading-relaxed">
+                                    <PowerText text={msg.text} usedPowers={msg.usedPowers} powers={powersQuery.data?.powers ?? []} memberNames={memberBaseNames} selfBaseName={selfBase} />
+                                  </p>
+                                )}
+                                {msg.image && (
+                                  <button type="button" onClick={() => setLightboxImage(msg.image)} className="block mt-1" aria-label="Abrir print em tamanho grande">
+                                    <img src={msg.image} alt="Print enviado no chat" className="max-h-64 rounded-lg border border-[var(--border)] object-contain" />
+                                  </button>
+                                )}
+                                {msg.text && <LinkPreviewCard url={extractFirstLink(msg.text)} />}
+                                {msg.edited && <span className="text-[10px] text-[var(--muted)] italic">(editada)</span>}
+                                {msg.reactions.length > 0 && (
+                                  <div className="flex flex-wrap gap-1 mt-1">
+                                    {msg.reactions.map((r) => (
+                                      <button
+                                        key={r.emoji}
+                                        type="button"
+                                        title={`${r.users.join(", ")} — clique para ${r.reactedByMe ? "remover sua reação" : "reagir também"}`}
+                                        onClick={() => toggleReactionMut.mutate({ kind: "room", messageId: msg.id, emoji: r.emoji })}
+                                        className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-sky-500/25 border-sky-500/50 text-sky-200" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                                      >
+                                        {r.emoji} {r.count}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                            {confirmingDeleteId === msg.id && (
+                              <div className="mt-1 flex items-center gap-2 text-xs">
+                                <span className="text-[var(--dim)]">Apagar esta mensagem para todo mundo?</span>
+                                <button type="button" onClick={() => deleteMessageMut.mutate(msg.id)} className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold">
+                                  Apagar
+                                </button>
+                                <button type="button" onClick={() => setConfirmingDeleteId(null)} className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10">
+                                  Cancelar
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex items-start gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+                            <button
+                              type="button"
+                              title="Responder"
+                              aria-label="Responder mensagem"
+                              onClick={() => {
+                                setReplyTo({ id: msg.id, senderName: msg.senderName, text: msg.text });
+                                chatInputRef.current?.focus();
+                              }}
+                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                            >
+                              ↩️
+                            </button>
+                            <button
+                              type="button"
+                              title="Reagir com emoji"
+                              aria-label="Reagir com emoji"
+                              onClick={() => setReactPickerFor(reactPickerFor === msg.id ? null : msg.id)}
+                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                            >
+                              😀
+                            </button>
+                            <button
+                              type="button"
+                              title={msg.pinned ? "Desafixar mensagem" : "Fixar mensagem"}
+                              aria-label={msg.pinned ? "Desafixar mensagem" : "Fixar mensagem"}
+                              onClick={() => togglePinMut.mutate(msg.id)}
+                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                            >
+                              📌
+                            </button>
+                            {isOwn && (
+                              <>
+                                <button
+                                  type="button"
+                                  title="Editar mensagem"
+                                  aria-label="Editar mensagem"
+                                  onClick={() => {
+                                    setEditingMessageId(msg.id);
+                                    setEditText(msg.text);
+                                  }}
+                                  className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                                >
+                                  ✏️
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Apagar mensagem"
+                                  aria-label="Apagar mensagem"
+                                  onClick={() => setConfirmingDeleteId(confirmingDeleteId === msg.id ? null : msg.id)}
+                                  className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                                >
+                                  🗑️
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        {reactPickerFor === msg.id && (
+                          <div className="flex gap-1 mt-0.5 ml-10" aria-label="Escolher reação">
+                            {REACTION_EMOJIS.map((emoji) => (
+                              <button
+                                key={emoji}
+                                type="button"
+                                aria-label={`Reagir com ${emoji}`}
+                                onClick={() => {
+                                  toggleReactionMut.mutate({ kind: "room", messageId: msg.id, emoji });
+                                  setReactPickerFor(null);
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 text-base"
+                              >
+                                {emoji}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                   <div ref={messagesEndRef} />
                 </div>
+                {(typingQuery.data?.typing.length ?? 0) > 0 && (
+                  <div className="px-4 py-1 text-[11px] text-[var(--dim)] italic shrink-0" aria-live="polite">
+                    {typingQuery.data?.typing.map((t) => t.displayName).join(", ")} está digitando…
+                  </div>
+                )}
 
                 <div className="p-3 border-t border-[var(--border)] bg-black/25 shrink-0">
                   <div className="flex items-center gap-1.5 mb-2 flex-wrap">
@@ -3155,11 +4470,57 @@ export function App() {
                       )}
                     </div>
                   )}
+                  {replyTo && (
+                    <div className="flex items-center gap-2 mb-2 px-1 text-xs text-[var(--dim)]">
+                      <span className="truncate">
+                        ↩️ Respondendo a <strong className="text-zinc-200">{replyTo.senderName}</strong>: {replyTo.text || "📷 Print"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReplyTo(null)}
+                        aria-label="Cancelar resposta"
+                        className="shrink-0 px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  )}
+                  {mentionOpen && (
+                    <div className="mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] shadow-xl max-h-44 overflow-y-auto custom-scroll" aria-label="Mencionar membro">
+                      <p className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Mencionar</p>
+                      {mentionCandidates.map((name) => (
+                        <button
+                          key={name}
+                          type="button"
+                          onClick={() => insertMention(name)}
+                          className="w-full text-left px-3 py-1.5 text-sm hover:bg-white/5"
+                        >
+                          @{name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {chatImage && (
+                    <div className="flex items-center gap-2 mb-2">
+                      <img src={chatImage} alt={`Print anexado (${chatImageName})`} className="h-16 rounded-lg border border-[var(--border)] object-contain" />
+                      <span className="text-xs text-[var(--dim)] truncate flex-1">{chatImageName}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChatImage(null);
+                          setChatImageName("");
+                        }}
+                        className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                      >
+                        ✕ Remover
+                      </button>
+                    </div>
+                  )}
                   <form
                     onSubmit={(e: FormEvent) => {
                       e.preventDefault();
-                      if (!chatText.trim()) {
-                        setChatError("Escreva uma mensagem antes de enviar.");
+                      if (!chatText.trim() && !chatImage) {
+                        setChatError("Escreva uma mensagem ou anexe um print.");
                         return;
                       }
                       setChatError("");
@@ -3168,16 +4529,68 @@ export function App() {
                     className="flex items-center gap-2"
                   >
                     <input
+                      ref={chatImageInputRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      aria-label="Anexar print"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = "";
+                        if (f) void handleChatImageFile(f);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => chatImageInputRef.current?.click()}
+                      title="Anexar print (imagem)"
+                      aria-label="Anexar print"
+                      className="px-2.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] text-sm shrink-0"
+                    >
+                      📎
+                    </button>
+                    <input
                       ref={chatInputRef}
                       {...FIELDS.sendMessage.text}
                       value={chatText}
                       onChange={(e) => {
-                        setChatText(e.target.value);
+                        const value = e.target.value;
+                        setChatText(value);
                         if (chatError) setChatError("");
+                        sendTypingHeartbeat();
+                        const pos = e.target.selectionStart ?? value.length;
+                        const before = value.slice(0, pos);
+                        const at = /@([^@]{0,40})$/.exec(before);
+                        if (at) {
+                          const atPos = before.length - at[0].length;
+                          const prevChar = atPos > 0 ? before[atPos - 1] : " ";
+                          if (prevChar === " " || prevChar === "(" || atPos === 0) {
+                            const query = (at[1] ?? "").trim().toLowerCase();
+                            const cands = memberBaseNames.filter((n) => n.toLowerCase().startsWith(query));
+                            setMentionCandidates(cands);
+                            setMentionOpen(cands.length > 0);
+                          } else {
+                            setMentionOpen(false);
+                          }
+                        } else {
+                          setMentionOpen(false);
+                        }
+                      }}
+                      onPaste={(e) => {
+                        const file = Array.from(e.clipboardData.files).find((f) => f.type.startsWith("image/"));
+                        if (!file) return;
+                        e.preventDefault();
+                        void handleChatImageFile(file);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          setMentionOpen(false);
+                          setReplyTo(null);
+                        }
                       }}
                       type="text"
                       autoComplete="off"
-                      placeholder={`Enviar mensagem em ${room.name}…`}
+                      placeholder={`Enviar mensagem em ${room.name}… (digite @ para mencionar)`}
                       aria-label="Mensagem da sala"
                       className="flex-1 bg-[#09090b]/70 border border-[var(--border)] focus:border-[var(--border-strong)] rounded-xl px-3.5 py-2.5 text-sm outline-none"
                     />
@@ -3190,9 +4603,10 @@ export function App() {
               </>
             )}
           </section>
+          )}
 
           {/* --- Right rail: members --- */}
-          {!stageExpanded && (
+          {!stageExpanded && navMode === "group" && (
             <aside className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 flex flex-col min-h-0" aria-label="Membros do grupo">
               <div className="flex items-center justify-between shrink-0">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros & Tags ({group.members.length})</h3>
@@ -3247,12 +4661,17 @@ export function App() {
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
+                        {m.isSelf && (
+                          <button type="button" onClick={() => setModal("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
+                            ✏️
+                          </button>
+                        )}
                         <button type="button" onClick={() => setModal("tags")} title="Gerenciar Tags" aria-label={`Gerenciar tags de ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
                           🏷️
                         </button>
                         {!m.isSelf && (
                           <>
-                            <button type="button" onClick={() => setPvTarget(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
+                            <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
                               💬
                             </button>
                             <button
@@ -3336,26 +4755,181 @@ export function App() {
                 <strong className="text-zinc-300">Sistema:</strong> <span className="text-[var(--dim)]">Conversa privada iniciada. As mensagens ficam salvas no servidor.</span>
               </div>
             )}
-            {(pvQuery.data?.messages ?? []).map((m) => (
-              <div key={m.id}>
-                {m.fromSelf ? (
-                  <StyledName name="Você" nickCode={profile.nickCode} fallbackClass="text-zinc-300 font-bold" />
-                ) : (
-                  <strong className="text-zinc-300">{pvTarget.name}</strong>
-                )}
-                <strong className="text-zinc-300">:</strong>{" "}
-                <span className="text-zinc-400">
-                  <PowerText text={m.text} usedPowers={m.usedPowers} powers={powersQuery.data?.powers ?? []} />
-                </span>{" "}
-                <span className="text-[10px] text-[var(--muted)] mono">{m.time}</span>
-              </div>
-            ))}
+            {(pvQuery.data?.messages ?? []).map((m) => {
+              const isOwn = m.authorId !== null && m.authorId === account.id;
+              const reply = m.reply;
+              return (
+                <div key={m.id} className="group rounded-lg px-1.5 py-1 hover:bg-white/[0.04]">
+                  <div className="flex items-center gap-1.5">
+                    {m.fromSelf ? (
+                      <StyledName name="Você" nickCode={profile.nickCode} fallbackClass="text-zinc-300 font-bold" />
+                    ) : (
+                      <strong className="text-zinc-300">{pvTarget.name}</strong>
+                    )}
+                    <span className="text-[10px] text-[var(--muted)] mono">{formatMessageTime(m.createdAt, m.time)}</span>
+                    <span className="ml-auto flex gap-0.5 opacity-0 group-hover:opacity-100">
+                      <button type="button" title="Responder" aria-label="Responder mensagem privada" onClick={() => setPvReplyTo({ id: m.id, senderName: m.fromSelf ? "Você" : (pvTarget?.name ?? "PV"), text: m.text })} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
+                        ↩️
+                      </button>
+                      <button type="button" title="Reagir com emoji" aria-label="Reagir com emoji" onClick={() => setPvReactPickerFor(pvReactPickerFor === m.id ? null : m.id)} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
+                        😀
+                      </button>
+                      {isOwn && (
+                        <>
+                          <button
+                            type="button"
+                            title="Editar mensagem"
+                            aria-label="Editar mensagem privada"
+                            onClick={() => {
+                              setPvEditingId(m.id);
+                              setPvEditText(m.text);
+                            }}
+                            className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                          >
+                            ✏️
+                          </button>
+                          <button
+                            type="button"
+                            title="Apagar mensagem"
+                            aria-label="Apagar mensagem privada"
+                            onClick={() => setPvConfirmingDeleteId(pvConfirmingDeleteId === m.id ? null : m.id)}
+                            className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                          >
+                            🗑️
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  {reply && (
+                    <p className="text-[11px] text-[var(--dim)] border-l-2 border-[var(--border-strong)] pl-2 mt-0.5 truncate">
+                      ↩️ {reply.senderName}: {reply.text || "📷 Print"}
+                    </p>
+                  )}
+                  {pvEditingId === m.id ? (
+                    <form
+                      onSubmit={(e: FormEvent) => {
+                        e.preventDefault();
+                        if (pvEditText.trim()) editPvMut.mutate();
+                      }}
+                      className="flex gap-1 mt-1"
+                    >
+                      <input
+                        value={pvEditText}
+                        onChange={(e) => setPvEditText(e.target.value)}
+                        className="flex-1 bg-black/50 border border-[var(--border)] rounded-lg px-2 py-1 text-xs outline-none"
+                        aria-label="Editar mensagem privada"
+                        autoFocus
+                      />
+                      <button type="submit" className={`${btnPrimary} text-[11px] px-2 py-1`} disabled={editPvMut.isPending}>
+                        Salvar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPvEditingId(null);
+                          setPvEditText("");
+                        }}
+                        className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
+                      >
+                        ✕
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      {m.text && (
+                        <span className="text-zinc-400">
+                          <PowerText text={m.text} usedPowers={m.usedPowers} powers={powersQuery.data?.powers ?? []} memberNames={[selfBase, baseMemberName(pvTarget?.name ?? "")]} selfBaseName={selfBase} />
+                        </span>
+                      )}
+                      {m.image && (
+                        <button type="button" onClick={() => setLightboxImage(m.image)} className="block mt-1" aria-label="Abrir print em tamanho grande">
+                          <img src={m.image} alt="Print enviado no PV" className="max-h-40 rounded-lg border border-[var(--border)] object-contain" />
+                        </button>
+                      )}
+                      {m.text && <LinkPreviewCard url={extractFirstLink(m.text)} />}
+                      {m.edited && <span className="text-[10px] text-[var(--muted)] italic"> (editada)</span>}
+                      {m.reactions.length > 0 && (
+                        <span className="flex flex-wrap gap-1 mt-1">
+                          {m.reactions.map((r) => (
+                            <button
+                              key={r.emoji}
+                              type="button"
+                              title={r.users.join(", ")}
+                              onClick={() => toggleReactionMut.mutate({ kind: "pv", messageId: m.id, emoji: r.emoji })}
+                              className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-sky-500/25 border-sky-500/50 text-sky-200" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                            >
+                              {r.emoji} {r.count}
+                            </button>
+                          ))}
+                        </span>
+                      )}
+                    </>
+                  )}
+                  {pvConfirmingDeleteId === m.id && (
+                    <span className="flex items-center gap-1.5 mt-1 text-[11px]">
+                      Apagar?
+                      <button type="button" onClick={() => deletePvMut.mutate(m.id)} className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold">
+                        Apagar
+                      </button>
+                      <button type="button" onClick={() => setPvConfirmingDeleteId(null)} className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10">
+                        Cancelar
+                      </button>
+                    </span>
+                  )}
+                  {pvReactPickerFor === m.id && (
+                    <span className="flex gap-1 mt-1">
+                      {REACTION_EMOJIS.map((emoji) => (
+                        <button
+                          key={emoji}
+                          type="button"
+                          aria-label={`Reagir com ${emoji}`}
+                          onClick={() => {
+                            toggleReactionMut.mutate({ kind: "pv", messageId: m.id, emoji });
+                            setPvReactPickerFor(null);
+                          }}
+                          className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10 text-sm"
+                        >
+                          {emoji}
+                        </button>
+                      ))}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
           </div>
+          {pvReplyTo && (
+            <div className="px-3 pt-2 flex items-center gap-2 text-[11px] text-[var(--dim)] bg-[var(--surface)]">
+              <span className="truncate">
+                ↩️ Respondendo a <strong className="text-zinc-200">{pvReplyTo.senderName}</strong>: {pvReplyTo.text || "📷 Print"}
+              </span>
+              <button type="button" onClick={() => setPvReplyTo(null)} aria-label="Cancelar resposta" className="shrink-0 px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
+                ✕
+              </button>
+            </div>
+          )}
+          {pvImage && (
+            <div className="px-3 pt-2 flex items-center gap-2 bg-[var(--surface)]">
+              <img src={pvImage} alt="Print anexado no PV" className="h-12 rounded border border-[var(--border)] object-contain" />
+              <span className="text-[11px] text-[var(--dim)] truncate flex-1">{pvImageName}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPvImage(null);
+                  setPvImageName("");
+                }}
+                className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[11px]"
+              >
+                ✕
+              </button>
+            </div>
+          )}
           <form
             onSubmit={(e: FormEvent) => {
               e.preventDefault();
-              if (!pvText.trim()) {
-                setPvError("Escreva uma mensagem privada antes de enviar.");
+              if (!pvText.trim() && !pvImage) {
+                setPvError("Escreva uma mensagem privada ou anexe um print.");
                 return;
               }
               setPvError("");
@@ -3364,11 +4938,48 @@ export function App() {
             className="p-2 border-t border-[var(--border)] flex gap-1.5 bg-[var(--surface)]"
           >
             <input
-              {...FIELDS.sendPv.text}
+              ref={pvImageInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              aria-label="Anexar print no PV"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (!f) return;
+                void (async () => {
+                  try {
+                    setPvImage(await processChatImage(f));
+                    setPvImageName(f.name);
+                  } catch (err) {
+                    setPvError(err instanceof Error ? err.message : "Não consegui anexar essa imagem.");
+                  }
+                })();
+              }}
+            />
+            <button type="button" onClick={() => pvImageInputRef.current?.click()} title="Anexar print" aria-label="Anexar print no PV" className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
+              📎
+            </button>
+            <input
+              name="text"
+              maxLength={2000}
               value={pvText}
               onChange={(e) => {
                 setPvText(e.target.value);
                 if (pvError) setPvError("");
+              }}
+              onPaste={(e) => {
+                const file = Array.from(e.clipboardData.files).find((f) => f.type.startsWith("image/"));
+                if (!file) return;
+                e.preventDefault();
+                void (async () => {
+                  try {
+                    setPvImage(await processChatImage(file));
+                    setPvImageName(file.name || "print");
+                  } catch (err) {
+                    setPvError(err instanceof Error ? err.message : "Não consegui anexar essa imagem.");
+                  }
+                })();
               }}
               type="text"
               placeholder="Mensagem privada…"
@@ -3380,6 +4991,16 @@ export function App() {
             </button>
           </form>
           {pvError && <p className="text-xs text-rose-300 px-3 py-1.5 bg-[var(--surface)]">{pvError}</p>}
+        </div>
+      )}
+
+      {/* Lightbox do print (Task 1): clique na imagem abre em tamanho grande */}
+      {lightboxImage && (
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-6" onClick={() => setLightboxImage(null)} role="dialog" aria-label="Print em tamanho grande">
+          <img src={lightboxImage} alt="Print em tamanho grande" className="max-h-full max-w-full rounded-lg shadow-2xl" />
+          <button type="button" onClick={() => setLightboxImage(null)} aria-label="Fechar print" className="absolute top-4 right-4 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-sm">
+            ✕ Fechar
+          </button>
         </div>
       )}
 
@@ -3448,6 +5069,8 @@ export function App() {
             token={sessionToken}
             onLogout={() => logoutMut.mutate()}
             notify={notify}
+            onSaveName={(name) => updateDisplayNameMut.mutate(name)}
+            savingName={updateDisplayNameMut.isPending}
           />
         </Modal>
       )}
@@ -5205,7 +6828,7 @@ function AuthScreen({ onAuthed, googleError }: { onAuthed: (token: string) => vo
                   </div>
                   <div>
                     <label htmlFor="reg-username" className="block text-xs text-[var(--dim)] mb-1">Usuário</label>
-                    <input id="reg-username" {...FIELDS.registerAccount.username} value={username} onChange={(e) => setUsername(e.target.value)} type="text" placeholder="Ex: allef_trader" className={inputCls} autoComplete="username" />
+                    <input id="reg-username" {...FIELDS.registerAccount.username} value={username} onChange={(e) => setUsername(e.target.value)} type="text" placeholder="Ex: seu_usuario" className={inputCls} autoComplete="username" />
                   </div>
                   <div>
                     <label htmlFor="reg-email" className="block text-xs text-[var(--dim)] mb-1">E-mail (pode ser o Gmail)</label>
@@ -5247,15 +6870,21 @@ function AccountPanel({
   token,
   onLogout,
   notify,
+  onSaveName,
+  savingName,
 }: {
   account: AccountInfo;
   token: string;
   onLogout: () => void;
   notify: (msg: string) => void;
+  onSaveName: (name: string) => void;
+  savingName: boolean;
 }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [error, setError] = useState("");
+  const [newName, setNewName] = useState(account.displayName);
+  const [nameError, setNameError] = useState("");
 
   const changeMut = useMutation({
     mutationFn: async () => api.changePassword({ token, currentPassword: current, newPassword: next }),
@@ -5297,6 +6926,43 @@ function AccountPanel({
           <p className="text-xs text-[var(--dim)] truncate">@{account.username}</p>
         </div>
       </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const name = newName.trim();
+          if (name.length < 1) {
+            setNameError("Digite um nome de exibição.");
+            return;
+          }
+          if (name.length > 30) {
+            setNameError("O nome tem no máximo 30 caracteres.");
+            return;
+          }
+          setNameError("");
+          onSaveName(name);
+        }}
+        className="space-y-2 pt-1"
+      >
+        <label htmlFor="account-display-name" className="block text-xs font-semibold">
+          Alterar nome de exibição
+        </label>
+        <div className="flex gap-2">
+          <input
+            id="account-display-name"
+            {...FIELDS.updateDisplayName.displayName}
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            type="text"
+            className={inputCls}
+          />
+          <button type="submit" className={btnPrimary} disabled={savingName || newName.trim() === account.displayName}>
+            {savingName ? "Salvando…" : "Salvar"}
+          </button>
+        </div>
+        {nameError && <p className="text-xs text-rose-300">{nameError}</p>}
+        <p className="text-[11px] text-[var(--dim)]">O nome novo aparece no chat, na lista de membros e na barra de voz para todo mundo, inclusive nas mensagens já enviadas.</p>
+      </form>
 
       <dl className="space-y-1.5">
         {rows.map(([label, value]) => (
