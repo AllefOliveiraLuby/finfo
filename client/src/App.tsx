@@ -3268,7 +3268,18 @@ export function App() {
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<number | null>(null);
-  const [powerPaletteOpen, setPowerPaletteOpen] = useState(false);
+  // Perfil estilo xat (Parte 1): cartão do membro ao clicar no nome dele
+  // (lista de membros, autor no chat, voz). null = fechado.
+  const [profileMember, setProfileMember] = useState<Member | null>(null);
+  // Seletor de smilies/powers estilo Discord (Parte 1): botão 😀 na linha
+  // do input abre o popup; a aba Powers reaproveita o painel antigo.
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [emojiPickerTab, setEmojiPickerTab] = useState<"smilies" | "powers">("smilies");
+  // Menu de contexto do chat (Parte 2): botão direito numa mensagem.
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; msgId: number } | null>(null);
+  // Excluir grupo (Parte 3): dois passos — primeiro clique arma a
+  // confirmação, o segundo exclui de verdade.
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [pvText, setPvText] = useState("");
   const [pvError, setPvError] = useState("");
   // Task 7 — responder, reações, fixadas, busca, menções.
@@ -3362,6 +3373,30 @@ export function App() {
   const self: Member | undefined = group?.members.find((m) => m.isSelf) ?? group?.members[0];
   const profile = state?.profile;
   const allowed = group && room ? canAccessRoom(group, room) : false;
+
+  // Permissões no grupo (Partes 3 e 4): admin = quem tem a tag "Admin"
+  // do grupo; editar tags = admin ou permissão concedida pelo admin.
+  // Tudo calculado do estado — o servidor revalida em cada ação.
+  const selfMember = group?.members.find((m) => m.isSelf) ?? null;
+  const adminTagId = group?.tags.find((t) => t.name === "Admin")?.id ?? null;
+  const amAdmin = Boolean(selfMember && adminTagId && selfMember.tagIds.includes(adminTagId));
+  const canEditTags = amAdmin || Boolean(selfMember?.canEditTags);
+
+  // Fecha o menu de contexto do chat com Esc (o clique fora fecha pelo
+  // backdrop do próprio menu).
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [contextMenu]);
+
+  // A confirmação de excluir o grupo desarma quando o menu fecha.
+  useEffect(() => {
+    if (!groupMenuOpen) setConfirmDeleteGroup(false);
+  }, [groupMenuOpen]);
 
   const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify, sessionToken);
   const inThisRoomVoice = Boolean(room) && voice.voiceRoomId === room?.id;
@@ -3827,6 +3862,35 @@ export function App() {
     onError: onErr,
   });
 
+  const deleteTagMut = useMutation({
+    mutationFn: (tagId: string) => api.deleteTag({ groupId: group?.id ?? "", tagId, token: sessionToken ?? "" }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("Tag apagada.");
+    },
+    onError: onErr,
+  });
+
+  const setTagPermissionMut = useMutation({
+    mutationFn: (args: { memberId: string; canEditTags: boolean }) =>
+      api.setTagPermission({ groupId: group?.id ?? "", ...args, token: sessionToken ?? "" }),
+    onSuccess: (res) => applyState(res.state),
+    onError: onErr,
+  });
+
+  const deleteGroupMut = useMutation({
+    mutationFn: () => api.deleteGroup({ groupId: group?.id ?? "", token: sessionToken ?? "" }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      setActiveGroupId(null);
+      setActiveRoomId(null);
+      setGroupMenuOpen(false);
+      setConfirmDeleteGroup(false);
+      notify("Grupo excluído.");
+    },
+    onError: onErr,
+  });
+
   const buyMagicMut = useMutation({
     mutationFn: (magicId: string) => api.buyMagic({ magicId, token: sessionToken ?? undefined }),
     onSuccess: (res) => {
@@ -4047,7 +4111,7 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], presence: null };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], canEditTags: false, presence: null };
     },
     [group],
   );
@@ -4422,11 +4486,13 @@ export function App() {
         )}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            {m.isSelf ? (
-              <StyledName name={m.name} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="text-xs font-bold truncate" />
-            ) : (
-              <span className={`text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{m.name}</span>
-            )}
+            <button type="button" onClick={() => setProfileMember(m)} title={`Ver perfil de ${m.name}`} className="min-w-0 hover:underline underline-offset-2 text-left">
+              {m.isSelf ? (
+                <StyledName name={m.name} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="text-xs font-bold truncate" />
+              ) : (
+                <span className={`text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{m.name}</span>
+              )}
+            </button>
             {inVoice && <span className="text-[10px] text-emerald-400 shrink-0" title="Na voz">🎙️</span>}
           </div>
           {m.isSelf && profile.statusText && <p className="text-[11px] text-[var(--dim)] italic truncate"><StyledStatus raw={profile.statusText} /></p>}
@@ -4641,6 +4707,32 @@ export function App() {
                     🔑 Usar Convite
                   </button>
                 </div>
+                {amAdmin && (
+                  <div className="pt-1.5 mt-1.5 border-t border-[var(--border)]">
+                    {confirmDeleteGroup ? (
+                      <div className="space-y-1.5">
+                        <p className="px-2.5 text-xs text-rose-300 font-semibold">Excluir “{group.name}” para todo mundo? Não dá para desfazer.</p>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => deleteGroupMut.mutate()}
+                            disabled={deleteGroupMut.isPending}
+                            className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold disabled:opacity-50"
+                          >
+                            {deleteGroupMut.isPending ? "Excluindo…" : "Sim, excluir"}
+                          </button>
+                          <button type="button" onClick={() => setConfirmDeleteGroup(false)} className={btnGhost}>
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button type="button" onClick={() => setConfirmDeleteGroup(true)} className="w-full text-left px-2.5 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/15">
+                        🗑️ Excluir grupo
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -5020,7 +5112,7 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], presence: null })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], canEditTags: false, presence: null })}
             />
           ) : (
           <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
@@ -5165,7 +5257,17 @@ export function App() {
                           return (
                             <div key={p.peerId} className="relative flex items-center gap-1.5 px-2 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-xs">
                               <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
-                              <span className="font-medium">{isMe ? "Você" : p.displayName.split(" ")[0]}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const member = group.members.find((m) => baseMemberName(m.name) === p.displayName || m.name === p.displayName);
+                                  if (member) setProfileMember(member);
+                                }}
+                                title={`Ver perfil de ${p.displayName}`}
+                                className="font-medium hover:underline underline-offset-2"
+                              >
+                                {isMe ? "Você" : p.displayName.split(" ")[0]}
+                              </button>
                               {p.sharing && <span className="text-[10px] text-rose-300">🖥️ ao vivo</span>}
                               {p.muted && <span className="text-[10px] text-rose-400">🔇</span>}
                               {!isMe && inThisRoomVoice && (
@@ -5634,6 +5736,10 @@ export function App() {
                         <div
                           id={`msg-${msg.id}`}
                           className={`group flex items-start gap-2.5 rounded-lg px-1.5 py-0.5 hover:bg-white/[0.03] ${highlightId === msg.id ? "bg-amber-500/15 ring-1 ring-amber-500/40" : ""} ${mentionsMe ? "bg-amber-500/10 border-l-2 border-amber-400/60" : ""}`}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setContextMenu({ x: e.clientX, y: e.clientY, msgId: msg.id });
+                          }}
                         >
                           {!grouped ? (
                             isOwn ? (
@@ -5649,11 +5755,21 @@ export function App() {
                           <div className="min-w-0 flex-1">
                             {!grouped && (
                               <div className="flex items-center gap-2 flex-wrap">
-                                {isOwn ? (
-                                  <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-xs font-bold" />
-                                ) : (
-                                  <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
-                                )}
+                                {(() => {
+                                  const author = group.members.find((m) => m.id === msg.senderId);
+                                  const nameEl = isOwn ? (
+                                    <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-xs font-bold" />
+                                  ) : (
+                                    <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
+                                  );
+                                  return author ? (
+                                    <button type="button" onClick={() => setProfileMember(author)} title={`Ver perfil de ${msg.senderName}`} className="hover:underline underline-offset-2">
+                                      {nameEl}
+                                    </button>
+                                  ) : (
+                                    nameEl
+                                  );
+                                })()}
                                 <span className="text-[10px] text-[var(--muted)] mono">{formatMessageTime(msg.createdAt, msg.time)}</span>
                                 {msg.pinned && (
                                   <span className="text-[10px]" title="Mensagem fixada">
@@ -5831,35 +5947,55 @@ export function App() {
                 )}
 
                 <div className="p-3 border-t border-[var(--border)] bg-black/25 shrink-0">
-                  <div className="flex items-center gap-1.5 mb-2 flex-wrap">
-                    <span className="text-[11px] text-[var(--muted)] mr-1">Smilies:</span>
-                    {Object.entries(SMILIES).map(([code, emoji]) => (
-                      <button
-                        key={code}
-                        type="button"
-                        aria-label={`Inserir smilie ${code}`}
-                        onClick={() => {
-                          setChatText((t) => (t ? `${t} ${code} ` : `${code} `));
-                          chatInputRef.current?.focus();
-                        }}
-                        className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-xs"
-                      >
-                        {emoji}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      aria-label="Abrir ou fechar o painel de powers do chat"
-                      aria-expanded={powerPaletteOpen}
-                      onClick={() => setPowerPaletteOpen((v) => !v)}
-                      className={`px-2 py-0.5 rounded text-xs font-semibold border ${powerPaletteOpen ? "bg-amber-500/25 text-amber-200 border-amber-500/40" : "bg-amber-500/10 text-amber-300 border-amber-500/30 hover:bg-amber-500/20"}`}
-                    >
-                      ⚡ Powers ({usablePowers.length})
-                    </button>
-                    <span className="text-[11px] text-[var(--muted)] ml-auto">Enter envia · Ctrl+M muta · Ctrl+Shift+S compartilha a tela</span>
-                  </div>
-                  {powerPaletteOpen && (
-                    <div className="mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/70 p-2.5 space-y-2.5" aria-label="Powers que você pode usar neste chat">
+                  {emojiPickerOpen && (
+                    <button type="button" aria-label="Fechar seletor de smilies e powers" className="fixed inset-0 z-40 cursor-default" onClick={() => setEmojiPickerOpen(false)} />
+                  )}
+                  {emojiPickerOpen && (
+                    <div className="relative z-50 mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] shadow-2xl" aria-label="Smilies e Powers">
+                      <div className="flex items-center gap-1 border-b border-[var(--border)] px-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setEmojiPickerTab("smilies")}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold ${emojiPickerTab === "smilies" ? "bg-white/10 text-white" : "text-[var(--dim)] hover:text-white"}`}
+                        >
+                          😄 Smilies
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEmojiPickerTab("powers")}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold ${emojiPickerTab === "powers" ? "bg-amber-500/25 text-amber-200" : "text-[var(--dim)] hover:text-white"}`}
+                        >
+                          ⚡ Powers ({usablePowers.length})
+                        </button>
+                        <button type="button" onClick={() => setEmojiPickerOpen(false)} aria-label="Fechar seletor de smilies e powers" className="ml-auto px-2 py-1 text-[var(--dim)] hover:text-white text-sm">
+                          ✕
+                        </button>
+                      </div>
+                      {emojiPickerTab === "smilies" ? (
+                        <div className="p-2.5">
+                          <div className="flex flex-wrap gap-1.5">
+                            {Object.entries(SMILIES).map(([code, emoji]) => (
+                              <button
+                                key={code}
+                                type="button"
+                                aria-label={`Inserir smilie ${code}`}
+                                title={code}
+                                onClick={() => {
+                                  setChatText((t) => (t ? `${t} ${code} ` : `${code} `));
+                                  chatInputRef.current?.focus();
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-base"
+                              >
+                                {emoji}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="text-[11px] text-[var(--muted)] mt-2">
+                            Clique para inserir o código na mensagem — digitar (smile) direto também funciona. Enter envia · Ctrl+M muta · Ctrl+Shift+S compartilha a tela
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="p-2.5 space-y-2.5 max-h-80 overflow-y-auto custom-scroll" aria-label="Powers que você pode usar neste chat">
                       {usablePowers.length === 0 ? (
                         <div className="flex flex-wrap items-center gap-2">
                           <p className="text-xs text-[var(--dim)]">Você ainda não tem powers para usar no chat. Compre na Loja de Powers e os códigos passam a funcionar aqui.</p>
@@ -5992,6 +6128,8 @@ export function App() {
                             Os códigos só ganham efeito nas mensagens de quem possui o power — igual ao xat. Para colocar a combinação no seu nick, use o Estúdio de Nick no topo da Loja de Powers; para códigos de mensagem, monte no Laboratório e cole aqui.
                           </p>
                         </>
+                      )}
+                        </div>
                       )}
                     </div>
                   )}
@@ -6147,6 +6285,7 @@ export function App() {
                         if (e.key === "Escape") {
                           setMentionOpen(false);
                           setSlashOpen(false);
+                          setEmojiPickerOpen(false);
                           setReplyTo(null);
                         }
                       }}
@@ -6156,6 +6295,16 @@ export function App() {
                       aria-label="Mensagem da sala"
                       className="flex-1 bg-[#09090b]/70 border border-[var(--border)] focus:border-[var(--border-strong)] rounded-xl px-3.5 py-2.5 text-sm outline-none"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setEmojiPickerOpen((v) => !v)}
+                      title="Smilies e Powers"
+                      aria-label="Abrir seletor de smilies e powers"
+                      aria-expanded={emojiPickerOpen}
+                      className={`px-2.5 py-2.5 rounded-xl border text-sm shrink-0 ${emojiPickerOpen ? "bg-amber-500/20 border-amber-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                    >
+                      😀
+                    </button>
                     <button type="submit" className={btnPrimary} disabled={sendMessageMut.isPending || runAppCommandMut.isPending}>
                       Enviar
                     </button>
@@ -6553,10 +6702,37 @@ export function App() {
           <p className="text-xs text-[var(--dim)] -mt-2">Crie Tags e atribua aos membros para liberar acesso às salas restritas.</p>
           <TagManager
             group={group}
+            canEdit={canEditTags}
+            isAdmin={amAdmin}
             onCreate={(args) => createTagMut.mutate(args)}
             onToggle={(memberId, tagId) => toggleTagMut.mutate({ memberId, tagId })}
+            onDeleteTag={(tagId) => deleteTagMut.mutate(tagId)}
+            onSetTagPermission={(memberId, can) => setTagPermissionMut.mutate({ memberId, canEditTags: can })}
           />
         </Modal>
+      )}
+
+      {profileMember && (
+        <MemberProfileCard
+          member={profileMember}
+          group={group}
+          isSelf={profileMember.isSelf}
+          ownedMagics={state?.ownedMagics ?? []}
+          catalog={catalogPowers}
+          statusText={profileMember.isSelf ? (profile?.statusText ?? null) : null}
+          nickCode={profileMember.isSelf ? (profile?.nickCode ?? null) : null}
+          pawnFx={profile?.pawnFx ?? null}
+          avatarUrl={profile?.avatarUrl ?? null}
+          onClose={() => setProfileMember(null)}
+          onOpenShop={() => {
+            setProfileMember(null);
+            setView("sanctuary");
+          }}
+          onOpenPv={(m) => {
+            setProfileMember(null);
+            openPv(m);
+          }}
+        />
       )}
 
       {modal === "trade" && tradeTarget && (
@@ -6592,6 +6768,102 @@ export function App() {
           notify={notify}
         />
       )}
+
+      {/* Menu de contexto do chat (Parte 2): botão direito numa mensagem. */}
+      {contextMenu &&
+        (() => {
+          const ctxMsg = messages.find((m) => m.id === contextMenu.msgId);
+          if (!ctxMsg) return null;
+          const ctxIsOwn = ctxMsg.authorId !== null && ctxMsg.authorId === account.id;
+          const close = () => setContextMenu(null);
+          return (
+            <>
+              <button type="button" aria-label="Fechar menu da mensagem" className="fixed inset-0 z-40 cursor-default" onClick={close} />
+              <div
+                className="fixed z-50 w-56 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5 space-y-0.5"
+                style={{ left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 232)), top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 260)) }}
+                role="menu"
+                aria-label="Opções da mensagem"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setReplyTo({ id: ctxMsg.id, senderName: ctxMsg.senderName, text: ctxMsg.text });
+                    chatInputRef.current?.focus();
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  ↩️ Responder
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setReactPickerFor(ctxMsg.id);
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  😀 Reagir
+                </button>
+                {ctxMsg.text && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(ctxMsg.text).catch(() => undefined);
+                      notify("Texto copiado.");
+                      close();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                  >
+                    📋 Copiar texto
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    togglePinMut.mutate(ctxMsg.id);
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  📌 {ctxMsg.pinned ? "Desafixar" : "Fixar"}
+                </button>
+                {ctxIsOwn && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setEditingMessageId(ctxMsg.id);
+                        setEditText(ctxMsg.text);
+                        close();
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                    >
+                      ✏️ Editar
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setConfirmingDeleteId(ctxMsg.id);
+                        close();
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/15"
+                    >
+                      🗑️ Excluir
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          );
+        })()}
 
       {/* ===== Toasts ===== */}
       <div className="fixed bottom-4 left-4 z-50 space-y-2 pointer-events-none" aria-live="polite">
@@ -7412,7 +7684,7 @@ function PowersStore({
               Todos os powers do xat validados na wiki oficial — {powers.length} powers no catálogo, nas mesmas categorias e com as mesmas
               regras de combinação (Hat, Nameglow/Namecolor/Namegrad/Namewave, smilies, Blast e coleções Super). Compre com{" "}
               <strong className="text-zinc-100">Coins</strong>; powers são permanentes e o <strong className="text-zinc-100">Status Vitalício</strong> mantém seus efeitos ativos.
-              Depois de comprar, use os códigos direto no chat: abra o botão <strong className="text-zinc-100">⚡ Powers</strong> ao lado dos smilies da sala para inserir smilies, modificadores # e códigos Hat nas suas mensagens.
+              Depois de comprar, use os códigos direto no chat: abra o botão <strong className="text-zinc-100">😀</strong> na barra de mensagem para inserir smilies, modificadores # e códigos Hat nas suas mensagens.
             </p>
           </div>
           <button type="button" onClick={onCreateSupreme} className={btnPrimary}>
@@ -8023,57 +8295,141 @@ function RoomForm({
 
 function TagManager({
   group,
+  canEdit,
+  isAdmin,
   onCreate,
   onToggle,
+  onDeleteTag,
+  onSetTagPermission,
 }: {
   group: Group;
+  // Quem pode criar/apagar/atribuir tags: admin ou permissão concedida.
+  canEdit: boolean;
+  isAdmin: boolean;
   onCreate: (args: { name: string; color: "emerald" | "sky" | "amber" | "rose" | "purple" }) => void;
   onToggle: (memberId: string, tagId: string) => void;
+  onDeleteTag?: (tagId: string) => void;
+  onSetTagPermission?: (memberId: string, can: boolean) => void;
 }) {
   const [name, setName] = useState("");
   const [color, setColor] = useState<"emerald" | "sky" | "amber" | "rose" | "purple">("emerald");
   const [error, setError] = useState("");
+  const [confirmDeleteTagId, setConfirmDeleteTagId] = useState<string | null>(null);
   return (
     <div className="space-y-4">
-      <form
-        onSubmit={(e: FormEvent) => {
-          e.preventDefault();
-          if (!name.trim()) {
-            setError("Digite o nome da nova Tag.");
-            return;
-          }
-          setError("");
-          onCreate({ name, color });
-          setName("");
-        }}
-        className="p-3 rounded-xl bg-black/30 border border-[var(--border)] flex flex-wrap items-center gap-2"
-      >
-        <div className="flex-1 min-w-[200px]">
-          <input
-            {...FIELDS.createTag.name}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            type="text"
-            placeholder="Nome da nova Tag (ex: Moderador)"
-            aria-label="Nome da nova tag"
-            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
-          />
-          {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
-        </div>
-        <select
-          value={color}
-          onChange={(e) => setColor(e.target.value as typeof color)}
-          aria-label="Cor da nova tag"
-          className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
+      {canEdit ? (
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            if (!name.trim()) {
+              setError("Digite o nome da nova Tag.");
+              return;
+            }
+            setError("");
+            onCreate({ name, color });
+            setName("");
+          }}
+          className="p-3 rounded-xl bg-black/30 border border-[var(--border)] flex flex-wrap items-center gap-2"
         >
-          <option value="emerald">Verde Esmeralda</option>
-          <option value="sky">Azul Celeste</option>
-          <option value="amber">Dourado</option>
-          <option value="rose">Rubi</option>
-          <option value="purple">Ametista</option>
-        </select>
-        <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`}>+ Criar Tag</button>
-      </form>
+          <div className="flex-1 min-w-[200px]">
+            <input
+              {...FIELDS.createTag.name}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              type="text"
+              placeholder="Nome da nova Tag (ex: Moderador)"
+              aria-label="Nome da nova tag"
+              className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
+            />
+            {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
+          </div>
+          <select
+            value={color}
+            onChange={(e) => setColor(e.target.value as typeof color)}
+            aria-label="Cor da nova tag"
+            className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
+          >
+            <option value="emerald">Verde Esmeralda</option>
+            <option value="sky">Azul Celeste</option>
+            <option value="amber">Dourado</option>
+            <option value="rose">Rubi</option>
+            <option value="purple">Ametista</option>
+          </select>
+          <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`}>+ Criar Tag</button>
+        </form>
+      ) : (
+        <p className="text-xs text-[var(--dim)] p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+          Só o admin ou quem tem permissão pode criar ou editar tags — você pode ver as tags do grupo abaixo.
+        </p>
+      )}
+
+      <div className="space-y-1.5">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Tags do grupo</p>
+        <div className="flex flex-wrap gap-1.5">
+          {group.tags.map((t) => (
+            <span key={t.id} className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
+              {t.name}
+              {canEdit && t.name !== "Admin" && (
+                confirmDeleteTagId === t.id ? (
+                  <span className="inline-flex items-center gap-1 ml-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteTagId(null);
+                        onDeleteTag?.(t.id);
+                      }}
+                      aria-label={`Confirmar apagar a tag ${t.name}`}
+                      className="text-rose-300 font-bold hover:text-rose-200"
+                    >
+                      Apagar?
+                    </button>
+                    <button type="button" onClick={() => setConfirmDeleteTagId(null)} aria-label="Cancelar apagar tag" className="hover:text-white">
+                      ✕
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteTagId(t.id)}
+                    aria-label={`Apagar a tag ${t.name}`}
+                    title="Apagar tag"
+                    className="hover:text-rose-300"
+                  >
+                    ✕
+                  </button>
+                )
+              )}
+            </span>
+          ))}
+        </div>
+        {canEdit && <p className="text-[11px] text-[var(--muted)]">A tag Admin nunca pode ser apagada.</p>}
+      </div>
+
+      {isAdmin && onSetTagPermission && (
+        <div className="space-y-1.5">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Permissão de editar tags (só o admin)</p>
+          <p className="text-[11px] text-[var(--muted)]">Quem tem a permissão pode criar, apagar e atribuir tags — mas nunca mexer na tag Admin.</p>
+          <div className="space-y-1.5">
+            {group.members
+              .filter((m) => !m.id.startsWith("bot-"))
+              .map((m) => (
+                <label key={m.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/30 border border-[var(--border)] cursor-pointer">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span>{m.pawn}</span>
+                    <span className="text-xs font-bold truncate">{m.name}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={m.canEditTags}
+                    onChange={(e) => onSetTagPermission(m.id, e.target.checked)}
+                    aria-label={`Permitir que ${m.name} edite tags`}
+                    className="w-4 h-4 shrink-0 accent-emerald-500"
+                  />
+                </label>
+              ))}
+          </div>
+        </div>
+      )}
 
       <div className="space-y-2.5">
         {group.members.map((m) => (
@@ -8090,8 +8446,10 @@ function TagManager({
                     key={t.id}
                     type="button"
                     onClick={() => onToggle(m.id, t.id)}
+                    disabled={!canEdit}
                     aria-label={`${active ? "Remover" : "Atribuir"} tag ${t.name} de ${m.name}`}
-                    className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition ${active ? (TAG_STYLES[t.color] ?? TAG_STYLES.sky) : "bg-[var(--surface-2)] text-[var(--dim)] border-[var(--border)]"}`}
+                    title={canEdit ? undefined : "Só o admin ou quem tem permissão pode editar tags"}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition ${active ? (TAG_STYLES[t.color] ?? TAG_STYLES.sky) : "bg-[var(--surface-2)] text-[var(--dim)] border-[var(--border)]"} ${canEdit ? "" : "opacity-50 cursor-not-allowed"}`}
                   >
                     {active ? "✓ " : "+ "}
                     {t.name}
@@ -8101,6 +8459,139 @@ function TagManager({
             </div>
           </div>
         ))}
+      </div>
+    </div>
+  );
+}
+
+// Perfil estilo xat (Parte 1): cartão ao clicar no nome de uma pessoa —
+// avatar, nome com os efeitos do nick, status, tags e a lista de powers
+// que ela tem (ícone + nome). Os powers do FinFo são da conta (a loja é
+// global), então a lista é a coleção disponível — o power equipado da
+// pessoa aparece em destaque no topo.
+function MemberProfileCard({
+  member,
+  group,
+  isSelf,
+  ownedMagics,
+  catalog,
+  statusText,
+  nickCode,
+  pawnFx,
+  avatarUrl,
+  onClose,
+  onOpenShop,
+  onOpenPv,
+}: {
+  member: Member;
+  group: Group;
+  isSelf: boolean;
+  ownedMagics: string[];
+  catalog: PowerItem[];
+  statusText: string | null;
+  nickCode: string | null;
+  pawnFx: string | null;
+  avatarUrl: string | null;
+  onClose: () => void;
+  onOpenShop: () => void;
+  onOpenPv: (m: Member) => void;
+}) {
+  const equipped = catalog.find((p) => p.id === member.magic) ?? null;
+  const owned = ownedMagics
+    .map((id) => catalog.find((p) => p.id === id))
+    .filter((p): p is PowerItem => Boolean(p));
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label={`Perfil de ${member.name}`}>
+      <button type="button" aria-label="Fechar perfil" className="absolute inset-0 cursor-default" onClick={onClose} />
+      <div className="relative bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-sm p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            {isSelf ? (
+              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} big />
+            ) : (
+              <span className="w-14 h-14 rounded-xl bg-[var(--surface-3)] border border-[var(--border)] flex items-center justify-center text-3xl shrink-0">{member.pawn}</span>
+            )}
+            <div className="min-w-0">
+              <div className="text-base font-bold truncate">
+                {isSelf ? (
+                  <StyledName name={member.name} nickCode={nickCode} fallbackClass={magicNameClass(member.magic, group.isSupreme, true)} />
+                ) : (
+                  <span className={magicNameClass(member.magic, group.isSupreme, true)}>{member.name}</span>
+                )}
+              </div>
+              {isSelf && statusText ? (
+                <p className="text-xs text-[var(--dim)] italic truncate">
+                  <StyledStatus raw={statusText} />
+                </p>
+              ) : member.presence ? (
+                <p className="text-xs text-emerald-300/90 truncate">
+                  🎮 Jogando {member.presence.name}
+                  {member.presence.details ? ` — ${member.presence.details}` : ""}
+                </p>
+              ) : (
+                <p className="text-xs text-[var(--dim)]">{group.name}</p>
+              )}
+            </div>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Fechar perfil" className="text-[var(--dim)] hover:text-white text-lg px-2 shrink-0">
+            ✕
+          </button>
+        </div>
+
+        {member.tagIds.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {member.tagIds.map((tid) => {
+              const t = group.tags.find((x) => x.id === tid);
+              if (!t) return null;
+              return (
+                <span key={tid} className={`text-[11px] px-2 py-0.5 rounded border ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
+                  {t.name}
+                </span>
+              );
+            })}
+          </div>
+        )}
+
+        {equipped && (
+          <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Power equipado</p>
+            <p className="text-sm mt-1">
+              <span className="text-base mr-1.5">{equipped.icon}</span>
+              <strong>{equipped.name}</strong>
+            </p>
+          </div>
+        )}
+
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">
+            Powers ({owned.length}){group.isSupreme ? " · Grupo Supremo: todos ativos" : ""}
+          </p>
+          {owned.length === 0 ? (
+            <p className="text-xs text-[var(--dim)] mt-2">Nenhum power ainda — visite a Loja de Powers.</p>
+          ) : (
+            <div className="grid grid-cols-2 gap-1.5 mt-2 max-h-56 overflow-y-auto custom-scroll pr-1">
+              {owned.map((p) => (
+                <div key={p.id} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/5 border border-[var(--border)] min-w-0">
+                  <span className="text-base shrink-0">{p.icon}</span>
+                  <span className="text-xs truncate" title={p.name}>
+                    {p.name}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          {!isSelf && (
+            <button type="button" onClick={() => onOpenPv(member)} className={btnPrimary}>
+              💬 Conversa privada
+            </button>
+          )}
+          <button type="button" onClick={onOpenShop} className={isSelf ? btnPrimary : btnGhost}>
+            ⚡ Loja de Powers
+          </button>
+        </div>
       </div>
     </div>
   );
