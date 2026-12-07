@@ -167,20 +167,26 @@ async function listCaptureSources() {
 
 function setupDesktopCapture() {
   // Libera microfone/câmera e captura de tela sem o sermão de permissão
-  // do Chrome no desktop. O check handler precisa liberar os mesmos dois
-  // — sem ele, a checagem de permissão (que roda antes do pedido) negaria
-  // e a enumeração de microfones/fones viria sem rótulos. As demais
+  // do Chrome no desktop. O check handler precisa liberar os mesmos —
+  // sem ele, a checagem de permissão (que roda antes do pedido) negaria
+  // e a enumeração de microfones/fones viria sem rótulos. "fullscreen"
+  // também é liberado: sem ele, requestFullscreen() da tela de
+  // transmissão falha no .exe ("Permissions check failed") e o ⛶ não
+  // maximiza nada — document.fullscreenEnabled continua true, então o
+  // renderer não tem como detectar a negação sozinho. As demais
   // permissões continuam negadas, como antes (sem handler, o padrão do
   // Electron também é negar).
-  const isNativeMedia = (permission) =>
-    permission === "media" || permission === "display-capture";
+  const isAllowedPermission = (permission) =>
+    permission === "media" ||
+    permission === "display-capture" ||
+    permission === "fullscreen";
   session.defaultSession.setPermissionRequestHandler(
     (_webContents, permission, callback) => {
-      callback(isNativeMedia(permission));
+      callback(isAllowedPermission(permission));
     },
   );
   session.defaultSession.setPermissionCheckHandler(
-    (_webContents, permission) => isNativeMedia(permission),
+    (_webContents, permission) => isAllowedPermission(permission),
   );
 
   session.defaultSession.setDisplayMediaRequestHandler(
