@@ -1,6 +1,33 @@
 # TEST-REPORT — FinFo standalone
 
-## Atualização 2026-12-07 15:31 — Tela cheia da transmissão não maximizava + volume do áudio da transmissão
+## Atualização 2026-12-07 15:50 — Atualizações dentro do app (Configurações → Atualizações)
+
+Pedido do Allef (15:42): "fazer uma opção dentro do app para fazer upgrade das atualizacoes" — hoje ele baixa o `.exe` à mão na release; o app nunca se atualiza sozinho. **Nada commitado no GitHub, nenhuma tag criada, nada publicado na RTCloud, nenhum build disparado no GitHub Actions — só trabalho local + verificação.**
+
+### O que já existia (lido no código, não assumido)
+- `electron-updater` ^6.8.11 já estava em `desktop-electron/package.json` e o `main.js` já tinha um `setupAutoUpdater()` mínimo: `checkForUpdatesAndNotify()` uma vez ao abrir (só empacotado), `autoDownload = true`, só log — sem IPC, sem eventos para o renderer, sem controle manual. Ou seja, o app até tentava atualizar, mas o usuário não via nada nem controlava nada.
+- O `publish` do `electron-builder.yml` (GitHub, `AllefOliveiraLuby/finfo`) já estava certo, e o workflow `.github/workflows/desktop-electron.yml` já publica `.exe` + `latest.yml` + `.blockmap` na release — **só em tags `v*`**. A release v1.0.0 ficou SEM `latest.yml` porque o `.exe` dela foi anexado à mão, fora do workflow. Sem `latest.yml` na release, o updater nunca detecta versão nova. Comentários nos três arquivos ainda diziam que o repo era privado — desatualizados desde que o repo ficou público em 2026-12-07 13:19; corrigidos.
+
+### Implementado
+1. **Main** (`desktop-electron/main.js`): `setupAutoUpdater()` reescrito — `autoDownload = false` (o download é manual, pelo usuário), `autoInstallOnAppQuit = true` (baixou e fechou sem instalar → instala no fechamento). Verificação automática ~12s depois de abrir, em silêncio, sem popup quando já está atualizado (`checkForUpdatesAndNotify` NÃO é mais usado de propósito). Eventos repassados ao renderer por `finfo:update-event` (checking / available / not-available / progress % / downloaded / error). IPC novo: `finfo:check-for-updates`, `finfo:download-update`, `finfo:quit-and-install` — com guarda contra verificação simultânea, estado de versão disponível/baixada, e erro "dev" gracioso quando não empacotado (nunca tenta sem feed). Erros viram mensagem em pt-BR ("Sem conexão com a internet ou o GitHub está fora do ar…", "Nenhuma versão mais recente encontrada…"). Deep link (`finfo://auth`/`invite`), captura nativa e login Google não mexidos.
+2. **Preload** (`desktop-electron/preload.js`): expõe `checkForUpdates()`, `downloadUpdate()`, `quitAndInstall()`, `onUpdateEvent(cb)` (com unsubscribe, mesmo padrão dos outros listeners). Segurança intacta: `contextIsolation` ON, `nodeIntegration` OFF, `sandbox` ON — só canais IPC nomeados.
+3. **Cliente** (`client/src/desktop.ts`): tipos `UpdateEvent` (união discriminada) e `UpdateActionResult`, superfície `FinfoDesktopApi` estendida, wrappers `getAppVersion()`, `checkForUpdates()`, `downloadUpdate()`, `quitAndInstall()`, `onUpdateEvent()` (todos degradam no web sem tocar no navegador).
+4. **Configurações do sistema** (`client/src/App.tsx`): aba nova **🔄 Atualizações** (4ª categoria). No desktop mostra: versão instalada (via `getVersion()`), status (a verificar / verificando / atualizado / nova versão X / baixando com barra e % / pronta para instalar / erro com o motivo), botão "🔄 Verificar atualizações", "⬇️ Baixar atualização (vX)" quando há versão nova, e "↻ Reiniciar e instalar (vX)" quando baixada. O estado vive no componente principal (não na janela) e a assinatura de eventos é feita no mount — a verificação automática não se perde se a janela estiver fechada. Na web a aba mostra só o aviso de que a web atualiza sozinha ao recarregar a página. Tudo em pt-BR. O app nunca reinicia sozinho.
+5. **Versão 1.0.1**: `desktop-electron/package.json` e as duas entradas-raiz do `package-lock.json` (linhas 3 e 9) — o lock precisava acompanhar, senão o `npm ci` do workflow falha. Nenhuma tag criada, nenhuma release feita (isso é passo do Allef/pai).
+
+### Como publicar uma versão nova (para o updater funcionar)
+- **Criar a tag `v1.0.1`** (e empurrar) → o workflow `desktop-electron.yml` compila e o passo "Publicar na Release" anexa à release: `FinFo_1.0.1_x64-setup.exe` + **`latest.yml`** + `FinFo_1.0.1_x64-setup.exe.blockmap`. Sem o `latest.yml` o updater não detecta nada; sem o `.blockmap` o download não é diferencial (baixa tudo).
+- O `latest.yml` JÁ é gerado pelo build local mesmo com `--publish never` (confirmado: `dist/latest.yml` da build local traz versão 1.0.1, sha512 e tamanho certos). O que faltava era ele estar na release — a v1.0.0 não tem.
+- Não basta anexar o `.exe` à mão de novo: é preciso o `latest.yml` (e o `.blockmap`) junto.
+
+### Verificação local
+- **Typecheck — PASSOU** (`bun run typecheck`, servidor + cliente, 0 erros — a primeira rodada pegou `isDesktop` fora de escopo no App, corrigido para `isDesktopApp()`).
+- **Build — PASSOU** (`bun run build`; bundle com `onUpdateEvent`/`checkForUpdates`/`Atualizações`).
+- **Bateria da API — 403/403 PASSOU, 0 falhas** (`./test-api.sh http://127.0.0.1:3133 /tmp/finfo-test9.db` contra servidor temporário novo, banco limpo, porta própria; servidor parado e DB temporário apagado depois).
+- **Smoke test do Electron sob Xvfb — PASSOU** (`FINFO_URL=http://127.0.0.1:3134 FINFO_SMOKE_TEST=1 xvfb-run -a npx electron . --no-sandbox`, exit 0): janela abriu, `window.finfo` com a superfície completa (inclui as 4 funções novas), `listCaptureSources` respondeu com 1 fonte, e `checkForUpdates()` devolveu `{ ok: false, error: "dev" }` sem travar — a verificação graciosa em dev.
+- **Build local do instalador 1.0.1 — PASSOU** (`npm run dist` com o shim fake-wine, exit 0): `dist/FinFo_1.0.1_x64-setup.exe` (121.301.087 bytes) + `dist/latest.yml` (versão 1.0.1, sha512 e tamanho certos) + blockmap; o `app.asar` empacotado contém `onUpdateEvent` e `finfo:check-for-updates`.
+- **Sem testar ao vivo (só no Windows, com releases reais):** a atualização de ponta a ponta 1.0.1 → versão mais nova (verificação automática ao abrir, baixar com progresso, reiniciar e instalar, abrir na versão nova). **Limite honesto: os apps 1.0.0 instalados NÃO têm o código do updater — não se atualizam sozinhos; a primeira instalação da 1.0.1 é manual (baixar o `.exe` na release). A partir da 1.0.1 o updater funciona.** `main.js`/`preload.js` mudaram, então esta versão exige `.exe` novo do GitHub Actions (tag v1.0.1); a parte do renderer chega ao `.exe` instalado pelo site, mas sem o main novo não há updater.
+
 
 Pedidos do Allef (15:31): "Não esta maximizando a tela de transmissão" e "coloca opcao de volume de audio na transmissão de tela". **Nada commitado no GitHub, nada publicado na RTCloud, nenhum build disparado no GitHub Actions — só trabalho local + verificação.**
 
