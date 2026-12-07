@@ -100,6 +100,11 @@ export const messages = sqliteTable("messages", {
   pawn: text("pawn").notNull().default("👤"),
   magic: text("magic"),
   text: text("text").notNull(),
+  image: text("image"),
+  authorId: text("author_id"),
+  edited: integer("edited").notNull().default(0),
+  replyTo: integer("reply_to"),
+  pinned: integer("pinned").notNull().default(0),
   usedPowers: text("used_powers"),
   nickCode: text("nick_code"),
   createdAt: integer("created_at").notNull(),
@@ -114,9 +119,41 @@ export const pvMessages = sqliteTable("pv_messages", {
   peerId: text("peer_id").notNull(),
   fromSelf: integer("from_self").notNull().default(1),
   text: text("text").notNull(),
+  image: text("image"),
+  authorId: text("author_id"),
+  edited: integer("edited").notNull().default(0),
+  replyTo: integer("reply_to"),
   usedPowers: text("used_powers"),
   createdAt: integer("created_at").notNull(),
 });
+
+// Reações com emoji nas mensagens (sala ou PV): uma linha por
+// (mensagem, emoji, usuário); clicar de novo remove a reação.
+export const messageReactions = sqliteTable(
+  "message_reactions",
+  {
+    messageId: integer("message_id").notNull(),
+    kind: text("kind").notNull().default("room"),
+    emoji: text("emoji").notNull(),
+    userId: text("user_id").notNull(),
+    userName: text("user_name").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.messageId, t.kind, t.emoji, t.userId] })],
+);
+
+// "Digitando..." na sala: heartbeat leve — cada linha expira sozinha
+// depois de ~6 s sem atualização; não é tempo real perfeito, é presença.
+export const typingIndicators = sqliteTable(
+  "typing_indicators",
+  {
+    roomId: text("room_id").notNull(),
+    userId: text("user_id").notNull(),
+    displayName: text("display_name").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.roomId, t.userId] })],
+);
 
 export const trades = sqliteTable("trades", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -151,3 +188,16 @@ export const voiceSignals = sqliteTable("voice_signals", {
   payload: text("payload").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+// Amizades entre contas: pedido pendente vira amizade aceita; uma linha
+// por par (quem pediu, quem recebeu) — nunca duplicada nem com si mesmo.
+export const friendships = sqliteTable(
+  "friendships",
+  {
+    requesterId: text("requester_id").notNull(),
+    addresseeId: text("addressee_id").notNull(),
+    status: text("status").notNull().default("pending"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.requesterId, t.addresseeId] })],
+);
