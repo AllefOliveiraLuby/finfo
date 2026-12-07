@@ -202,20 +202,64 @@ aba mostra a mensagem em pt-BR ("Sem conexão com a internet ou o GitHub
 está fora do ar..."), sem travar o app. Não há chave de assinatura do
 updater — o electron-updater com provedor GitHub não exige uma.
 
-**SmartScreen:** o `.exe` **não é assinado** na v1. Na primeira instalação o
-Windows mostra "Editor desconhecido" — clicar em "Mais informações →
-Executar mesmo assim". Para sumir com o aviso é preciso um certificado de
-assinatura de código (pago) e os secrets `WINDOWS_CERTIFICATE` /
-`WINDOWS_CERTIFICATE_PASSWORD` (mesmo ponto pendente do Tauri).
+**SmartScreen:** sem assinatura, o `.exe` mostra "Editor desconhecido" na
+primeira instalação — clicar em "Mais informações → Executar mesmo
+assim". A assinatura é feita pela **SignPath Foundation (grátis para
+open source)**, ligada no workflow de release (ver "Assinatura de código
+(SignPath)" abaixo). Sem a SignPath configurada, o instalador continua
+sem assinatura.
+
+## Assinatura de código (SignPath)
+
+O repo é público, tem licença MIT e releases no GitHub Actions, então se
+qualifica para o plano Foundation gratuito da SignPath. O workflow
+`.github/workflows/desktop-electron.yml` já tem a integração pronta, mas
+ela fica **desligada** até a configuração existir — sem ela, o build e a
+publicação são exatamente os de antes.
+
+**O que o mantenedor precisa fazer (uma vez, depois da aprovação):**
+
+1. Criar a conta na SignPath e pedir o plano Foundation em
+   https://signpath.org/apply (revisão em 1–3 dias úteis; precisa de
+   MFA no GitHub e na SignPath).
+2. No painel da SignPath, criar o projeto (ex.: slug `finfo`), a política
+   de assinatura (ex.: slug `release-signing`) e a configuração de
+   artefato para o `.exe` do Windows (ex.: slug `windows-exe`).
+3. No repo, em Settings → Secrets and variables → Actions:
+   - Secret `SIGNPATH_API_TOKEN`: token da API com papel de submitter no
+     projeto (criado em My Profile → API Tokens).
+   - Variable `SIGNPATH_ORG_ID`: o ID da organização (GUID).
+   - Variable `SIGNPATH_PROJECT_SLUG`: o slug do projeto.
+   - Variable `SIGNPATH_POLICY_SLUG`: o slug da política de assinatura.
+   - Variable `SIGNPATH_ARTIFACT_SLUG`: o slug da configuração de artefato.
+
+**Como funciona no workflow:** depois do `npm run dist`, o instalador
+sem assinatura é enviado como artefato para a SignPath
+(`signpath/github-action-submit-signing-request@v3`); o instalador
+assinado volta para `desktop-electron/dist-signed/` e o script
+`scripts/repack-signed-installer.cjs` o coloca no lugar do sem
+assinatura em `dist/` — regenerando o `.blockmap` e o `latest.yml` a
+partir do arquivo assinado (o sha512 e o tamanho mudam com a assinatura,
+então os metadados antigos deixariam o updater rejeitar a atualização).
+Se qualquer um desses passos falhar, o workflow falha antes da
+publicação: nada é lançado com metadados errados. O artefato final
+`finfo-windows-installer-electron` passa a ser o `.exe` assinado.
+
+**Para testar sem publicar:** `workflow_dispatch` com a SignPath
+configurada assina e guarda o instalador assinado como artefato, sem
+criar release (a publicação só acontece em tags `v*`).
 
 ## Workflow do GitHub
 
 `.github/workflows/desktop-electron.yml` ("Desktop Electron (Windows .exe)"):
 dispara por `workflow_dispatch` ou tag `v*`. Passos: checkout → Node 20 →
 Bun → `bun install && bun run build` (raiz, compila o cliente) → `npm ci`
-(aqui) → `npm run dist` → em tags, publica `.exe` + `latest.yml` +
-`.blockmap` na Release → guarda o `.exe` como artefato
-`finfo-windows-installer-electron`.
+(aqui) → `npm run dist` → se a SignPath estiver configurada, envia o
+instalador para assinatura e troca o `.exe` em `dist/` pelo assinado,
+regenerando `latest.yml` + `.blockmap` → em tags, publica `.exe` +
+`latest.yml` + `.blockmap` na Release → guarda o `.exe` como artefato
+`finfo-windows-installer-electron` (assinado, quando a SignPath está
+configurada; sem assinatura, quando não está).
 
 ## O que ainda falta (precisa de um Windows de verdade)
 
@@ -230,4 +274,7 @@ Bun → `bun install && bun run build` (raiz, compila o cliente) → `npm ci`
 - [ ] Testar uma atualização de ponta a ponta: instalar a 1.0.1, publicar
       uma 1.0.2 (tag) e confirmar que o app oferece, baixa e instala a
       atualização por Configurações → Atualizações
-- [ ] (Opcional) Certificado de assinatura de código para o SmartScreen
+- [ ] Assinatura de código (SignPath): pedir o plano Foundation e
+      configurar os secrets/variáveis (ver "Assinatura de código
+      (SignPath)" acima); depois, confirmar numa release que o `.exe`
+      sai assinado e que o updater continua oferecendo a atualização
