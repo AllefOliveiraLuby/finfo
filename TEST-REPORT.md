@@ -1,5 +1,11 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-07 20:52 — Incidente na publicação 1.0.5: workflow Electron inválido por `secrets` no `if:` (correção local)
+
+A release v1.0.5 foi criada às 20:40 (tag a partir da main, commit 4882123), mas o instalador Electron (116 MB + `latest.yml` + `.blockmap`) NÃO foi publicado: o workflow Electron nem chegou a iniciar — "Startup failure" em 1s, sem nenhum job. Causa: o commit eafcaf5 (integração SignPath, 19:43) colocou `secrets.SIGNPATH_API_TOKEN != ''` no `if:` do passo de upload; o GitHub rejeita o arquivo inteiro com "Invalid workflow file: Unrecognized named-value: 'secrets'" (o contexto `secrets` não é permitido em expressões `if:`). As execuções nº 6–17 falharam assim; as nº 1–5 (antes da SignPath) tinham sucesso — a v1.0.4 foi a última boa. O workflow Tauri rodou normal na tag e anexou o `FinFo_1.0.0_x64-setup.exe` de 3,41 MB (build Tauri, nome da versão antiga) à release v1.0.5.
+- Correção: `if:` do passo de upload passa a checar só as 4 `vars.*`; o token continua só no `with:` da action SignPath (permitido). YAML validado localmente; nenhum `secrets` restante em `if:`.
+- Plano: subir o workflow corrigido na main, APAGAR a release v1.0.5 + tag (criada há minutos, sem download do instalador novo ainda) e recriar a release a partir da main corrigida, para o gatilho de tag rodar o workflow já válido e publicar `.exe` + `latest.yml` + `.blockmap`.
+
 ## Atualização 2026-12-07 20:33 — Publicação 1.0.5: LGPD + desvinculação texto/voz (verificação pré-publicação)
 
 Conteúdo da 1.0.5 (já implementado e verificado localmente, nada subido ainda): LGPD (migração 0017, `server/src/lgpd.ts`, `confirmLgpdConsent`/`exportMyData`/`deleteMyAccount`, gate `needsLgpdConsent`, rotas `/privacidade` e `/termos`, docs `lgpd-*.md`) + migração 0018 (backfill dos 100 primeiros + índice único da 0011) + clique no canal de voz troca SÓ a voz (sem `setActiveRoomId`).
