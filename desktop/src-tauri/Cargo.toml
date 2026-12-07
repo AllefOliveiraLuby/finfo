@@ -5,7 +5,7 @@
 name = "finfo"
 version = "1.0.0"
 description = "FinFo — comunidades privadas com salas de texto e voz"
-authors = ["Allef Oliveira"]
+authors = ["FinFo"]
 edition = "2021"
 
 [lib]
