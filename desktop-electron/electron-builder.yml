@@ -25,9 +25,9 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: FinFo
 # O electron-updater lê este bloco para saber onde procurar releases.
-# TODO (updater): enquanto o repo AllefOliveiraLuby/finfo for PRIVADO, as
-# releases não são baixáveis anonimamente e o updater falha (ver README).
-# Sem assinatura de código na v1: mesmo aviso do SmartScreen do Tauri.
+# O repo AllefOliveiraLuby/finfo é PÚBLICO desde 2026-12-07: as releases
+# são baixáveis anonimamente e o updater funciona sem token. Sem
+# assinatura de código na v1: mesmo aviso do SmartScreen do Tauri.
 publish:
   provider: github
   owner: AllefOliveiraLuby

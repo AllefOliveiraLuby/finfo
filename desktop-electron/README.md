@@ -173,21 +173,34 @@ registro apontaria para o binário do Electron de desenvolvimento).
   Além disso, o main envia o evento `finfo:deep-link` para o renderer
   (`window.finfo.onDeepLink`), para um futuro hook do cliente.
 
-## Atualização automática
+## Atualização automática (dentro do app)
 
-`electron-updater`, provedor GitHub (`AllefOliveiraLuby/finfo`). Quando o app
-instalado abre, ele verifica a release mais recente e baixa/instala ao
-fechar. O `latest.yml` vai junto na release (passo "Publicar na Release" do
-workflow).
+`electron-updater`, provedor GitHub (`AllefOliveiraLuby/finfo`, repo público
+desde 2026-12-07 — releases baixáveis anonimamente, sem token).
 
-**Limitação conhecida — repo privado:** as Releases de um repo privado não
-são baixáveis anonimamente. Enquanto o `finfo` for privado, o updater vai
-falhar (log no console do main, sem travar o app). Opções, mesma decisão
-pendente do Tauri: (a) deixar só as Releases públicas (o código continua
-privado — não é o mesmo que abrir o repo); (b) não usar o updater e avisar
-os usuários para baixar o novo `.exe` manualmente. Não há chave de
-assinatura do updater na v1 — o electron-updater com provedor GitHub não
-exige uma.
+**Como funciona para o usuário:** o app verifica se há versão nova sozinho
+~12s depois de abrir, em silêncio (sem popup quando já está atualizado).
+Em **Configurações do sistema → Atualizações** (só no app instalado; na web
+a aba avisa que a web atualiza sozinha ao recarregar a página) dá para ver
+a versão instalada, verificar manualmente, baixar a atualização (com barra
+de progresso) e clicar em **Reiniciar e instalar**. O app nunca reinicia
+sozinho e nunca baixa sem o usuário pedir — o download é manual. Se o
+usuário fechar o app com a atualização já baixada, ela instala no
+fechamento (`autoInstallOnAppQuit`).
+
+**O que a release precisa ter:** o updater só detecta a versão nova se a
+release tiver o **`latest.yml`** junto com o instalador (e o `.blockmap`
+para o download diferencial). O passo "Publicar na Release" do workflow
+(publica `.exe` + `latest.yml` + `.blockmap`) só roda em tags `v*` — ou
+seja, **publicar uma versão nova é criar a tag** (ex.: `v1.0.1`). A release
+v1.0.0 ficou sem `latest.yml` porque o `.exe` dela foi anexado à mão, fora
+do workflow — por isso os apps 1.0.0 nunca vão se atualizar sozinhos: a
+primeira instalação da 1.0.1 é manual, e a partir dela o updater funciona.
+
+**Sem internet / GitHub fora do ar:** a verificação falha em silêncio e a
+aba mostra a mensagem em pt-BR ("Sem conexão com a internet ou o GitHub
+está fora do ar..."), sem travar o app. Não há chave de assinatura do
+updater — o electron-updater com provedor GitHub não exige uma.
 
 **SmartScreen:** o `.exe` **não é assinado** na v1. Na primeira instalação o
 Windows mostra "Editor desconhecido" — clicar em "Mais informações →
@@ -214,6 +227,7 @@ Bun → `bun install && bun run build` (raiz, compila o cliente) → `npm ci`
       com a conta no navegador do sistema e confirmar que o app abre já
       logado (o login completo com conta real não foi testável no Linux)
 - [ ] Confirmar voz (WebRTC/LiveKit) e Go Live dentro da janela Electron
-- [ ] Decidir o updater (releases públicas vs. manual) e testar uma
-      atualização de versão
+- [ ] Testar uma atualização de ponta a ponta: instalar a 1.0.1, publicar
+      uma 1.0.2 (tag) e confirmar que o app oferece, baixa e instala a
+      atualização por Configurações → Atualizações
 - [ ] (Opcional) Certificado de assinatura de código para o SmartScreen
