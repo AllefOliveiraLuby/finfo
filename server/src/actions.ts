@@ -4,7 +4,7 @@
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./space-sdk-shim";
 import { db } from "./db";
-import { and, asc, desc, eq, gt, inArray, like, lt, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, like, lt, ne, or } from "drizzle-orm";
 import * as schema from "./schema";
 
 // ---------------------------------------------------------------------------
@@ -393,8 +393,11 @@ async function roomReplyPreviews(ids: number[]): Promise<Map<number, ReplyPrevie
   return out;
 }
 
-// Prévia das mensagens respondidas no PV (mesma conversa).
-async function pvReplyPreviews(peerId: string, ids: number[]): Promise<Map<number, ReplyPreview>> {
+// Prévia das mensagens respondidas no PV (mesma conversa). O remetente da
+// citação vem do autor da mensagem (authorId) comparado com quem está
+// vendo — o fromSelf gravado era sempre 1 e mentia para o outro lado da
+// conversa; sem authorId, vale o fromSelf gravado, como antes.
+async function pvReplyPreviews(peerId: string, ids: number[], viewerId?: string | null): Promise<Map<number, ReplyPreview>> {
   const out = new Map<number, ReplyPreview>();
   const uniq = [...new Set(ids.filter((n) => Number.isFinite(n)))];
   if (uniq.length === 0) return out;
@@ -405,7 +408,8 @@ async function pvReplyPreviews(peerId: string, ids: number[]): Promise<Map<numbe
   const peerName = memberRows[0]?.name ?? peerId;
   for (const r of rows) {
     if (r.peerId !== peerId) continue;
-    out.set(r.id, { id: r.id, senderName: r.fromSelf === 1 ? "Você" : peerName, text: r.text, image: r.image ?? null });
+    const fromViewer = r.authorId ? r.authorId === viewerId : r.fromSelf === 1;
+    out.set(r.id, { id: r.id, senderName: fromViewer ? "Você" : peerName, text: r.text, image: r.image ?? null });
   }
   return out;
 }
@@ -431,9 +435,11 @@ function roomMessageFields(r: typeof schema.messages.$inferSelect) {
 }
 
 // ---------------------------------------------------------------------------
-// State loading
+// State loading — isSelf é por usuário: quando o pedido traz a conta
+// (currentUserId), "eu" é a linha de membro daquela conta; sem conta
+// (tela de login / chamadas sem token), vale o isSelf gravado, como antes.
 // ---------------------------------------------------------------------------
-async function loadState(ctx: Ctx): Promise<StateResponse> {
+async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<StateResponse> {
     const [profileRows, groupRows, tagRows, memberRows, memberTagRows, roomRows, roomTagRows, ownedRows] =
     await Promise.all([
       db.select().from(schema.profile),
@@ -475,7 +481,10 @@ async function loadState(ctx: Ctx): Promise<StateResponse> {
         name: m.name,
         pawn: m.pawn,
         magic: m.magic,
-        isSelf: m.isSelf === 1,
+        // Com a conta no pedido, só a linha daquela conta é "eu" — as
+        // linhas dos outros usuários nunca aparecem como isSelf, mesmo
+        // que o isSelf gravado seja 1 (linha legada "me" de outro dono).
+        isSelf: currentUserId ? m.userId === currentUserId : m.isSelf === 1,
         tagIds: memberTagRows
           .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
           .map((mt) => mt.tagId),
@@ -567,7 +576,7 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
   return (await sha256Hex(`${salt}:${password}`)) === expected;
 }
 
-async function createSession(ctx: Ctx, userId: string): Promise<string> {
+async function createSession(userId: string): Promise<string> {
     const now = Date.now();
   const token = randomHex(32);
   await db.insert(schema.sessions).values({ token, userId, createdAt: now, expiresAt: now + SESSION_TTL_MS });
@@ -586,26 +595,120 @@ async function userForToken(ctx: Ctx, token: string): Promise<typeof schema.user
   return users[0] ?? null;
 }
 
-// The account's display name becomes the "self" member name in every group,
-// keeping the role suffix from the seed ("Você (Admin)" -> "Nome (Admin)").
-async function applyAccountIdentity(ctx: Ctx, displayName: string): Promise<void> {
-    const selfRows = await db.select().from(schema.members).where(eq(schema.members.isSelf, 1));
-  for (const row of selfRows) {
-    const suffix = row.name.includes(" (") ? row.name.slice(row.name.indexOf(" (")) : "";
-    const next = `${displayName}${suffix}`;
-    if (next !== row.name) {
+// Identidade por usuário: cada conta tem a SUA linha de membro em cada
+// grupo — nunca mais uma única linha "me" compartilhada, que o login
+// anterior renomeava para quem acabasse de entrar (e fazia todos os
+// usuários aparecerem com o mesmo nome, no chat e na lista de membros).
+function memberIdForUser(userId: string): string {
+  return `mem-${userId}`;
+}
+
+// Sufixo de cargo do nome ("Nome (Fundador)" -> " (Fundador)").
+function roleSuffix(name: string): string {
+  const idx = name.indexOf(" (");
+  return idx >= 0 ? name.slice(idx) : "";
+}
+
+type MemberRow = typeof schema.members.$inferSelect;
+
+// Garante a linha de membro da conta num grupo:
+// 1. já existe uma linha com esse userId -> só atualiza o nome (mantém o
+//    sufixo de cargo);
+// 2. sem ela e com claimLegacy, a primeira linha legada sem dono ("me",
+//    userId NULL) do grupo é reivindicada pela conta (o UPDATE é
+//    condicional no userId NULL, então só um login ganha a disputa);
+// 3. senão, insere uma linha nova (peão 👤, sem tags, sem sufixo).
+async function ensureMemberRowForUserInGroup(
+  user: typeof schema.users.$inferSelect,
+  groupId: string,
+  claimLegacy: boolean,
+): Promise<MemberRow> {
+  const own = await db
+    .select()
+    .from(schema.members)
+    .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, user.id)));
+  if (own[0]) {
+    const next = `${user.displayName}${roleSuffix(own[0].name)}`;
+    if (next !== own[0].name) {
       await db
         .update(schema.members)
         .set({ name: next })
-        .where(and(eq(schema.members.groupId, row.groupId), eq(schema.members.id, row.id)));
+        .where(and(eq(schema.members.groupId, groupId), eq(schema.members.id, own[0].id)));
+      return { ...own[0], name: next };
     }
+    return own[0];
+  }
+  if (claimLegacy) {
+    const legacy = await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), isNull(schema.members.userId)));
+    const candidate = legacy.find((m) => m.id === "me") ?? legacy[0];
+    if (candidate) {
+      const next = `${user.displayName}${roleSuffix(candidate.name)}`;
+      await db
+        .update(schema.members)
+        .set({ userId: user.id, name: next })
+        .where(
+          and(
+            eq(schema.members.groupId, groupId),
+            eq(schema.members.id, candidate.id),
+            isNull(schema.members.userId),
+          ),
+        );
+      const claimed = await db
+        .select()
+        .from(schema.members)
+        .where(and(eq(schema.members.groupId, groupId), eq(schema.members.id, candidate.id)));
+      if (claimed[0]?.userId === user.id) return claimed[0];
+      // Outro login reivindicou a linha primeiro: cai para a inserção.
+    }
+  }
+  const memberId = memberIdForUser(user.id);
+  const siblings = await db
+    .select({ id: schema.members.id })
+    .from(schema.members)
+    .where(eq(schema.members.groupId, groupId));
+  await db
+    .insert(schema.members)
+    .values({
+      groupId,
+      id: memberId,
+      name: user.displayName,
+      pawn: "👤",
+      magic: null,
+      isSelf: 0,
+      sort: siblings.length,
+      userId: user.id,
+    })
+    .onConflictDoNothing();
+  const row = await db
+    .select()
+    .from(schema.members)
+    .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, user.id)));
+  if (row[0]) return row[0];
+  const byId = await db
+    .select()
+    .from(schema.members)
+    .where(and(eq(schema.members.groupId, groupId), eq(schema.members.id, memberId)));
+  if (!byId[0]) throw new Error("Falha ao criar sua linha de membro no grupo.");
+  return byId[0];
+}
+
+// No login, a conta garante a própria linha em TODOS os grupos (e
+// reivindica as linhas legadas sem dono). Um login nunca renomeia a linha
+// de outra conta: cada um só toca nas suas.
+export async function ensureMemberRowsForUser(user: typeof schema.users.$inferSelect): Promise<void> {
+  const groupRows = await db.select({ id: schema.groups.id }).from(schema.groups);
+  for (const g of groupRows) {
+    await ensureMemberRowForUserInGroup(user, g.id, true);
   }
 }
 
-async function startAuthSession(ctx: Ctx, user: typeof schema.users.$inferSelect): Promise<AuthResponse> {
-  await applyAccountIdentity(ctx, user.displayName);
-  const token = await createSession(ctx, user.id);
-    return { token, account: toAccount(user) };
+export async function startAuthSession(user: typeof schema.users.$inferSelect): Promise<AuthResponse> {
+  await ensureMemberRowsForUser(user);
+  const token = await createSession(user.id);
+  return { token, account: toAccount(user) };
 }
 
 async function freshParticipants(ctx: Ctx, roomId: string) {
@@ -700,7 +803,7 @@ export const Actions = {
         createdAt: Date.now(),
       };
       await db.insert(schema.users).values(user);
-      return startAuthSession(ctx, user);
+      return startAuthSession(user);
     },
   }),
 
@@ -721,7 +824,7 @@ export const Actions = {
         throw new Error("Esta conta foi criada com o Google. Use o botão \"Continuar com o Google\".");
       }
       if (!(await verifyPassword(args.password, user.passwordHash))) throw new Error("Senha incorreta. Tente de novo.");
-      return startAuthSession(ctx, user);
+      return startAuthSession(user);
     },
   }),
 
@@ -791,7 +894,7 @@ export const Actions = {
   }),
 
   updateDisplayName: defineAction({
-    description: "Changes the signed-in account's display name (1–30 chars) and reflects it everywhere: the self member in every group (keeping the role suffix) and the sender name of the messages already sent.",
+    description: "Changes the signed-in account's display name (1–30 chars) and reflects it everywhere: only the account's OWN member rows in every group (keeping the role suffix) and the sender name of the messages already sent by that account. Other users' rows and messages never change.",
     request: z.object({
       token: z.string().min(1).max(200),
       displayName: z.string().trim().min(1, "Digite um nome de exibição.").max(30, "O nome de exibição tem no máximo 30 caracteres."),
@@ -802,21 +905,41 @@ export const Actions = {
       if (!user) throw new Error("Sessão expirada. Faça login de novo.");
       const displayName = args.displayName;
       await db.update(schema.users).set({ displayName }).where(eq(schema.users.id, user.id));
-      // O nome do membro "eu" em cada grupo acompanha a conta (mantém o
-      // sufixo de cargo, ex.: "Você (Fundador)").
-      await applyAccountIdentity(ctx, displayName);
+      // Garante as linhas da conta antes de renomear (reivindica as
+      // linhas legadas sem dono, ex.: grupo criado antes deste login).
+      await ensureMemberRowsForUser(user);
+      // Só as linhas de membro DESTA conta acompanham o nome novo (mantém
+      // o sufixo de cargo, ex.: "Nome (Fundador)"). As linhas dos outros
+      // usuários ficam exatamente como estão.
+      const ownRows = await db.select().from(schema.members).where(eq(schema.members.userId, user.id));
+      const nameByGroup = new Map<string, string>();
+      for (const row of ownRows) {
+        const next = `${displayName}${roleSuffix(row.name)}`;
+        nameByGroup.set(row.groupId, next);
+        if (next !== row.name) {
+          await db
+            .update(schema.members)
+            .set({ name: next })
+            .where(and(eq(schema.members.groupId, row.groupId), eq(schema.members.id, row.id)));
+        }
+      }
       // Mensagens já enviadas passam a mostrar o nome novo, com o mesmo
-      // sufixo de cargo das mensagens novas ("Você (Fundador)"). As
+      // sufixo de cargo das mensagens novas. Só as mensagens DESTA conta
+      // (authorId) — e as antigas sem autor, que viajavam com o remetente
+      // "me" compartilhado e pertenciam ao único usuário da época. As
       // mensagens do sistema ("Sistema FinFo") não são do usuário e ficam
       // como estão.
-      const selfMembers = await db.select().from(schema.members).where(eq(schema.members.isSelf, 1));
-      const nameByGroup = new Map(selfMembers.map((m) => [m.groupId, m.name]));
       const allRooms = await db.select().from(schema.rooms);
       const groupByRoom = new Map(allRooms.map((r) => [r.id, r.groupId]));
       const oldMessages = await db
         .select({ id: schema.messages.id, roomId: schema.messages.roomId })
         .from(schema.messages)
-        .where(and(eq(schema.messages.senderId, "me"), ne(schema.messages.senderName, "Sistema FinFo")));
+        .where(
+          and(
+            or(eq(schema.messages.authorId, user.id), and(eq(schema.messages.senderId, "me"), isNull(schema.messages.authorId))),
+            ne(schema.messages.senderName, "Sistema FinFo"),
+          ),
+        );
       for (const m of oldMessages) {
         const name = nameByGroup.get(groupByRoom.get(m.roomId) ?? "");
         if (name) {
@@ -842,12 +965,13 @@ export const Actions = {
   }),
 
   getState: defineAction({
-    description: "Returns the full FinFo state: profile (coins, lifetime, theme), groups with tags, members and rooms, and owned magics.",
-    request: z.object({}),
+    description: "Returns the full FinFo state: profile (coins, lifetime, theme), groups with tags, members and rooms, and owned magics. With a session token, isSelf marks the requesting account's own member rows.",
+    request: z.object({ token: z.string().max(200).optional() }),
     response: stateResponse,
-    async handler(ctx): Promise<StateResponse> {
+    async handler(ctx, args): Promise<StateResponse> {
       await seedIfEmpty(ctx);
-      return loadState(ctx);
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+      return loadState(ctx, me?.id ?? null);
     },
   }),
 
@@ -895,7 +1019,9 @@ export const Actions = {
     }),
     response: z.object({ message: messageShape }),
     async handler(ctx, args) {
-      const state = await loadState(ctx);
+      const author = args.token ? await userForToken(ctx, args.token) : null;
+      const authorId = author?.id ?? null;
+      const state = await loadState(ctx, authorId);
       const group = state.groups.find((g) => g.id === args.groupId);
       if (!group) throw new Error("Grupo não encontrado.");
       const room = group.rooms.find((r) => r.id === args.roomId);
@@ -914,11 +1040,20 @@ export const Actions = {
         if (!t || t.roomId !== args.roomId) throw new Error("Mensagem respondida não encontrada nesta sala.");
         replyTarget = t;
       }
-      const author = args.token ? await userForToken(ctx, args.token) : null;
-      const authorId = author?.id ?? null;
-      const self = group.members.find((m) => m.isSelf) ?? group.members[0];
-      if (!self) throw new Error("Membro não encontrado.");
-      if (room.restricted && room.allowedTagIds.length > 0 && !room.allowedTagIds.some((t) => self.tagIds.includes(t))) {
+      // Remetente = a linha de membro DESTA conta no grupo (criada na hora
+      // se faltar — ex.: grupo criado depois do último login). Sem sessão,
+      // cai no comportamento antigo (linha "eu" do grupo).
+      let sender: { id: string; name: string; pawn: string; tagIds: string[] };
+      if (author) {
+        const row = await ensureMemberRowForUserInGroup(author, args.groupId, false);
+        const inState = group.members.find((m) => m.id === row.id);
+        sender = { id: row.id, name: row.name, pawn: row.pawn, tagIds: inState?.tagIds ?? [] };
+      } else {
+        const legacy = group.members.find((m) => m.isSelf) ?? group.members[0];
+        if (!legacy) throw new Error("Membro não encontrado.");
+        sender = { id: "me", name: legacy.name, pawn: legacy.pawn, tagIds: legacy.tagIds };
+      }
+      if (room.restricted && room.allowedTagIds.length > 0 && !room.allowedTagIds.some((t) => sender.tagIds.includes(t))) {
         throw new Error("Você não possui a Tag necessária para falar nesta sala.");
       }
       const magic = state.profile.lifetimeActive || group.isSupreme ? state.profile.equippedMagic : null;
@@ -937,9 +1072,9 @@ export const Actions = {
         .insert(schema.messages)
         .values({
           roomId: args.roomId,
-          senderId: "me",
-          senderName: self.name,
-          pawn: self.pawn,
+          senderId: sender.id,
+          senderName: sender.name,
+          pawn: sender.pawn,
           magic,
           text: args.text,
           image,
@@ -957,9 +1092,9 @@ export const Actions = {
         message: {
           id: row.id,
           roomId: args.roomId,
-          senderId: "me",
-          senderName: self.name,
-          pawn: self.pawn,
+          senderId: sender.id,
+          senderName: sender.name,
+          pawn: sender.pawn,
           magic,
           text: args.text,
           image,
@@ -1235,15 +1370,17 @@ export const Actions = {
   }),
 
   createGroup: defineAction({
-    description: "Creates a new private group with its own invite code, default tags and a main room; the supreme tier costs 2500 coins.",
+    description: "Creates a new private group with its own invite code, default tags and a main room; the supreme tier costs 2500 coins. With a session token, the founder member row belongs to the creating account.",
     request: z.object({
       name: z.string().trim().min(1).max(60),
       icon: z.string().min(1).max(8),
       tier: z.enum(["standard", "supreme"]),
+      token: z.string().max(200).optional(),
     }),
     response: z.object({ groupId: z.string(), inviteCode: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             await seedIfEmpty(ctx);
+      const creator = args.token ? await userForToken(ctx, args.token) : null;
       const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
       const isSupreme = args.tier === "supreme";
@@ -1267,18 +1404,24 @@ export const Actions = {
         { id: `tag-admin-${stamp}`, groupId, name: "Admin", color: "rose" },
         { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "amber" },
       ]);
+      // A linha do fundador pertence a quem criou o grupo (com o nome da
+      // conta); sem sessão, fica a linha legada "me" sem dono, que o
+      // primeiro login depois reivindica.
+      const founderId = creator ? memberIdForUser(creator.id) : "me";
+      const founderName = creator ? `${creator.displayName} (Fundador)` : "Você (Fundador)";
       await db.insert(schema.members).values({
         groupId,
-        id: "me",
-        name: "Você (Fundador)",
+        id: founderId,
+        name: founderName,
         pawn: "👑",
         magic: prof.equippedMagic,
         isSelf: 1,
         sort: 0,
+        userId: creator?.id ?? null,
       });
       await db.insert(schema.memberTags).values([
-        { groupId, memberId: "me", tagId: `tag-admin-${stamp}` },
-        { groupId, memberId: "me", tagId: `tag-vip-${stamp}` },
+        { groupId, memberId: founderId, tagId: `tag-admin-${stamp}` },
+        { groupId, memberId: founderId, tagId: `tag-vip-${stamp}` },
       ]);
       await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", restricted: 0, sort: 0 });
       await db.insert(schema.messages).values({
@@ -1293,13 +1436,13 @@ export const Actions = {
       if (isSupreme) {
         await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
       }
-            return { groupId, inviteCode: code, state: await loadState(ctx) };
+            return { groupId, inviteCode: code, state: await loadState(ctx, creator?.id ?? null) };
     },
   }),
 
   joinByInvite: defineAction({
-    description: "Unlocks a private group using its invite code.",
-    request: z.object({ code: z.string().trim().min(1).max(40) }),
+    description: "Unlocks a private group using its invite code. With a session token, the joining account also gets its own member row in the group (with its display name) if it doesn't have one yet.",
+    request: z.object({ code: z.string().trim().min(1).max(40), token: z.string().max(200).optional() }),
     response: z.object({ groupId: z.string(), groupName: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             await seedIfEmpty(ctx);
@@ -1307,7 +1450,13 @@ export const Actions = {
       const target = rows.find((g) => g.inviteCode.toUpperCase() === args.code.toUpperCase());
       if (!target) throw new Error("Convite inválido ou revogado.");
       await db.update(schema.groups).set({ unlocked: 1 }).where(eq(schema.groups.id, target.id));
-            return { groupId: target.id, groupName: target.name, state: await loadState(ctx) };
+      const user = args.token ? await userForToken(ctx, args.token) : null;
+      if (user) {
+        // Linha nova para quem entra — sem reivindicar a linha legada do
+        // fundador (isso só acontece no login).
+        await ensureMemberRowForUserInGroup(user, target.id, false);
+      }
+            return { groupId: target.id, groupName: target.name, state: await loadState(ctx, user?.id ?? null) };
     },
   }),
 
@@ -1665,7 +1814,7 @@ export const Actions = {
       const ids = rows.map((r) => r.id);
       const reactions = await reactionsFor("pv", ids, me?.id ?? null);
       const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
-      const replies = await pvReplyPreviews(args.peerId, replyIds);
+      const replies = await pvReplyPreviews(args.peerId, replyIds, me?.id ?? null);
       return {
         messages: rows.map((r) => ({
           id: r.id,
@@ -1770,7 +1919,7 @@ export const Actions = {
       const row = updated[0];
       if (!row) throw new Error("Mensagem não encontrada.");
       const reactions = await reactionsFor("pv", [row.id], user.id);
-      const replies = row.replyTo ? await pvReplyPreviews(row.peerId, [row.replyTo]) : new Map<number, ReplyPreview>();
+      const replies = row.replyTo ? await pvReplyPreviews(row.peerId, [row.replyTo], user.id) : new Map<number, ReplyPreview>();
       return {
         message: {
           id: row.id,
