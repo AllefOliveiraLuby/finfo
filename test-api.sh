@@ -89,6 +89,19 @@ CODE_HTTP=$(curl -s -o /tmp/finfo-g.html -w "%{http_code}" "$BASE/auth/google")
 [ "$CODE_HTTP" == "503" ] && ok "/auth/google sem config = 503" || bad "/auth/google" "HTTP $CODE_HTTP"
 grep -q "não configurado" /tmp/finfo-g.html && ok "/auth/google explica o que falta" || bad "/auth/google texto" "$(head -c 200 /tmp/finfo-g.html)"
 
+# 11b. callback do Google sem code/state -> erro com motivo (não cai em branco)
+LOC_CB=$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "$BASE/auth/google/callback")
+case "$LOC_CB" in
+  *"302 "*google=erro"&motivo=state"*) ok "callback sem code/state -> erro+motivo=state" ;;
+  *) bad "callback sem code/state" "$LOC_CB" ;;
+esac
+# callback com state inválido (sem cookie, sem Map) -> erro+motivo=state
+LOC_CB2=$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "$BASE/auth/google/callback?code=x&state=invalido")
+case "$LOC_CB2" in
+  *"302 "*google=erro"&motivo=state"*) ok "callback com state inválido -> erro+motivo=state" ;;
+  *) bad "callback com state inválido" "$LOC_CB2" ;;
+esac
+
 # 12. trocar senha + login com a nova
 act x changePassword "{\"token\":\"$TOKEN2\",\"currentPassword\":\"senha123\",\"newPassword\":\"nova456\"}"
 expect_eq "changePassword ok" "['data']['ok']" "True"
