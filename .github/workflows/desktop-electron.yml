@@ -1,0 +1,71 @@
+# Gera o instalador Windows do FinFo desktop (Electron) e publica no GitHub Releases.
+#
+# Dispara: manualmente (workflow_dispatch) ou ao criar uma tag v* (ex.: v1.0.0).
+# Não precisa de secrets para compilar. A publicação na release usa o
+# GITHUB_TOKEN automático.
+#
+# Limitações conhecidas (ver desktop-electron/README.md):
+# - O repo é PRIVADO: releases privadas não são baixáveis anonimamente, então
+#   o updater do app instalado não baixa a atualização sem token. O
+#   instalador em si funciona — só a atualização automática fica pendente
+#   até as releases ficarem públicas (o código continua privado) ou um
+#   fluxo com token ser adicionado.
+# - Sem assinatura de código na v1: o Windows SmartScreen mostra
+#   "Editor desconhecido" na primeira instalação (mesmo aviso do Tauri).
+#   Para assinar, um certificado pago e os secrets WINDOWS_CERTIFICATE /
+#   WINDOWS_CERTIFICATE_PASSWORD (ver desktop/README.md do Tauri).
+name: Desktop Electron (Windows .exe)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Instalar Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Instalar dependências e compilar o cliente
+        run: bun install && bun run build
+
+      - name: Instalar dependências do app Electron
+        working-directory: desktop-electron
+        run: npm ci
+
+      - name: Build do instalador (Electron)
+        working-directory: desktop-electron
+        # --publish never: a publicação na release é feita pelo passo
+        # "Publicar na Release" abaixo, não pelo electron-builder.
+        run: npm run dist
+
+      - name: Publicar na Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            desktop-electron/dist/*.exe
+            desktop-electron/dist/latest.yml
+            desktop-electron/dist/*.blockmap
+          fail_on_unmatched_files: false
+
+      - name: Guardar o instalador (.exe) como artefato
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: finfo-windows-installer-electron
+          path: desktop-electron/dist/*.exe
+          if-no-files-found: warn
