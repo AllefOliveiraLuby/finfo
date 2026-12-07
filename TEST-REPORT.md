@@ -1,5 +1,34 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-07 — Plataforma de desenvolvedores + Electron
+
+Data: 2026-12-07 (manhã, America/Sao_Paulo). Nada commitado, publicado ou
+implantado ainda — tudo local.
+
+- **Typecheck — PASSOU** (`bun run typecheck`, servidor + cliente, 0 erros).
+- **Build do cliente — PASSOU** (`bun run build`).
+- **Bateria da API — 380/380 PASSOU** (`test-api.sh` contra servidor temporário
+  novo, migrações aplicadas do zero): 154 testes anteriores (privacidade,
+  convite por link, layout) + fases da plataforma de desenvolvedores.
+- **Plataforma de desenvolvedores (Discord parity):** Portal do Desenvolvedor,
+  OAuth2 com tela de consentimento, API REST v1, bots + gateway WebSocket,
+  slash commands (bot de exemplo em `examples/ping-bot/`), Activities com SDK
+  (`client/src/activity-sdk.ts`, servido em `GET /activity-sdk.js`, jogo de
+  exemplo em `examples/activity-tictactoe/`) e Rich Presence. Documentação em
+  `docs/finfo-api.md` e `docs/finfo-dev-platform-research.md`.
+- **Desktop Electron:** `desktop-electron/dist/FinFo_1.0.0_x64-setup.exe`,
+  115,7 MB, verificado (assinatura 7z, sha512 em `latest.yml`, conteúdo
+  desempacotado com `app.asar`). Build local com shim de Wine
+  (`desktop-electron/scripts/fake-wine/`). **Não assinado** (SmartScreen na
+  instalação). Ainda não testado num PC Windows de verdade; o workflow
+  `.github/workflows/desktop-electron.yml` nunca rodou no GitHub Actions.
+- **Ainda não testado ao vivo:** gateway/voz com 2 pessoas reais; Activities
+  no navegador e no Electron; presença entre 2 usuários reais; tela de
+  consentimento e instalação de bot no navegador; cliente externo chamando a
+  API v1 de ponta a ponta.
+
+---
+
 Data: 2026-12-06 (noite, America/Sao_Paulo). Máquina: Linux, Bun 1.4.4,
 Node v24.22.1. Banco de teste descartável em `/tmp` (nunca o `data/` do
 projeto). Nada foi commitado, publicado ou implantado.
