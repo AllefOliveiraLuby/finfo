@@ -1,0 +1,4 @@
+# Build do instalador (o .exe é gerado no Windows / GitHub Actions; o
+# dist/ local chega a ~500 MB com win-unpacked) e dependências.
+dist/
+node_modules/
