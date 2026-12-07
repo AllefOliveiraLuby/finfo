@@ -61,6 +61,11 @@ export const members = sqliteTable(
     magic: text("magic"),
     isSelf: integer("is_self").notNull().default(0),
     sort: integer("sort").notNull().default(0),
+    // Conta dona desta linha de membro. NULL nas linhas legadas (criadas
+    // antes da identidade por usuário): o primeiro login depois da
+    // migração reivindica a linha para si. Uma conta tem no máximo uma
+    // linha por grupo (índice único em 0011).
+    userId: text("user_id"),
   },
   (t) => [primaryKey({ columns: [t.groupId, t.id] })],
 );
