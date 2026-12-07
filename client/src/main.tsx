@@ -4,6 +4,19 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
 
+// Convite por LINK: o código pode vir no caminho (/invite/FNF-...) ou
+// na query (?invite=FNF-...). Guarda antes de qualquer limpeza da URL —
+// o redirect do Google volta para /?token=... sem o código, então o
+// convite pendente sobrevive em localStorage até ser aceito ou descartado.
+try {
+  const params = new URLSearchParams(window.location.search);
+  const fromPath = /^\/invite\/([A-Za-z0-9-]+)\/?$/.exec(window.location.pathname)?.[1] ?? "";
+  const invite = (params.get("invite") ?? fromPath ?? "").trim().toUpperCase();
+  if (invite) localStorage.setItem("finfo_pending_invite", invite);
+} catch {
+  /* armazenamento indisponível: o convite por código digitado continua funcionando */
+}
+
 // OAuth Google: o servidor redireciona para /?token=<sessão> depois do
 // login no Google. Guarda o token na mesma chave de antes e limpa a URL.
 try {

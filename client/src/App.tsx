@@ -28,6 +28,31 @@ type AccountInfo = NonNullable<ApiResponse<typeof api, "getSession">["account"]>
 
 const SESSION_KEY = "tracfe_session_token";
 
+// Convite por LINK: o código chega no caminho (/invite/FNF-...) ou na
+// query (?invite=FNF-...) e sobrevive em localStorage até ser aceito ou
+// descartado — o redirect do Google volta para /?token=... sem o código.
+const PENDING_INVITE_KEY = "finfo_pending_invite";
+
+function readPendingInviteFromUrl(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get("invite")?.trim() ?? "";
+    const fromPath = /^\/invite\/([A-Za-z0-9-]+)\/?$/.exec(window.location.pathname)?.[1] ?? "";
+    const code = (fromQuery || fromPath).trim().toUpperCase();
+    return code || null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredPendingInvite(): string | null {
+  try {
+    return localStorage.getItem(PENDING_INVITE_KEY)?.trim().toUpperCase() || null;
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Reference data (mirrors the server catalog in server/src/actions.ts)
 // ---------------------------------------------------------------------------
@@ -1104,8 +1129,15 @@ function describeMicError(e: unknown, permState: string | null): string {
   }
 }
 
-function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => void): VoiceApi {
+function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => void, sessionToken: string | null): VoiceApi {
   const peerId = useRef(myPeerId()).current;
+  // Sessão espelhada em ref: os callbacks de voz/sinalização leem o token
+  // atual fora do render (e a privacidade do servidor exige o token em
+  // voiceJoin/heartbeat/leave/participants e na sinalização).
+  const tokenRef = useRef(sessionToken);
+  useEffect(() => {
+    tokenRef.current = sessionToken;
+  }, [sessionToken]);
   const [voiceRoomId, setVoiceRoomId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [muted, setMuted] = useState(false);
@@ -1583,6 +1615,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
             toPeer: remoteId,
             kind: "ice",
             payload: JSON.stringify(ev.candidate.toJSON()),
+            token: tokenRef.current ?? "",
           });
         }
       };
@@ -1618,6 +1651,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
               toPeer: remoteId,
               kind: "offer",
               payload: JSON.stringify(pc.localDescription),
+              token: tokenRef.current ?? "",
             });
           }
         } catch {
@@ -1651,7 +1685,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
             await pc.setRemoteDescription(desc);
             await pc.setLocalDescription();
             if (pc.localDescription) {
-              await api.signalSend({ roomId, fromPeer: peerId, toPeer: fromPeer, kind: "answer", payload: JSON.stringify(pc.localDescription) });
+              await api.signalSend({ roomId, fromPeer: peerId, toPeer: fromPeer, kind: "answer", payload: JSON.stringify(pc.localDescription), token: tokenRef.current ?? "" });
             }
           } else {
             if (pc.signalingState === "have-local-offer") await pc.setRemoteDescription(desc);
@@ -1776,7 +1810,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       }
       if (roomId) {
         try {
-          await api.voiceLeave({ roomId, peerId });
+          await api.voiceLeave({ roomId, peerId, token: tokenRef.current ?? "" });
         } catch {
           /* presence expires on its own */
         }
@@ -1835,7 +1869,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       }
     }
     try {
-      const res = await api.voiceParticipants({ roomId });
+      const res = await api.voiceParticipants({ roomId, token: tokenRef.current ?? "" });
       const sharer = res.participants.find((p) => p.sharing && p.peerId !== peerId);
       if (!sharer) return;
       const entry = createPeer(sharer.peerId, { recvOnly: true });
@@ -1848,6 +1882,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
           toPeer: sharer.peerId,
           kind: "offer",
           payload: JSON.stringify(entry.pc.localDescription),
+          token: tokenRef.current ?? "",
         });
       }
     } catch {
@@ -1985,7 +2020,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       roomRef.current = roomId;
       setVoiceRoomId(roomId);
       try {
-        const res = await api.voiceJoin({ roomId, peerId, displayName: selfName, pawn: selfPawn });
+        const res = await api.voiceJoin({ roomId, peerId, displayName: selfName, pawn: selfPawn, token: tokenRef.current ?? "" });
         handleParticipantChange(res.participants);
         syncPeers(res.participants);
         maybeJoinLkWatch(res.participants);
@@ -2017,7 +2052,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     const hb = window.setInterval(async () => {
       if (roomRef.current !== roomId) return;
       try {
-        const res = await api.voiceHeartbeat({ roomId, peerId, muted: mutedRef.current, sharing: sharingRef.current });
+        const res = await api.voiceHeartbeat({ roomId, peerId, muted: mutedRef.current, sharing: sharingRef.current, token: tokenRef.current ?? "" });
         if (roomRef.current === roomId) {
           handleParticipantChange(res.participants);
           syncPeers(res.participants);
@@ -2030,7 +2065,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     const sp = window.setInterval(async () => {
       if (roomRef.current !== roomId) return;
       try {
-        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current });
+        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current, token: tokenRef.current ?? "" });
         for (const sig of res.signals) {
           lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
           void handleSignal(roomId, sig.fromPeer, sig.kind, sig.payload);
@@ -2069,7 +2104,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     const iv = window.setInterval(async () => {
       if (spectateRoomRef.current !== roomId) return;
       try {
-        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current });
+        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current, token: tokenRef.current ?? "" });
         for (const sig of res.signals) {
           lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
           void handleSignal(roomId, sig.fromPeer, sig.kind, sig.payload);
@@ -2084,7 +2119,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   // Leave cleanly when the page closes
   useEffect(() => {
     const onUnload = () => {
-      if (roomRef.current) void api.voiceLeave({ roomId: roomRef.current, peerId });
+      if (roomRef.current) void api.voiceLeave({ roomId: roomRef.current, peerId, token: tokenRef.current ?? "" });
     };
     window.addEventListener("beforeunload", onUnload);
     return () => window.removeEventListener("beforeunload", onUnload);
@@ -2543,6 +2578,39 @@ export function App() {
     }
   });
 
+  // Convite por LINK pendente: da URL (caminho ou ?invite=) ou do
+  // localStorage (sobreviveu ao redirect do login Google). Enquanto existir,
+  // a tela de entrada do convite tem prioridade sobre a tela principal.
+  const [pendingInvite, setPendingInvite] = useState<string | null>(
+    () => readPendingInviteFromUrl() ?? readStoredPendingInvite(),
+  );
+  // Depois de abrir o link sem estar logado: mostra a tela de login.
+  const [inviteLoginRequested, setInviteLoginRequested] = useState(false);
+  const clearPendingInvite = useCallback(() => {
+    setPendingInvite(null);
+    setInviteLoginRequested(false);
+    try {
+      localStorage.removeItem(PENDING_INVITE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  useEffect(() => {
+    if (!pendingInvite) return;
+    try {
+      localStorage.setItem(PENDING_INVITE_KEY, pendingInvite);
+    } catch {
+      /* ignore */
+    }
+    // Limpa o código da barra de endereço (já está guardado) para não
+    // reabrir o convite a cada recarregamento.
+    try {
+      if (readPendingInviteFromUrl()) window.history.replaceState({}, "", "/");
+    } catch {
+      /* ignore */
+    }
+  }, [pendingInvite]);
+
   // Erro do login Google (?google=erro&motivo=...) — lido da URL antes de
   // limpá-la, para a tela de login mostrar o que aconteceu.
   const [googleError, setGoogleError] = useState<string | null>(() => {
@@ -2594,6 +2662,15 @@ export function App() {
   // membro DA CONTA logada (sem token, vale o isSelf gravado, como antes).
   const stateQuery = useQuery({ queryKey: ["state", sessionToken ?? null], queryFn: () => api.getState({ token: sessionToken ?? undefined }), refetchInterval: 8000 });
   const state = stateQuery.data;
+
+  // Prévia pública do convite por LINK (nome, ícone, nº de membros) — não
+  // exige sessão e não revela nada além disso.
+  const inviteQuery = useQuery({
+    queryKey: ["invite", pendingInvite],
+    queryFn: () => api.resolveInvite({ code: pendingInvite ?? "" }),
+    enabled: Boolean(pendingInvite),
+    retry: false,
+  });
 
   const handleAuthed = useCallback(
     (token: string) => {
@@ -2732,13 +2809,13 @@ export function App() {
   const profile = state?.profile;
   const allowed = group && room ? canAccessRoom(group, room) : false;
 
-  const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify);
+  const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify, sessionToken);
   const inThisRoomVoice = Boolean(room) && voice.voiceRoomId === room?.id;
   const inOtherRoomVoice = Boolean(voice.voiceRoomId) && Boolean(room) && voice.voiceRoomId !== room?.id;
 
   const messagesQuery = useQuery({
     queryKey: ["messages", room?.id],
-    queryFn: () => api.listMessages({ roomId: room?.id ?? "", limit: 200, token: sessionToken ?? undefined }),
+    queryFn: () => api.listMessages({ roomId: room?.id ?? "", limit: 200, token: sessionToken ?? "" }),
     enabled: Boolean(room) && allowed,
     refetchInterval: 3000,
   });
@@ -2747,14 +2824,14 @@ export function App() {
   // "Digitando..." na sala (Task 7): quem está digitando agora, sem mim.
   const typingQuery = useQuery({
     queryKey: ["typing", room?.id],
-    queryFn: () => api.listTyping({ roomId: room?.id ?? "", token: sessionToken ?? undefined }),
+    queryFn: () => api.listTyping({ roomId: room?.id ?? "", token: sessionToken ?? "" }),
     enabled: Boolean(room) && allowed,
     refetchInterval: 3000,
   });
   // Mensagens fixadas da sala (Task 7).
   const pinnedQuery = useQuery({
     queryKey: ["pinned", room?.id],
-    queryFn: () => api.listPinned({ roomId: room?.id ?? "", token: sessionToken ?? undefined }),
+    queryFn: () => api.listPinned({ roomId: room?.id ?? "", token: sessionToken ?? "" }),
     enabled: pinnedOpen && Boolean(room),
   });
   // Conversas privadas recentes (Task 6) e amigos (Task 10).
@@ -2777,7 +2854,7 @@ export function App() {
   });
   const presenceQuery = useQuery({
     queryKey: ["voice-participants", room?.id],
-    queryFn: () => api.voiceParticipants({ roomId: room?.id ?? "" }),
+    queryFn: () => api.voiceParticipants({ roomId: room?.id ?? "", token: sessionToken ?? "" }),
     enabled: Boolean(room) && !inThisRoomVoice,
     refetchInterval: 3000,
   });
@@ -2881,7 +2958,7 @@ export function App() {
   const sendMessageMut = useMutation({
     mutationFn: async () => {
       if (!group || !room) throw new Error("Sala não selecionada.");
-      return api.sendMessage({ groupId: group.id, roomId: room.id, text: chatText, image: chatImage, replyTo: replyTo?.id, token: sessionToken ?? undefined });
+      return api.sendMessage({ groupId: group.id, roomId: room.id, text: chatText, image: chatImage, replyTo: replyTo?.id, token: sessionToken ?? "" });
     },
     onSuccess: () => {
       setChatText("");
@@ -2920,7 +2997,7 @@ export function App() {
   });
 
   const createGroupMut = useMutation({
-    mutationFn: (args: { name: string; icon: string; tier: "standard" | "supreme" }) => api.createGroup({ ...args, token: sessionToken ?? undefined }),
+    mutationFn: (args: { name: string; icon: string; tier: "standard" | "supreme" }) => api.createGroup({ ...args, token: sessionToken ?? "" }),
     onSuccess: (res) => {
       applyState(res.state);
       setActiveGroupId(res.groupId);
@@ -2933,7 +3010,7 @@ export function App() {
   });
 
   const joinInviteMut = useMutation({
-    mutationFn: (code: string) => api.joinByInvite({ code, token: sessionToken ?? undefined }),
+    mutationFn: (code: string) => api.joinByInvite({ code, token: sessionToken ?? "" }),
     onSuccess: (res) => {
       applyState(res.state);
       setActiveGroupId(res.groupId);
@@ -2946,7 +3023,7 @@ export function App() {
   });
 
   const regenInviteMut = useMutation({
-    mutationFn: () => api.regenerateInvite({ groupId: group?.id ?? "" }),
+    mutationFn: () => api.regenerateInvite({ groupId: group?.id ?? "", token: sessionToken ?? "" }),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["state"] });
       notify(`Convite anterior revogado! Nova chave: ${res.inviteCode}`);
@@ -2955,7 +3032,7 @@ export function App() {
   });
 
   const supremeMut = useMutation({
-    mutationFn: () => api.upgradeSupreme({ groupId: group?.id ?? "" }),
+    mutationFn: () => api.upgradeSupreme({ groupId: group?.id ?? "", token: sessionToken ?? "" }),
     onSuccess: (res) => {
       applyState(res.state);
       notify("👑 Grupo Supremo ativado: todos os Powers liberados neste grupo!");
@@ -2965,7 +3042,7 @@ export function App() {
 
   const saveRoomMut = useMutation({
     mutationFn: (args: { name: string; restricted: boolean; allowedTagIds: string[] }) =>
-      api.saveRoom({ groupId: group?.id ?? "", roomId: editingRoomId, ...args }),
+      api.saveRoom({ groupId: group?.id ?? "", roomId: editingRoomId, ...args, token: sessionToken ?? "" }),
     onSuccess: (res) => {
       applyState(res.state);
       setActiveRoomId(res.roomId);
@@ -2976,7 +3053,7 @@ export function App() {
   });
 
   const deleteRoomMut = useMutation({
-    mutationFn: () => api.deleteRoom({ groupId: group?.id ?? "", roomId: editingRoomId ?? "" }),
+    mutationFn: () => api.deleteRoom({ groupId: group?.id ?? "", roomId: editingRoomId ?? "", token: sessionToken ?? "" }),
     onSuccess: (res) => {
       applyState(res.state);
       setActiveRoomId(null);
@@ -2988,7 +3065,7 @@ export function App() {
 
   const createTagMut = useMutation({
     mutationFn: (args: { name: string; color: "emerald" | "sky" | "amber" | "rose" | "purple" }) =>
-      api.createTag({ groupId: group?.id ?? "", ...args }),
+      api.createTag({ groupId: group?.id ?? "", ...args, token: sessionToken ?? "" }),
     onSuccess: (res) => {
       applyState(res.state);
       notify("Tag criada!");
@@ -2997,13 +3074,13 @@ export function App() {
   });
 
   const toggleTagMut = useMutation({
-    mutationFn: (args: { memberId: string; tagId: string }) => api.toggleMemberTag({ groupId: group?.id ?? "", ...args }),
+    mutationFn: (args: { memberId: string; tagId: string }) => api.toggleMemberTag({ groupId: group?.id ?? "", ...args, token: sessionToken ?? "" }),
     onSuccess: (res) => applyState(res.state),
     onError: onErr,
   });
 
   const buyMagicMut = useMutation({
-    mutationFn: (magicId: string) => api.buyMagic({ magicId }),
+    mutationFn: (magicId: string) => api.buyMagic({ magicId, token: sessionToken ?? undefined }),
     onSuccess: (res) => {
       applyState(res.state);
       notify("✨ Power adquirido e equipado!");
@@ -3012,7 +3089,7 @@ export function App() {
   });
 
   const buyAllMut = useMutation({
-    mutationFn: () => api.buyAllPowers({}),
+    mutationFn: () => api.buyAllPowers({ token: sessionToken ?? undefined }),
     onSuccess: (res) => {
       applyState(res.state);
       notify(`🎉 Você comprou ${res.boughtCount} powers por ${res.totalSpent.toLocaleString("pt-BR")} Coins! Agora é só usar os códigos no chat.`);
@@ -3021,7 +3098,7 @@ export function App() {
   });
 
   const equipMagicMut = useMutation({
-    mutationFn: (magicId: string) => api.equipMagic({ magicId }),
+    mutationFn: (magicId: string) => api.equipMagic({ magicId, token: sessionToken ?? undefined }),
     onSuccess: (res) => {
       applyState(res.state);
       notify("Power equipado!");
@@ -3030,7 +3107,7 @@ export function App() {
   });
 
   const updateNickMut = useMutation({
-    mutationFn: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => api.updateNickStyle(args),
+    mutationFn: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => api.updateNickStyle({ ...args, token: sessionToken ?? undefined }),
     onSuccess: (res) => {
       applyState(res.state);
       notify("🎨 Nick salvo! Seu estilo já está valendo no chat e na lista de membros.");
@@ -3239,12 +3316,12 @@ export function App() {
   });
 
   const tradeMut = useMutation({
-    mutationFn: (coinsOffered: number) =>
+    mutationFn: (args: { coinsOffered: number; itemLabel: string }) =>
       api.createTrade({
         partnerId: tradeTarget?.id ?? "",
         partnerName: tradeTarget?.name ?? "",
-        coinsOffered,
-        itemLabel: "Power Prisma",
+        coinsOffered: args.coinsOffered,
+        itemLabel: args.itemLabel,
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["state"] });
@@ -3271,6 +3348,15 @@ export function App() {
     if (!group) return;
     void navigator.clipboard?.writeText(group.inviteCode).catch(() => undefined);
     notify(`Convite copiado: ${group.inviteCode}`);
+  };
+
+  // Link de convite (estilo Discord): a origem é a do próprio app, sem
+  // domínio fixo — funciona no site hospedado e no app de desktop.
+  const copyInviteLink = () => {
+    if (!group) return;
+    const url = `${window.location.origin}/invite/${group.inviteCode}`;
+    void navigator.clipboard?.writeText(url).catch(() => undefined);
+    notify("Link de convite copiado");
   };
 
   const triggerReaction = (emoji: string) => {
@@ -3310,7 +3396,7 @@ export function App() {
   const doChatSearch = useCallback(async () => {
     if (!room || !chatSearch.trim()) return;
     try {
-      const res = await api.searchMessages({ roomId: room.id, query: chatSearch.trim() });
+      const res = await api.searchMessages({ roomId: room.id, query: chatSearch.trim(), token: sessionToken ?? "" });
       setSearchResults(res.messages);
     } catch (e) {
       onErr(e);
@@ -3338,14 +3424,140 @@ export function App() {
     }
   }, []);
 
+  // Convite por LINK: aceitar (joinByInvite) e, ao concluir, limpar o
+  // convite pendente para a tela principal assumir. Se o usuário já é
+  // membro, joinByInvite é idempotente e a navegação abre o grupo.
+  const acceptPendingInvite = () => {
+    if (!pendingInvite) return;
+    void joinInviteMut
+      .mutateAsync(pendingInvite)
+      .then(() => clearPendingInvite())
+      .catch(() => undefined);
+  };
+  const openPendingInviteGroup = () => {
+    const g = state?.groups.find((x) => x.inviteCode.toUpperCase() === (pendingInvite ?? "").toUpperCase());
+    if (!g) return;
+    setActiveGroupId(g.id);
+    setActiveRoomId(g.rooms[0]?.id ?? null);
+    clearPendingInvite();
+  };
+
   if (!sessionToken) {
-    return <AuthScreen onAuthed={handleAuthed} googleError={googleError} />;
+    // Convite por LINK sem estar logado: mostra a prévia do grupo e pede
+    // o login — o código fica guardado e a entrada continua depois dele.
+    if (pendingInvite && !inviteLoginRequested) {
+      const invited = inviteQuery.data?.group ?? null;
+      return (
+        <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6 overflow-y-auto">
+          <div className="text-center max-w-md w-full">
+            <div className="text-4xl mb-2 finfo-logo-icon-glow" aria-hidden="true">🎮</div>
+            <h1 className="text-3xl finfo-logo-glow">FinFo</h1>
+            {inviteQuery.isPending ? (
+              <p className="text-sm text-[var(--dim)] mt-4">Verificando convite…</p>
+            ) : inviteQuery.isError || !invited ? (
+              <>
+                <p className="text-sm text-rose-300 mt-4 font-semibold">Convite inválido ou expirado.</p>
+                <p className="text-xs text-[var(--dim)] mt-1">O link pode ter sido revogado pelo administrador do grupo.</p>
+                <button type="button" onClick={clearPendingInvite} className={`${btnPrimary} mt-5`}>
+                  Voltar ao FinFo
+                </button>
+              </>
+            ) : (
+              <div className="mt-5 bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6 space-y-3 shadow-2xl">
+                <div className="text-5xl" aria-hidden="true">{invited.icon}</div>
+                <h2 className="text-xl font-bold">{invited.name}</h2>
+                <p className="text-sm text-[var(--dim)]">
+                  Você foi convidado para entrar no grupo <strong className="text-[var(--text)]">{invited.name}</strong>.
+                </p>
+                <p className="text-xs text-[var(--dim)]">
+                  {invited.memberCount} {invited.memberCount === 1 ? "membro" : "membros"}
+                </p>
+                <button type="button" onClick={() => setInviteLoginRequested(true)} className={`${btnPrimary} w-full`}>
+                  Fazer login para entrar
+                </button>
+                <button type="button" onClick={clearPendingInvite} className="w-full text-xs text-[var(--dim)] hover:text-white transition py-1">
+                  Agora não
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return (
+      <AuthScreen
+        onAuthed={handleAuthed}
+        googleError={googleError}
+        notice={
+          pendingInvite && inviteQuery.data?.group
+            ? `Depois do login você entra no grupo ${inviteQuery.data.group.name}.`
+            : null
+        }
+      />
+    );
   }
 
   if (sessionQuery.isPending || !account) {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center">
         <p className="text-sm text-[var(--dim)]">Verificando sua sessão…</p>
+      </div>
+    );
+  }
+
+  // Convite por LINK com sessão: a prévia do grupo e o botão de entrar.
+  // Quem já é membro vê "Abrir grupo" em vez de entrar de novo. O link
+  // sozinho não dá acesso: sem aceitar, o grupo não aparece na lista.
+  if (pendingInvite) {
+    const invited = inviteQuery.data?.group ?? null;
+    const alreadyMember = state?.groups.find((g) => g.inviteCode.toUpperCase() === pendingInvite.toUpperCase());
+    return (
+      <div data-theme={profile?.theme ?? "dark"} className="h-screen min-w-[1180px] bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6 overflow-y-auto">
+        <div className="text-center max-w-md w-full">
+          <div className="text-4xl mb-2 finfo-logo-icon-glow" aria-hidden="true">🎮</div>
+          <h1 className="text-3xl finfo-logo-glow">FinFo</h1>
+          {inviteQuery.isPending ? (
+            <p className="text-sm text-[var(--dim)] mt-4">Verificando convite…</p>
+          ) : inviteQuery.isError || !invited ? (
+            <>
+              <p className="text-sm text-rose-300 mt-4 font-semibold">Convite inválido ou expirado.</p>
+              <p className="text-xs text-[var(--dim)] mt-1">O link pode ter sido revogado pelo administrador do grupo.</p>
+              <button type="button" onClick={clearPendingInvite} className={`${btnPrimary} mt-5`}>
+                Voltar ao FinFo
+              </button>
+            </>
+          ) : (
+            <div className="mt-5 bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6 space-y-3 shadow-2xl">
+              <div className="text-5xl" aria-hidden="true">{invited.icon}</div>
+              <h2 className="text-xl font-bold">{invited.name}</h2>
+              <p className="text-sm text-[var(--dim)]">
+                Você foi convidado para entrar no grupo <strong className="text-[var(--text)]">{invited.name}</strong>.
+              </p>
+              <p className="text-xs text-[var(--dim)]">
+                {invited.memberCount} {invited.memberCount === 1 ? "membro" : "membros"}
+              </p>
+              {alreadyMember ? (
+                <button type="button" onClick={openPendingInviteGroup} className={`${btnPrimary} w-full`}>
+                  Abrir grupo
+                </button>
+              ) : (
+                <button type="button" onClick={acceptPendingInvite} disabled={joinInviteMut.isPending} className={`${btnPrimary} w-full disabled:opacity-50`}>
+                  {joinInviteMut.isPending ? "Entrando…" : "Entrar no grupo"}
+                </button>
+              )}
+              <button type="button" onClick={clearPendingInvite} className="w-full text-xs text-[var(--dim)] hover:text-white transition py-1">
+                Agora não
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="fixed top-3 right-3 z-50 flex flex-col gap-2">
+          {toasts.map((t) => (
+            <div key={t.id} role="status" className="rounded-xl bg-black/85 border border-white/20 px-3 py-2 text-xs text-white shadow-xl">
+              {t.msg}
+            </div>
+          ))}
+        </div>
       </div>
     );
   }
@@ -3935,7 +4147,7 @@ export function App() {
               </button>
               {inThisRoomVoice ? (
                 <>
-                  <button type="button" onClick={voice.toggleMute} title="Silenciar microfone (Ctrl+M)" aria-label="Silenciar microfone" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
+                  <button type="button" onClick={voice.toggleMute} title="Silenciar microfone (Ctrl+M)" aria-label="Silenciar microfone" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     {voice.muted ? "🔇" : "🎙️"}
                   </button>
                   <button
@@ -3947,7 +4159,7 @@ export function App() {
                   >
                     🎧
                   </button>
-                  <button type="button" onClick={voice.toggleDeafen} title="Ensurdecer (não ouvir ninguém)" aria-label="Ensurdecer" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
+                  <button type="button" onClick={voice.toggleDeafen} title="Ensurdecer (não ouvir ninguém)" aria-label="Ensurdecer" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     {voice.deafened ? "🔕" : "🔊"}
                   </button>
                   <button
@@ -3955,14 +4167,14 @@ export function App() {
                     onClick={voice.toggleVoiceSounds}
                     title="Sons de entrada/saída da voz (estilo Divine ao entrar, estilo Chaos ao sair)"
                     aria-label="Sons de entrada e saída da voz"
-                    className={`px-2 py-1.5 rounded-lg border text-xs hover:bg-white/10 ${voice.voiceSounds ? "bg-violet-500/20 border-violet-500/40 text-violet-300" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                    className={`shrink-0 px-2 py-1.5 rounded-lg border text-xs hover:bg-white/10 ${voice.voiceSounds ? "bg-violet-500/20 border-violet-500/40 text-violet-300" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                   >
                     🔔
                   </button>
-                  <button type="button" onClick={() => void voice.toggleShare()} title="Transmitir tela (Ctrl+Shift+S)" aria-label="Transmitir tela" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
+                  <button type="button" onClick={() => void voice.toggleShare()} title="Transmitir tela (Ctrl+Shift+S)" aria-label="Transmitir tela" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     🖥️
                   </button>
-                  <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="px-2 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-xs">
+                  <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="shrink-0 px-2 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-xs">
                     🚪
                   </button>
                 </>
@@ -3984,7 +4196,7 @@ export function App() {
                     onClick={() => void voice.join(room.id)}
                     disabled={voice.joining}
                     title="Entrar na voz desta sala"
-                    className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs disabled:opacity-50"
+                    className="shrink-0 px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs disabled:opacity-50"
                   >
                     🎙️ Entrar
                   </button>
@@ -4006,6 +4218,9 @@ export function App() {
                 <div className="flex items-center gap-1 shrink-0">
                   <button type="button" onClick={copyInvite} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-xs hover:bg-white/10" aria-label="Copiar código de convite">
                     Copiar
+                  </button>
+                  <button type="button" onClick={copyInviteLink} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-xs hover:bg-white/10" aria-label="Copiar link de convite" title="Copia o link https://…/invite/FNF-… para enviar a alguém">
+                    🔗 Link
                   </button>
                   <button type="button" onClick={() => regenInviteMut.mutate()} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-xs hover:bg-white/10" aria-label="Gerar nova chave de convite">
                     ↻
@@ -4058,7 +4273,7 @@ export function App() {
             <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] space-y-2.5 shrink-0 relative">
               <div className="flex items-center gap-2">
                 <span className="text-base shrink-0">{room.restricted ? (allowed ? "🔓" : "🔒") : "💬"}</span>
-                <h2 className="font-bold text-base truncate">{room.name}</h2>
+                <h2 className="font-bold text-base truncate min-w-0">{room.name}</h2>
                 {inThisRoomVoice ? (
                   <span className="flex items-center gap-1 text-[11px] text-emerald-400 font-semibold shrink-0">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" /> Na voz
@@ -5174,11 +5389,11 @@ export function App() {
       {pvTarget && (
         <div className="fixed bottom-4 right-4 w-96 rounded-2xl bg-[var(--surface-2)] shadow-2xl z-40 overflow-hidden border border-[var(--border-strong)]">
           <div className="px-3.5 py-2.5 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-400" />
-              <span className="text-xs font-bold">PV: {pvTarget.name}</span>
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+              <span className="text-xs font-bold truncate">PV: {pvTarget.name}</span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -5209,10 +5424,10 @@ export function App() {
                     {m.fromSelf ? (
                       <StyledName name="Você" nickCode={profile.nickCode} fallbackClass="text-zinc-300 font-bold" />
                     ) : (
-                      <strong className="text-zinc-300">{pvTarget.name}</strong>
+                      <strong className="text-zinc-300 truncate min-w-0">{pvTarget.name}</strong>
                     )}
-                    <span className="text-[10px] text-[var(--muted)] mono">{formatMessageTime(m.createdAt, m.time)}</span>
-                    <span className="ml-auto flex gap-0.5 opacity-0 group-hover:opacity-100">
+                    <span className="text-[10px] text-[var(--muted)] mono shrink-0">{formatMessageTime(m.createdAt, m.time)}</span>
+                    <span className="ml-auto flex gap-0.5 shrink-0 opacity-0 group-hover:opacity-100">
                       <button type="button" title="Responder" aria-label="Responder mensagem privada" onClick={() => setPvReplyTo({ id: m.id, senderName: m.fromSelf ? "Você" : (pvTarget?.name ?? "PV"), text: m.text })} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
                         ↩️
                       </button>
@@ -5502,7 +5717,7 @@ export function App() {
             coins={profile.coins}
             trades={tradesQuery.data?.trades ?? []}
             onCancel={() => setModal(null)}
-            onConfirm={(coinsOffered) => tradeMut.mutate(coinsOffered)}
+            onConfirm={(coinsOffered, itemLabel) => tradeMut.mutate({ coinsOffered, itemLabel })}
           />
         </Modal>
       )}
@@ -7042,19 +7257,24 @@ function TradeForm({
   coins: number;
   trades: { id: number; partnerName: string; coinsOffered: number; itemLabel: string; status: string; when: string }[];
   onCancel: () => void;
-  onConfirm: (coinsOffered: number) => void;
+  onConfirm: (coinsOffered: number, itemLabel: string) => void;
 }) {
   const [offer, setOffer] = useState(250);
+  const [itemLabel, setItemLabel] = useState("Power Prisma");
   const [error, setError] = useState("");
   return (
     <form
       onSubmit={(e: FormEvent) => {
         e.preventDefault();
+        if (!itemLabel.trim()) {
+          setError("Diga o que você quer receber no Trade (ex.: Power Prisma).");
+          return;
+        }
         if (offer > coins) {
           setError("Coins insuficientes para o Trade.");
           return;
         }
-        onConfirm(offer);
+        onConfirm(offer, itemLabel.trim().slice(0, 80));
       }}
       className="space-y-4"
     >
@@ -7074,7 +7294,16 @@ function TradeForm({
         </div>
         <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
           <div className="text-xs font-bold text-[var(--dim)]">Oferta Recebida</div>
-          <div className="p-2 rounded bg-white/5 text-xs text-amber-300 font-semibold">✨ Power Prisma</div>
+          <label htmlFor="trade-item" className="block text-[11px] text-[var(--dim)]">O que você recebe no Trade:</label>
+          <input
+            id="trade-item"
+            type="text"
+            maxLength={80}
+            value={itemLabel}
+            onChange={(e) => setItemLabel(e.target.value)}
+            placeholder="Ex.: Power Prisma"
+            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
+          />
           <div className="text-[11px] text-emerald-400">✓ Verificado pelo sistema</div>
         </div>
       </div>
@@ -7115,7 +7344,7 @@ function GoogleMark() {
   );
 }
 
-function AuthScreen({ onAuthed, googleError }: { onAuthed: (token: string) => void; googleError?: string | null }) {
+function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: string) => void; googleError?: string | null; notice?: string | null }) {
   const [tab, setTab] = useState<"login" | "register">("login");
   const [googleOpen, setGoogleOpen] = useState(false);
   const [googleErrorVisible, setGoogleErrorVisible] = useState(Boolean(googleError));
@@ -7207,6 +7436,11 @@ function AuthScreen({ onAuthed, googleError }: { onAuthed: (token: string) => vo
               >
                 ✕
               </button>
+            </div>
+          ) : null}
+          {notice ? (
+            <div role="status" className="flex items-start gap-2 rounded-xl border border-sky-500/50 bg-sky-500/10 px-3 py-2 text-sm text-sky-200">
+              <span className="flex-1">{notice}</span>
             </div>
           ) : null}
           {googleOpen ? (
