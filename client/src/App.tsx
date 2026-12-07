@@ -1019,6 +1019,10 @@ type PeerConn = {
   videoSender: RTCRtpSender | null;
   analyser: AnalyserNode | null;
   remoteStream: MediaStream;
+  // Espectador de tela (sem voz): conexão só de vídeo, criada por quem
+  // assiste sem entrar na chamada. O syncPeers não fecha a conexão de um
+  // espectador enquanto estivermos transmitindo tela para ele.
+  spectator: boolean;
   // Volume individual (Task 8): cadeia MediaElementSource -> GainNode ->
   // destino, criada só quando o volume sai de 100% ou o peer é silenciado.
   gain: GainNode | null;
@@ -1046,6 +1050,12 @@ type VoiceApi = {
   clearMicError: () => void;
   join: (roomId: string) => Promise<void>;
   leave: () => Promise<void>;
+  // Assistir à tela sem entrar na voz (modo espectador, estilo Discord):
+  // entra só no stream da tela — LiveKit subscribe-only ou P2P só-vídeo.
+  spectating: boolean;
+  spectateRoomId: string | null;
+  watchScreen: (roomId: string) => Promise<void>;
+  stopWatching: () => void;
   toggleMute: () => void;
   toggleDeafen: () => void;
   noiseReduction: boolean;
@@ -1115,6 +1125,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const [speaking, setSpeaking] = useState<Set<string>>(new Set());
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [remoteScreen, setRemoteScreen] = useState<{ peerId: string; stream: MediaStream } | null>(null);
+  // Modo espectador (assistir à tela sem entrar na voz): a sala assistida
+  // e o estado espelhados em refs, porque os callbacks de sinalização e
+  // teardown leem o valor atual fora do render.
+  const [spectating, setSpectating] = useState(false);
+  const [spectateRoomId, setSpectateRoomId] = useState<string | null>(null);
+  const spectatingRef = useRef(false);
+  const spectateRoomRef = useRef<string | null>(null);
+  const remoteScreenRef = useRef<{ peerId: string; stream: MediaStream } | null>(null);
   const [shareQuality, setShareQuality] = useState<{ tier: string; rttMs: number | null } | null>(null);
   const [micError, setMicError] = useState<string | null>(null);
   const [micDetail, setMicDetail] = useState<string | null>(null);
@@ -1178,6 +1196,8 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const lkRef = useRef<ScreenShareSession | null>(null);
   const lkConfigRef = useRef<LiveKitHealth>({ configured: false, url: null });
   const lkWatchJoiningRef = useRef(false);
+  // Sala de tela do SFU que a sessão LiveKit atual cobre (voz ou espectador).
+  const lkRoomRef = useRef<string | null>(null);
   const analysersRef = useRef<Map<string, AnalyserNode>>(new Map());
   const audioHostRef = useRef<HTMLDivElement | null>(null);
   const selectedMicRef = useRef(selectedMicId);
@@ -1196,7 +1216,11 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     return audioCtxRef.current;
   };
 
-  // Volume individual (Task 8): aplica o volume/mute lembrados de um
+  // Espelha a tela remota num ref para os callbacks (leave/teardown) lerem
+  // o valor atual sem depender do render.
+  useEffect(() => {
+    remoteScreenRef.current = remoteScreen;
+  }, [remoteScreen]);
   // participante no elemento de áudio dele. Até 100% usa o volume do
   // elemento; acima de 100% passa por um GainNode (amplifica até 2x).
   const applyPeerVolume = useCallback((entry: PeerConn, displayName: string) => {
@@ -1421,10 +1445,20 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
 
   // Entra na sala de tela do SFU (ou confirma que já estamos nela).
   // Devolve false quando o SFU não está configurado ou a entrada falhou —
-  // nesse caso o chamador cai para o P2P de antes.
-  const ensureLkRoom = useCallback(async (): Promise<boolean> => {
+  // nesse caso o chamador cai para o P2P de antes. Sem roomId, usa a sala
+  // de voz atual; com roomId, entra naquela sala só para assistir
+  // (modo espectador, sem publicar nada).
+  const ensureLkRoom = useCallback(async (roomId?: string): Promise<boolean> => {
     if (!lkConfigRef.current.configured) return false;
-    if (lkRef.current?.connected) return true;
+    const target = roomId ?? roomRef.current;
+    if (!target) return false;
+    if (lkRef.current?.connected) {
+      if (lkRoomRef.current === target) return true;
+      const old = lkRef.current;
+      lkRef.current = null;
+      lkRoomRef.current = null;
+      void old.disconnect();
+    }
     if (lkWatchJoiningRef.current) return false;
     let sessionToken = "";
     try {
@@ -1432,7 +1466,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     } catch {
       sessionToken = "";
     }
-    if (!sessionToken || !roomRef.current) return false;
+    if (!sessionToken) return false;
     lkWatchJoiningRef.current = true;
     try {
       const { ScreenShareSession } = await loadLiveKit();
@@ -1443,8 +1477,9 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         onQuality: (label) =>
           setShareQuality((cur) => (cur ? { ...cur, tier: `SFU · ${label}` } : cur)),
       });
-      await session.join(roomRef.current, sessionToken, peerId);
+      await session.join(target, sessionToken, peerId);
       lkRef.current = session;
+      lkRoomRef.current = target;
       return true;
     } catch {
       return false;
@@ -1478,7 +1513,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   }, []);
 
   const createPeer = useCallback(
-    (remoteId: string): PeerConn => {
+    (remoteId: string, opts?: { recvOnly?: boolean }): PeerConn => {
       const existing = pcsRef.current.get(remoteId);
       if (existing) return existing;
       const pc = new RTCPeerConnection({
@@ -1496,38 +1531,54 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         videoSender: null,
         analyser: null,
         remoteStream: new MediaStream(),
+        spectator: opts?.recvOnly ?? false,
         gain: null,
         source: null,
       };
       pcsRef.current.set(remoteId, entry);
 
-      const local = localStreamRef.current;
-      if (local) {
-        for (const track of local.getAudioTracks()) pc.addTrack(track, local);
-      }
-      if (screenStreamRef.current) {
-        const vt = screenStreamRef.current.getVideoTracks()[0];
-        if (vt) {
-          entry.videoSender = pc.addTrack(vt, screenStreamRef.current);
-          const sender = entry.videoSender;
-          const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
-          queueMicrotask(() => {
-            try {
-              const params = sender.getParameters();
-              params.degradationPreference = "maintain-framerate";
-              params.encodings = [{ maxBitrate: tier.bitrate, maxFramerate: tier.fps, scaleResolutionDownBy: 1 }];
-              void sender.setParameters(params);
-            } catch {
-              /* best-effort */
-            }
-          });
+      // Conexão morta (o outro lado fechou ou o ICE falhou de vez): limpa
+      // a entrada para o próximo sync recriar do zero, em vez de segurar
+      // uma conexão zumbi. "disconnected" transitório não fecha nada.
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+          if (pcsRef.current.get(remoteId) === entry) closePeer(remoteId);
+        }
+      };
+
+      // Espectador só recebe vídeo: não manda microfone nem tela. Na voz,
+      // manda o microfone (e a tela, se estiver transmitindo).
+      const sigRoom = () => roomRef.current ?? spectateRoomRef.current;
+      if (!opts?.recvOnly) {
+        const local = localStreamRef.current;
+        if (local) {
+          for (const track of local.getAudioTracks()) pc.addTrack(track, local);
+        }
+        if (screenStreamRef.current) {
+          const vt = screenStreamRef.current.getVideoTracks()[0];
+          if (vt) {
+            entry.videoSender = pc.addTrack(vt, screenStreamRef.current);
+            const sender = entry.videoSender;
+            const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
+            queueMicrotask(() => {
+              try {
+                const params = sender.getParameters();
+                params.degradationPreference = "maintain-framerate";
+                params.encodings = [{ maxBitrate: tier.bitrate, maxFramerate: tier.fps, scaleResolutionDownBy: 1 }];
+                void sender.setParameters(params);
+              } catch {
+                /* best-effort */
+              }
+            });
+          }
         }
       }
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && roomRef.current) {
+        const sig = sigRoom();
+        if (ev.candidate && sig) {
           void api.signalSend({
-            roomId: roomRef.current,
+            roomId: sig,
             fromPeer: peerId,
             toPeer: remoteId,
             kind: "ice",
@@ -1555,13 +1606,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         }
       };
       pc.onnegotiationneeded = async () => {
-        if (!roomRef.current) return;
+        const sig = sigRoom();
+        if (!sig) return;
         try {
           entry.makingOffer = true;
           await pc.setLocalDescription();
           if (pc.localDescription) {
             await api.signalSend({
-              roomId: roomRef.current,
+              roomId: sig,
               fromPeer: peerId,
               toPeer: remoteId,
               kind: "offer",
@@ -1579,16 +1631,20 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     [attachAnalyser, peerId],
   );
 
+  // Sinalização WebRTC (oferta/resposta/ICE) de uma sala. A sala vem por
+  // parâmetro porque o espectador sinaliza sem estar na voz (roomRef null).
   const handleSignal = useCallback(
-    async (fromPeer: string, kind: string, payload: string) => {
-      const roomId = roomRef.current;
-      if (!roomId) return;
+    async (roomId: string, fromPeer: string, kind: string, payload: string) => {
       const entry = createPeer(fromPeer);
       const pc = entry.pc;
       try {
         if (kind === "offer" || kind === "answer") {
           const desc = JSON.parse(payload) as RTCSessionDescriptionInit;
           if (kind === "offer") {
+            // Oferta só de vídeo (sem faixa de áudio) = espectador: marca
+            // a conexão para o syncPeers não fechá-la enquanto
+            // transmitimos tela para ele (ele não está na presença da voz).
+            if (!(desc.sdp ?? "").includes("m=audio")) entry.spectator = true;
             const collision = entry.makingOffer || pc.signalingState !== "stable";
             if (collision && !entry.polite) return;
             if (collision) await pc.setLocalDescription({ type: "rollback" });
@@ -1619,16 +1675,55 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         applyPeerVolume(entry, p.displayName);
       }
       for (const remoteId of Array.from(pcsRef.current.keys())) {
-        if (!others.some((p) => p.peerId === remoteId)) closePeer(remoteId);
+        const entry = pcsRef.current.get(remoteId);
+        // Espectador de tela não aparece na presença da voz: não fecha a
+        // conexão dele enquanto estivermos transmitindo tela para ele.
+        // Quando a transmissão acaba (sem videoSender), o próximo sync
+        // limpa a conexão.
+        if (!others.some((p) => p.peerId === remoteId) && !(entry?.spectator && entry.videoSender)) closePeer(remoteId);
       }
     },
     [applyPeerVolume, closePeer, createPeer, peerId],
   );
 
+  // Para de transmitir (só a nossa tela). No SFU isto despublica a tela e
+  // a sala continua aberta para assistir aos outros; no P2P remove o
+  // remetente de vídeo de cada conexão.
+  const stopShareInternal = useCallback(() => {
+    // No SFU, isto despublica a tela (o SDK para a faixa de captura); a
+    // sala SFU continua aberta para assistir aos outros.
+    if (lkRef.current) void lkRef.current.stopShare();
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
+    }
+    setLocalScreenStream(null);
+    pcsRef.current.forEach((entry) => {
+      if (entry.videoSender) {
+        try {
+          entry.pc.removeTrack(entry.videoSender);
+        } catch {
+          /* already closed */
+        }
+        entry.videoSender = null;
+      }
+    });
+    sharingRef.current = false;
+    setSharing(false);
+    setShareQuality(null);
+    shareTierRef.current = SHARE_START_TIER;
+    shareGoodStreakRef.current = 0;
+    shareStatsRef.current.clear();
+  }, []);
+
   // Tears down the current room's call state. With stopMic=false the local
   // microphone stream stays alive, so switching rooms never re-prompts.
+  // With keepScreen=true (sair da voz assistindo a uma tela), a tela
+  // remota continua: nossa transmissão para (não dá para transmitir fora
+  // da voz), mas a conexão com quem transmite e a sala SFU ficam vivas e
+  // viramos espectadores daquela sala.
   const teardownRoom = useCallback(
-    async (stopMic: boolean) => {
+    async (stopMic: boolean, keepScreen = false) => {
       const roomId = roomRef.current;
       roomRef.current = null;
       setVoiceRoomId(null);
@@ -1636,30 +1731,49 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       participantsRef.current = [];
       setParticipants([]);
       setSpeaking(new Set());
-      setSharing(false);
-      sharingRef.current = false;
-      if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach((t) => t.stop());
-        screenStreamRef.current = null;
+      if (keepScreen) {
+        // Para a NOSSA tela (se estávamos transmitindo), mas mantém a
+        // tela remota, a conexão P2P com quem transmite e a sala SFU.
+        if (sharingRef.current) stopShareInternal();
+        const keeper = remoteScreenRef.current?.peerId;
+        for (const remoteId of Array.from(pcsRef.current.keys())) {
+          if (remoteId !== keeper) closePeer(remoteId);
+        }
+        spectateRoomRef.current = roomId;
+        setSpectateRoomId(roomId);
+        spectatingRef.current = true;
+        setSpectating(true);
+      } else {
+        setSharing(false);
+        sharingRef.current = false;
+        if (screenStreamRef.current) {
+          screenStreamRef.current.getTracks().forEach((t) => t.stop());
+          screenStreamRef.current = null;
+        }
+        setLocalScreenStream(null);
+        setRemoteScreen(null);
+        setShareQuality(null);
+        if (lkRef.current) {
+          const lk = lkRef.current;
+          lkRef.current = null;
+          lkRoomRef.current = null;
+          void lk.disconnect();
+        }
+        shareTierRef.current = SHARE_START_TIER;
+        shareGoodStreakRef.current = 0;
+        shareStatsRef.current.clear();
+        for (const remoteId of Array.from(pcsRef.current.keys())) closePeer(remoteId);
+        spectatingRef.current = false;
+        setSpectating(false);
+        spectateRoomRef.current = null;
+        setSpectateRoomId(null);
+        lastSignalRef.current = 0;
       }
-      setLocalScreenStream(null);
-      setRemoteScreen(null);
-      setShareQuality(null);
-      if (lkRef.current) {
-        const lk = lkRef.current;
-        lkRef.current = null;
-        void lk.disconnect();
-      }
-      shareTierRef.current = SHARE_START_TIER;
-      shareGoodStreakRef.current = 0;
-      shareStatsRef.current.clear();
-      for (const remoteId of Array.from(pcsRef.current.keys())) closePeer(remoteId);
       if (stopMic && localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
         localStreamRef.current = null;
         analysersRef.current.clear();
       }
-      lastSignalRef.current = 0;
       if (roomId) {
         try {
           await api.voiceLeave({ roomId, peerId });
@@ -1668,12 +1782,78 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         }
       }
     },
-    [closePeer, peerId],
+    [closePeer, peerId, stopShareInternal],
   );
 
   const leave = useCallback(async () => {
+    // Sair da voz com uma tela remota no ar: vira espectador em vez de
+    // matar a transmissão — o microfone e a presença acabam, a tela fica.
+    if (remoteScreenRef.current) {
+      await teardownRoom(true, true);
+      return;
+    }
     await teardownRoom(true);
   }, [teardownRoom]);
+
+  // Para de assistir (modo espectador): fecha a conexão com quem
+  // transmitia e, se não estivermos na voz, sai da sala de tela do SFU.
+  // Não toca no microfone nem na chamada de voz.
+  const stopWatching = useCallback(() => {
+    if (!spectatingRef.current) return;
+    spectatingRef.current = false;
+    setSpectating(false);
+    spectateRoomRef.current = null;
+    setSpectateRoomId(null);
+    setRemoteScreen(null);
+    for (const remoteId of Array.from(pcsRef.current.keys())) closePeer(remoteId);
+    if (!roomRef.current && lkRef.current) {
+      const lk = lkRef.current;
+      lkRef.current = null;
+      lkRoomRef.current = null;
+      void lk.disconnect();
+    }
+  }, [closePeer]);
+
+  // Assistir à tela de uma sala SEM entrar na voz (modo espectador).
+  // LiveKit: entra na sala de tela só para assistir (o join do SFU nunca
+  // publica nada por si só — a tela chega por TrackSubscribed). P2P: abre
+  // uma conexão só de vídeo com quem está transmitindo (oferta sem áudio,
+  // sem mandar microfone nem tela) e passa a ouvir a sinalização da sala.
+  const watchScreen = useCallback(async (roomId: string) => {
+    if (roomRef.current) return; // na voz, o palco já mostra a tela
+    if (spectatingRef.current && spectateRoomRef.current === roomId) return;
+    if (spectatingRef.current) stopWatching();
+    spectateRoomRef.current = roomId;
+    setSpectateRoomId(roomId);
+    spectatingRef.current = true;
+    setSpectating(true);
+    if (lkConfigRef.current.configured) {
+      try {
+        if (await ensureLkRoom(roomId)) return;
+      } catch {
+        /* cai para o P2P */
+      }
+    }
+    try {
+      const res = await api.voiceParticipants({ roomId });
+      const sharer = res.participants.find((p) => p.sharing && p.peerId !== peerId);
+      if (!sharer) return;
+      const entry = createPeer(sharer.peerId, { recvOnly: true });
+      const offer = await entry.pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: false });
+      await entry.pc.setLocalDescription(offer);
+      if (entry.pc.localDescription) {
+        await api.signalSend({
+          roomId,
+          fromPeer: peerId,
+          toPeer: sharer.peerId,
+          kind: "offer",
+          payload: JSON.stringify(entry.pc.localDescription),
+        });
+      }
+    } catch {
+      /* ninguém transmitindo no momento; o palco mostra o botão de novo */
+    }
+  }, [createPeer, ensureLkRoom, peerId, stopWatching]);
 
   // Requests the microphone as a sweep of strategies, not a single attempt.
   // The old code only retried on OverconstrainedError, so when Chrome
@@ -1769,6 +1949,11 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       joinInFlightRef.current = true;
       setMicError(null);
       setMicDetail(null);
+      // Assistindo à tela desta mesma sala? A tela continua: a conexão
+      // P2P / sala SFU é reaproveitada pela chamada (sem flicker). De
+      // outra sala, o espectador acaba antes de entrar na voz.
+      const watchingSameRoom = spectatingRef.current && spectateRoomRef.current === roomId;
+      if (spectatingRef.current && !watchingSameRoom) stopWatching();
       // 1) Microphone FIRST, straight from the click: the old flow awaited a
       // server round-trip (voiceLeave) before getUserMedia when switching
       // rooms, which can outlast the click's user activation and make the
@@ -1804,6 +1989,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         handleParticipantChange(res.participants);
         syncPeers(res.participants);
         maybeJoinLkWatch(res.participants);
+        if (watchingSameRoom) {
+          // A tela que assistíamos agora vem pela chamada: sai do modo
+          // espectador sem fechar a conexão nem a sala SFU.
+          spectatingRef.current = false;
+          setSpectating(false);
+          spectateRoomRef.current = null;
+          setSpectateRoomId(null);
+        }
         notify("Conectado na voz da sala! 🎙️");
       } catch {
         roomRef.current = null;
@@ -1814,7 +2007,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       }
       joinInFlightRef.current = false;
     },
-    [acquireMic, attachAnalyser, handleParticipantChange, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, syncPeers, teardownRoom],
+    [acquireMic, attachAnalyser, handleParticipantChange, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
   );
 
   // Heartbeat + signaling poll while connected
@@ -1840,7 +2033,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current });
         for (const sig of res.signals) {
           lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
-          void handleSignal(sig.fromPeer, sig.kind, sig.payload);
+          void handleSignal(roomId, sig.fromPeer, sig.kind, sig.payload);
         }
       } catch {
         /* next poll retries */
@@ -1865,6 +2058,28 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       window.clearInterval(speak);
     };
   }, [voiceRoomId, peerId, handleParticipantChange, handleSignal, maybeJoinLkWatch, syncPeers]);
+
+  // Poll de sinalização do modo espectador (sem voz): mantém a conexão
+  // P2P com quem transmite viva e recebe as respostas/ICE daquela sala.
+  // Só roda fora da voz — na voz, o poll da chamada já faz este papel.
+  useEffect(() => {
+    if (!spectating || voiceRoomId) return;
+    const roomId = spectateRoomId;
+    if (!roomId) return;
+    const iv = window.setInterval(async () => {
+      if (spectateRoomRef.current !== roomId) return;
+      try {
+        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current });
+        for (const sig of res.signals) {
+          lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
+          void handleSignal(roomId, sig.fromPeer, sig.kind, sig.payload);
+        }
+      } catch {
+        /* próximo poll tenta de novo */
+      }
+    }, 1200);
+    return () => window.clearInterval(iv);
+  }, [spectating, spectateRoomId, voiceRoomId, peerId, handleSignal]);
 
   // Leave cleanly when the page closes
   useEffect(() => {
@@ -1909,33 +2124,6 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         /* navegador não aceitou a troca ao vivo */
       });
     });
-  }, []);
-
-  const stopShareInternal = useCallback(() => {
-    // No SFU, isto despublica a tela (o SDK para a faixa de captura); a
-    // sala SFU continua aberta para assistir aos outros.
-    if (lkRef.current) void lkRef.current.stopShare();
-    if (screenStreamRef.current) {
-      screenStreamRef.current.getTracks().forEach((t) => t.stop());
-      screenStreamRef.current = null;
-    }
-    setLocalScreenStream(null);
-    pcsRef.current.forEach((entry) => {
-      if (entry.videoSender) {
-        try {
-          entry.pc.removeTrack(entry.videoSender);
-        } catch {
-          /* already closed */
-        }
-        entry.videoSender = null;
-      }
-    });
-    sharingRef.current = false;
-    setSharing(false);
-    setShareQuality(null);
-    shareTierRef.current = SHARE_START_TIER;
-    shareGoodStreakRef.current = 0;
-    shareStatsRef.current.clear();
   }, []);
 
   const toggleShare = useCallback(async () => {
@@ -2087,6 +2275,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     },
     join,
     leave,
+    spectating,
+    spectateRoomId,
+    watchScreen,
+    stopWatching,
     toggleMute,
     toggleDeafen,
     noiseReduction,
@@ -2331,8 +2523,8 @@ export function App() {
     [notify],
   );
 
-  const stateQuery = useQuery({ queryKey: ["state"], queryFn: () => api.getState({}), refetchInterval: 8000 });
-  const state = stateQuery.data;
+  // (stateQuery fica depois da sessão, mais abaixo: o estado precisa do
+  // token para marcar isSelf com a conta de quem está vendo.)
 
   // --- Session (real account login) ---
   // O servidor redireciona para /?token=<sessão> depois do login no Google
@@ -2398,6 +2590,11 @@ export function App() {
     }
   }, [sessionToken, sessionQuery.data]);
 
+  // Estado com o token da sessão: o servidor marca isSelf na linha de
+  // membro DA CONTA logada (sem token, vale o isSelf gravado, como antes).
+  const stateQuery = useQuery({ queryKey: ["state", sessionToken ?? null], queryFn: () => api.getState({ token: sessionToken ?? undefined }), refetchInterval: 8000 });
+  const state = stateQuery.data;
+
   const handleAuthed = useCallback(
     (token: string) => {
       try {
@@ -2437,6 +2634,14 @@ export function App() {
   const [pvTarget, setPvTarget] = useState<Member | null>(null);
   const [tradeTarget, setTradeTarget] = useState<Member | null>(null);
   const [stageExpanded, setStageExpanded] = useState(false);
+  // Palco minimizado: a tela vira um PiP flutuante no canto do chat, e o
+  // chat volta a ocupar a tela toda. Lembra? Não — é por sessão, volta ao
+  // palco normal ao trocar de sala.
+  const [stageMinimized, setStageMinimized] = useState(false);
+  const [stageFullscreen, setStageFullscreen] = useState(false);
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
+  const pipBoxRef = useRef<HTMLDivElement | null>(null);
+  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
   const [reactions, setReactions] = useState<{ id: number; emoji: string; left: number }[]>([]);
   const [chatText, setChatText] = useState("");
   const [chatError, setChatError] = useState("");
@@ -2456,6 +2661,20 @@ export function App() {
   const [replyTo, setReplyTo] = useState<{ id: number; senderName: string; text: string } | null>(null);
   const [reactPickerFor, setReactPickerFor] = useState<number | null>(null);
   const [pinnedOpen, setPinnedOpen] = useState(false);
+  // Cabeçalho enxuto (Task 3): busca e menu ficam atrás de botões — só o
+  // nome da sala e o estado da voz aparecem de cara.
+  const [chatSearchOpen, setChatSearchOpen] = useState(false);
+  const [chatMenuOpen, setChatMenuOpen] = useState(false);
+  // Lista de membros enxuta (Task 3): offline atrás de toggle. null = auto
+  // (aberto quando ninguém está na voz). O estado lembrado vale quando o
+  // usuário já escolheu.
+  const [offlineOpen, setOfflineOpen] = useState<boolean | null>(() => {
+    try { const v = localStorage.getItem("finfo_offline_open"); return v === null ? null : v === "1"; } catch { return null; }
+  });
+  useEffect(() => {
+    if (offlineOpen === null) return;
+    try { localStorage.setItem("finfo_offline_open", offlineOpen ? "1" : "0"); } catch { /* ignore */ }
+  }, [offlineOpen]);
   const [chatSearch, setChatSearch] = useState("");
   const [searchResults, setSearchResults] = useState<{ id: number; senderName: string; text: string; image: string | null; time: string; createdAt: string }[] | null>(null);
   const [highlightId, setHighlightId] = useState<number | null>(null);
@@ -2470,7 +2689,19 @@ export function App() {
   const [pvEditText, setPvEditText] = useState("");
   const [pvConfirmingDeleteId, setPvConfirmingDeleteId] = useState<number | null>(null);
   const [pvReactPickerFor, setPvReactPickerFor] = useState<number | null>(null);
-  const [dmListOpen, setDmListOpen] = useState(true);
+  const [dmListOpen, setDmListOpen] = useState(() => {
+    try { const v = localStorage.getItem("finfo_dm_open"); return v === null ? true : v === "1"; } catch { return true; }
+  });
+  // Seções da coluna esquerda recolhíveis, com o estado lembrado (Task 3).
+  const [roomsOpen, setRoomsOpen] = useState(() => {
+    try { const v = localStorage.getItem("finfo_rooms_open"); return v === null ? true : v === "1"; } catch { return true; }
+  });
+  const [friendsDmOpen, setFriendsDmOpen] = useState(() => {
+    try { const v = localStorage.getItem("finfo_friends_dm_open"); return v === null ? true : v === "1"; } catch { return true; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_rooms_open", roomsOpen ? "1" : "0"); } catch { /* ignore */ } }, [roomsOpen]);
+  useEffect(() => { try { localStorage.setItem("finfo_dm_open", dmListOpen ? "1" : "0"); } catch { /* ignore */ } }, [dmListOpen]);
+  useEffect(() => { try { localStorage.setItem("finfo_friends_dm_open", friendsDmOpen ? "1" : "0"); } catch { /* ignore */ } }, [friendsDmOpen]);
   const [pvSeen, setPvSeen] = useState<Record<string, number>>(() => {
     try {
       return (JSON.parse(localStorage.getItem("finfo_pv_seen") ?? "{}") ?? {}) as Record<string, number>;
@@ -2552,7 +2783,32 @@ export function App() {
   });
   const roomParticipants: Participant[] = inThisRoomVoice ? voice.participants : (presenceQuery.data?.participants ?? []);
   const remoteSharer = roomParticipants.find((p) => p.sharing && p.peerId !== voice.peerId);
-  const stageActive = voice.sharing || Boolean(voice.remoteScreen) || Boolean(remoteSharer);
+  const stageActive = voice.sharing || Boolean(voice.remoteScreen) || Boolean(remoteSharer) || voice.spectating;
+
+  // Sair da sala (trocar de sala/grupo ou ir para Amigos) encerra o modo
+  // espectador: a tela assistida pertence àquela sala.
+  const prevRoomIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (navMode !== "group") {
+      voice.stopWatching();
+      return;
+    }
+    if (prevRoomIdRef.current && prevRoomIdRef.current !== room?.id) voice.stopWatching();
+    prevRoomIdRef.current = room?.id;
+  }, [navMode, room?.id, voice.stopWatching]);
+
+  // Quem transmitia parou e não há mais tela: o espectador sai sozinho,
+  // sem deixar o palco preso no "Aguardando transmissão…".
+  useEffect(() => {
+    if (voice.spectating && !voice.remoteScreen && !remoteSharer) voice.stopWatching();
+  }, [voice.spectating, voice.remoteScreen, voice.stopWatching, remoteSharer]);
+
+  // Tela cheia do palco/PiP: acompanha o estado real (Esc sai sozinho).
+  useEffect(() => {
+    const onChange = () => setStageFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -2562,13 +2818,36 @@ export function App() {
     if (localVideoRef.current && voice.localScreenStream) {
       localVideoRef.current.srcObject = voice.localScreenStream;
     }
-  }, [voice.localScreenStream, stageActive]);
+  }, [voice.localScreenStream, stageActive, stageMinimized]);
 
   useEffect(() => {
     if (remoteVideoRef.current && voice.remoteScreen) {
       remoteVideoRef.current.srcObject = voice.remoteScreen.stream;
     }
-  }, [voice.remoteScreen, stageActive]);
+  }, [voice.remoteScreen, stageActive, stageMinimized]);
+
+  // O PiP usa o próprio <video>: o mesmo MediaStream pode alimentar os
+  // dois elementos — minimizado, o palco desmonta e o PiP assume.
+  useEffect(() => {
+    const el = pipVideoRef.current;
+    if (!el) return;
+    const stream = voice.sharing ? voice.localScreenStream : (voice.remoteScreen?.stream ?? null);
+    if (el.srcObject !== stream) el.srcObject = stream;
+  }, [voice.localScreenStream, voice.remoteScreen, voice.sharing, stageMinimized]);
+
+  // Tela cheia do palco ou do PiP (⛶): o container inteiro vai para
+  // fullscreen — cabeçalho e botões continuam visíveis. Esc sai nativo.
+  const toggleFullscreen = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    } else if (el.requestFullscreen) {
+      void el.requestFullscreen().catch(() => undefined);
+    } else {
+      const legacy = el as unknown as { webkitRequestFullscreen?: () => void };
+      legacy.webkitRequestFullscreen?.();
+    }
+  }, []);
 
   // Desktop keyboard: Esc closes dialogs, Ctrl+M mutes, Ctrl+Shift+S shares.
   useEffect(() => {
@@ -2641,7 +2920,7 @@ export function App() {
   });
 
   const createGroupMut = useMutation({
-    mutationFn: (args: { name: string; icon: string; tier: "standard" | "supreme" }) => api.createGroup(args),
+    mutationFn: (args: { name: string; icon: string; tier: "standard" | "supreme" }) => api.createGroup({ ...args, token: sessionToken ?? undefined }),
     onSuccess: (res) => {
       applyState(res.state);
       setActiveGroupId(res.groupId);
@@ -2654,7 +2933,7 @@ export function App() {
   });
 
   const joinInviteMut = useMutation({
-    mutationFn: (code: string) => api.joinByInvite({ code }),
+    mutationFn: (code: string) => api.joinByInvite({ code, token: sessionToken ?? undefined }),
     onSuccess: (res) => {
       applyState(res.state);
       setActiveGroupId(res.groupId);
@@ -3149,6 +3428,94 @@ export function App() {
   // Linha de conversa privada (Task 6): usada na coluna de Amigos e na
   // coluna do grupo — última mensagem + indicador de mensagem nova.
   const dmThreads = pvThreadsQuery.data?.threads ?? [];
+
+  // Lista de membros agrupada (Task 3): quem está na voz no topo, offline
+  // atrás de um toggle, agrupado pela primeira tag de cada membro.
+  const memberInVoice = (m: (typeof group.members)[number]) =>
+    roomParticipants.some((p) => p.displayName === m.name) || (m.isSelf && inThisRoomVoice);
+  const byName = (a: (typeof group.members)[number], b: (typeof group.members)[number]) => a.name.localeCompare(b.name);
+  const onlineMembers = [...group.members].sort(byName).filter((m) => memberInVoice(m));
+  const offlineMembers = [...group.members].sort(byName).filter((m) => !memberInVoice(m));
+  const offlineShown = offlineOpen ?? onlineMembers.length === 0;
+  const offlineGroups = (() => {
+    const keys: string[] = [];
+    const map = new Map<string, (typeof offlineMembers)[number][]>();
+    for (const m of offlineMembers) {
+      const key = group.tags.find((t) => m.tagIds.includes(t.id))?.name ?? "Sem cargo";
+      if (!map.has(key)) { map.set(key, []); keys.push(key); }
+      map.get(key)!.push(m);
+    }
+    keys.sort((a, b) => (a === "Sem cargo" ? 1 : b === "Sem cargo" ? -1 : 0));
+    return keys.map((k) => [k, map.get(k)!] as const);
+  })();
+  // Linha de membro enxuta: peão + nome + tags pequenas; ações (editar,
+  // tags, PV, trade) aparecem no hover/foco, não o tempo todo.
+  const renderMemberRow = (m: (typeof group.members)[number], inVoice: boolean) => {
+    const mMagic = m.isSelf ? profile.equippedMagic : m.magic;
+    return (
+      <div key={m.id} className="group px-2 py-1.5 rounded-lg hover:bg-white/5 flex items-center gap-2">
+        <span className={`w-2 h-2 rounded-full shrink-0 ${inVoice ? "bg-emerald-400" : "bg-zinc-600"}`} title={inVoice ? "Na voz agora" : "Offline"} />
+        {m.isSelf ? (
+          <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
+        ) : (
+          <span className="text-sm">{m.pawn}</span>
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            {m.isSelf ? (
+              <StyledName name={m.name} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="text-xs font-bold truncate" />
+            ) : (
+              <span className={`text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{m.name}</span>
+            )}
+            {inVoice && <span className="text-[10px] text-emerald-400 shrink-0" title="Na voz">🎙️</span>}
+          </div>
+          {m.isSelf && profile.statusText && <p className="text-[11px] text-[var(--dim)] italic truncate"><StyledStatus raw={profile.statusText} /></p>}
+          {m.tagIds.length > 0 && (
+            <div className="flex flex-wrap gap-1 mt-0.5">
+              {m.tagIds.map((tid) => {
+                const t = group.tags.find((x) => x.id === tid);
+                if (!t) return null;
+                return (
+                  <span key={tid} className={`text-[9px] px-1 py-px rounded border ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
+                    {t.name}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+          {m.isSelf && (
+            <button type="button" onClick={() => setModal("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
+              ✏️
+            </button>
+          )}
+          <button type="button" onClick={() => setModal("tags")} title="Gerenciar Tags" aria-label={`Gerenciar tags de ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
+            🏷️
+          </button>
+          {!m.isSelf && (
+            <>
+              <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
+                💬
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTradeTarget(m);
+                  setModal("trade");
+                }}
+                title="Trade Seguro"
+                aria-label={`Trade seguro com ${m.name}`}
+                className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10"
+              >
+                🤝
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
   const renderDmThread = (t: (typeof dmThreads)[number]) => {
     const unread = t.lastId > (pvSeen[t.peerId] ?? 0);
     return (
@@ -3445,10 +3812,17 @@ export function App() {
             )}
             {navMode === "group" && (
             <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Salas do grupo">
-              <div className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] flex items-center justify-between">
-                <span>Salas de texto</span>
+              <button
+                type="button"
+                onClick={() => setRoomsOpen((v) => !v)}
+                aria-expanded={roomsOpen}
+                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
+              >
+                <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Salas de texto</span>
                 <span>{group.rooms.length}</span>
-              </div>
+              </button>
+              {roomsOpen && (
+              <>
               <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
                 {group.rooms.map((r) => {
                   const rAllowed = canAccessRoom(group, r);
@@ -3472,24 +3846,11 @@ export function App() {
                   );
                 })}
               </div>
-              {inThisRoomVoice && roomParticipants.length > 0 && (
-                <div className="mt-2 px-1">
-                  <p className="px-2 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
-                    Na voz · {room.name}
-                  </p>
-                  {roomParticipants.map((p) => (
-                    <div key={p.peerId} className="flex items-center gap-2 px-2 py-1 text-xs text-[var(--dim)]">
-                      <span className="w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px]">{p.pawn}</span>
-                      <span className="truncate flex-1">{p.peerId === voice.peerId ? "Você" : p.displayName.split(" ")[0]}</span>
-                      {p.muted && <span className="text-[10px] text-rose-400">🔇</span>}
-                      {p.sharing && <span className="text-[10px] text-rose-300">🖥️</span>}
-                    </div>
-                  ))}
-                </div>
-              )}
-              <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className={`${btnPrimary} w-full mt-2`}>
-                + Nova sala
+              <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-2 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)]">
+                ＋ Nova sala
               </button>
+              </>
+              )}
             </section>
             )}
 
@@ -3521,16 +3882,23 @@ export function App() {
                     </button>
                   ))}
                 </div>
-                <div className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] flex items-center justify-between mt-2">
-                  <span>Conversas</span>
+                <button
+                  type="button"
+                  onClick={() => setFriendsDmOpen((v) => !v)}
+                  aria-expanded={friendsDmOpen}
+                  className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between mt-2"
+                >
+                  <span><span className="text-[9px] mr-1">{friendsDmOpen ? "▾" : "▸"}</span>Conversas</span>
                   <span>{dmThreads.length}</span>
-                </div>
+                </button>
+                {friendsDmOpen && (
                 <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
                   {dmThreads.length === 0 && (
                     <p className="text-[11px] text-[var(--muted)] px-2 py-1">Nenhuma conversa ainda. Adicione um amigo e toque em 💬 Conversar.</p>
                   )}
                   {dmThreads.map(renderDmThread)}
                 </div>
+                )}
               </section>
             )}
 
@@ -3599,15 +3967,28 @@ export function App() {
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => void voice.join(room.id)}
-                  disabled={voice.joining}
-                  title="Entrar na voz desta sala"
-                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs disabled:opacity-50"
-                >
-                  🎙️ Entrar
-                </button>
+                <>
+                  {voice.spectating && (
+                    <button
+                      type="button"
+                      onClick={() => voice.stopWatching()}
+                      title="Você está assistindo à tela desta sala sem entrar na voz — clique para parar"
+                      aria-label="Parar de assistir à tela"
+                      className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 text-xs shrink-0"
+                    >
+                      👁️ Assistindo
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void voice.join(room.id)}
+                    disabled={voice.joining}
+                    title="Entrar na voz desta sala"
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs disabled:opacity-50"
+                  >
+                    🎙️ Entrar
+                  </button>
+                </>
               )}
             </div>
 
@@ -3671,46 +4052,87 @@ export function App() {
               onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [] })}
             />
           ) : (
-          <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0" aria-label="Sala ativa">
-            <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] space-y-3 shrink-0">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <span className="text-base">{room.restricted ? (allowed ? "🔓" : "🔒") : "💬"}</span>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h2 className="font-bold text-base">{room.name}</h2>
-                      <button
-                        type="button"
-                        onClick={() => { setEditingRoomId(room.id); setModal("room"); }}
-                        className="text-xs px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[var(--dim)] border border-[var(--border)]"
-                      >
-                        ✎ Editar Sala
-                      </button>
-                    </div>
-                    <p className="text-xs text-[var(--dim)]">Chat de texto e canal de voz vinculados em tempo real</p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-1">
-                  {room.restricted && room.allowedTagIds.length > 0 ? (
-                    room.allowedTagIds.map((tid) => {
-                      const t = group.tags.find((x) => x.id === tid);
-                      if (!t) return null;
-                      return (
-                        <span key={tid} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
-                          Tag: {t.name}
-                        </span>
-                      );
-                    })
-                  ) : (
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/5 text-[var(--dim)] border border-[var(--border)]">Acesso Livre no Grupo</span>
-                  )}
+          <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
+            {/* Cabeçalho enxuto: nome da sala + estado da voz. Busca, fixadas
+                e o resto vivem em botões de ícone / menu "···". */}
+            <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] space-y-2.5 shrink-0 relative">
+              <div className="flex items-center gap-2">
+                <span className="text-base shrink-0">{room.restricted ? (allowed ? "🔓" : "🔒") : "💬"}</span>
+                <h2 className="font-bold text-base truncate">{room.name}</h2>
+                {inThisRoomVoice ? (
+                  <span className="flex items-center gap-1 text-[11px] text-emerald-400 font-semibold shrink-0">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" /> Na voz
+                  </span>
+                ) : roomParticipants.length > 0 ? (
+                  <span className="text-[11px] text-[var(--dim)] shrink-0">🎙️ {roomParticipants.length} na voz</span>
+                ) : null}
+                <div className="ml-auto flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setChatSearchOpen((v) => !v)}
+                    aria-expanded={chatSearchOpen}
+                    title="Buscar no chat"
+                    aria-label="Buscar no chat"
+                    className={`px-2 py-1.5 rounded-lg border text-xs ${chatSearchOpen ? "bg-sky-500/20 text-sky-200 border-sky-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                  >
+                    🔍
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPinnedOpen((v) => !v)}
+                    aria-expanded={pinnedOpen}
+                    title="Ver mensagens fixadas da sala"
+                    aria-label="Ver mensagens fixadas da sala"
+                    className={`px-2 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-amber-500/20 text-amber-200 border-amber-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                  >
+                    📌{(pinnedQuery.data?.messages.length ?? 0) > 0 ? <span className="ml-0.5 font-bold">{pinnedQuery.data?.messages.length}</span> : ""}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChatMenuOpen((v) => !v)}
+                    aria-expanded={chatMenuOpen}
+                    title="Opções da sala"
+                    aria-label="Opções da sala"
+                    className={`px-2 py-1.5 rounded-lg border text-xs ${chatMenuOpen ? "bg-white/10 border-[var(--border-strong)]" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                  >
+                    ···
+                  </button>
                 </div>
               </div>
+              {chatMenuOpen && (
+                <>
+                  <button type="button" aria-label="Fechar menu da sala" onClick={() => setChatMenuOpen(false)} className="fixed inset-0 z-40 cursor-default" tabIndex={-1} />
+                  <div className="absolute right-3 top-11 z-50 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] shadow-2xl p-1.5">
+                    <button
+                      type="button"
+                      onClick={() => { setChatMenuOpen(false); setEditingRoomId(room.id); setModal("room"); }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5"
+                    >
+                      ✎ Editar sala
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setChatMenuOpen(false); setChatSearchOpen(true); }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5"
+                    >
+                      🔍 Buscar no chat
+                    </button>
+                    <div className="border-t border-[var(--border)] my-1" />
+                    <p className="px-2.5 py-1.5 text-[11px] text-[var(--dim)] leading-relaxed">
+                      {room.restricted && room.allowedTagIds.length > 0
+                        ? `🔒 Sala restrita — Tags: ${room.allowedTagIds.map((tid) => group.tags.find((t) => t.id === tid)?.name ?? tid).join(", ")}`
+                        : "🔓 Acesso livre no grupo"}
+                    </p>
+                  </div>
+                </>
+              )}
+              {chatSearchOpen && (
               <div className="flex items-center gap-2 flex-wrap">
                 <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
                   <span aria-hidden="true">🔍</span>
                   <input
                     value={chatSearch}
+                    autoFocus
                     onChange={(e) => {
                       setChatSearch(e.target.value);
                       setSearchResults(null);
@@ -3731,16 +4153,8 @@ export function App() {
                     </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setPinnedOpen((v) => !v)}
-                  aria-expanded={pinnedOpen}
-                  title="Ver mensagens fixadas da sala"
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-amber-500/20 text-amber-200 border-amber-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
-                >
-                  📌 Fixadas{(pinnedQuery.data?.messages.length ?? 0) > 0 ? ` (${pinnedQuery.data?.messages.length})` : ""}
-                </button>
               </div>
+              )}
               {searchResults && (
                 <div className="rounded-lg border border-[var(--border)] bg-black/40 max-h-48 overflow-y-auto custom-scroll" aria-label="Resultados da busca">
                   {searchResults.length === 0 ? (
@@ -3769,10 +4183,7 @@ export function App() {
               {allowed && (
                 <div className="rounded-xl p-2.5 border border-[var(--border)] bg-black/40 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400 shrink-0">
-                      <span className={`w-2 h-2 rounded-full ${inThisRoomVoice ? "bg-emerald-400 animate-pulse" : "bg-zinc-500"}`} />
-                      <span>Voz da Sala:</span>
-                    </div>
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${inThisRoomVoice ? "bg-emerald-400 animate-pulse" : "bg-zinc-500"}`} title={inThisRoomVoice ? "Você está na voz desta sala" : "Voz desta sala"} />
                     <div className="flex items-center gap-2 flex-wrap">
                       {roomParticipants.length === 0 ? (
                         <span className="text-xs text-[var(--muted)]">Ninguém na chamada ainda</span>
@@ -3856,19 +4267,20 @@ export function App() {
                         <button
                           type="button"
                           onClick={voice.toggleNoiseReduction}
-                          title="Redução de ruído do microfone: corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica."
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                          title={`Redução de ruído do microfone: ${voice.noiseReduction ? "ligada" : "desligada"} — corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica.`}
+                          aria-label="Redução de ruído do microfone"
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
-                          🎧 {voice.noiseReduction ? "Ruído: Ligado" : "Ruído: Desligado"}
+                          🎧
                         </button>
                         <button
                           type="button"
                           onClick={() => void voice.join(room.id)}
                           disabled={voice.joining}
-                          title="O navegador vai pedir permissão para usar o microfone"
+                          title="Entrar na voz desta sala — o navegador vai pedir permissão para usar o microfone"
                           className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
                         >
-                          {voice.joining ? "🎙️ Solicitando microfone…" : "🎙️ Entrar na Voz desta Sala"}
+                          {voice.joining ? "🎙️ Entrando…" : "🎙️ Entrar"}
                         </button>
                       </>
                     ) : (
@@ -3876,45 +4288,50 @@ export function App() {
                         <button
                           type="button"
                           onClick={voice.toggleMute}
-                          title="Silenciar microfone (Ctrl+M)"
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.muted ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                          title={voice.muted ? "Microfone mutado — clique para ativar (Ctrl+M)" : "Silenciar microfone (Ctrl+M)"}
+                          aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"}
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.muted ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
-                          {voice.muted ? "🔇 Mutado" : "🎙️ Mic Ativo"}
+                          {voice.muted ? "🔇" : "🎙️"}
                         </button>
                         <button
                           type="button"
                           onClick={voice.toggleNoiseReduction}
-                          title="Redução de ruído do microfone: corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica."
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                          title={`Redução de ruído do microfone: ${voice.noiseReduction ? "ligada" : "desligada"} — corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica.`}
+                          aria-label="Redução de ruído do microfone"
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
-                          🎧 {voice.noiseReduction ? "Ruído: Ligado" : "Ruído: Desligado"}
+                          🎧
                         </button>
                         <button
                           type="button"
                           onClick={voice.toggleDeafen}
-                          title="Ensurdecer (não ouvir ninguém)"
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.deafened ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                          title={voice.deafened ? "Ensurdecido — clique para voltar a ouvir" : "Ensurdecer (não ouvir ninguém)"}
+                          aria-label={voice.deafened ? "Voltar a ouvir" : "Ensurdecer"}
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.deafened ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
-                          {voice.deafened ? "🔕 Ensurdecido" : "🔊 Ouvir"}
+                          {voice.deafened ? "🔕" : "🔊"}
                         </button>
                         <button
                           type="button"
                           onClick={voice.toggleVoiceSounds}
-                          title="Sons de entrada/saída da voz (estilo Divine ao entrar, estilo Chaos ao sair). Não toca quando ensurdecido."
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.voiceSounds ? "bg-violet-500/20 text-violet-300 border-violet-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                          title={`Sons de entrada/saída da voz: ${voice.voiceSounds ? "ligados" : "desligados"} (estilo Divine ao entrar, estilo Chaos ao sair). Não toca quando ensurdecido.`}
+                          aria-label="Sons de entrada e saída da voz"
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.voiceSounds ? "bg-violet-500/20 text-violet-300 border-violet-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
-                          🔔 {voice.voiceSounds ? "Sons: Ligados" : "Sons: Desligados"}
+                          🔔
                         </button>
                         <button
                           type="button"
                           onClick={() => void voice.toggleShare()}
-                          title="Transmitir tela (Ctrl+Shift+S) — qualidade adaptativa e leve"
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-sky-500/20 text-sky-300 border-sky-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                          title={voice.sharing ? `Transmitindo tela${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela (Ctrl+Shift+S) — qualidade adaptativa e leve"}
+                          aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela"}
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-sky-500/20 text-sky-300 border-sky-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
-                          🖥️ {voice.sharing ? `Transmitindo ${voice.shareQuality ? `· ${voice.shareQuality.tier}` : ""}` : "Transmitir Tela"}
+                          🖥️
                         </button>
-                        <button type="button" onClick={() => void voice.leave()} className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
-                          Sair da Voz
+                        <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+                          🚪
                         </button>
                       </>
                     )}
@@ -3981,9 +4398,11 @@ export function App() {
               )}
             </div>
 
-            {/* Screen share stage */}
-            {stageActive && allowed && (
-              <div className="border-b border-[var(--border)] bg-zinc-950 shrink-0">
+            {/* Screen share stage — compacto por padrão (300px): o chat
+                continua usável embaixo. Minimizar docka a tela num PiP
+                flutuante; ⛶ abre em tela cheia. */}
+            {stageActive && allowed && !stageMinimized && (
+              <div ref={stageBoxRef} className="border-b border-[var(--border)] bg-zinc-950 shrink-0">
                 <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--surface-2)]/80">
                   <div className="flex items-center gap-2 text-xs min-w-0">
                     <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
@@ -3994,34 +4413,56 @@ export function App() {
                           ? `${remoteSharer.displayName} está transmitindo em "${room.name}"`
                           : `Transmissão de tela em "${room.name}"`}
                     </span>
-                    <span className="px-2 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)] shrink-0" title="A qualidade se ajusta sozinha à conexão: resolução, FPS e bitrate sobem ou descem conforme RTT, perda de pacotes e banda disponível">
-                      ⚡ Adaptativo{voice.sharing && voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""}
+                    <span className="px-2 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)] shrink-0" title={`A qualidade se ajusta sozinha à conexão: resolução, FPS e bitrate sobem ou descem conforme RTT, perda de pacotes e banda disponível${voice.sharing && voice.shareQuality ? ` — agora: ${voice.shareQuality.tier}${voice.shareQuality.rttMs ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""}`}>
+                      ⚡ Adaptativo
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0">
                     <button type="button" onClick={() => triggerReaction("🔥")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Reagir com fogo">🔥</button>
                     <button type="button" onClick={() => triggerReaction("💎")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Reagir com gema">💎</button>
                     <button type="button" onClick={() => triggerReaction("👏")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Reagir com palmas">👏</button>
-                    <button type="button" onClick={() => setStageExpanded((v) => !v)} className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" aria-label="Ampliar ou reduzir o palco">
-                      {stageExpanded ? "⤡ Reduzir" : "⤢ Ampliar"}
+                    <button type="button" onClick={() => setStageMinimized(true)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Minimizar: a tela vira um mini-player flutuante e o chat fica livre" aria-label="Minimizar transmissão">
+                      ➖
+                    </button>
+                    <button type="button" onClick={() => toggleFullscreen(stageBoxRef.current)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia (o vídeo também abre com duplo clique)"} aria-label="Tela cheia">
+                      ⛶
+                    </button>
+                    <button type="button" onClick={() => setStageExpanded((v) => !v)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageExpanded ? "Reduzir o palco" : "Ampliar o palco"} aria-label="Ampliar ou reduzir o palco">
+                      {stageExpanded ? "⤡" : "⤢"}
                     </button>
                     {voice.sharing && (
-                      <button type="button" onClick={() => void voice.toggleShare()} className="px-2.5 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-medium">
+                      <button type="button" onClick={() => void voice.toggleShare()} title="Encerrar sua transmissão de tela" className="px-2 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-medium">
                         Encerrar Tela
                       </button>
                     )}
                   </div>
                 </div>
-                <div className={`relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[380px]"}`}>
+                <div className={`relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[300px]"}`}>
                   {voice.sharing ? (
-                    <video ref={localVideoRef} autoPlay playsInline muted className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
+                    <video ref={localVideoRef} autoPlay playsInline muted onDoubleClick={() => toggleFullscreen(stageBoxRef.current)} className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
                   ) : voice.remoteScreen ? (
-                    <video ref={remoteVideoRef} autoPlay playsInline className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
+                    <video ref={remoteVideoRef} autoPlay playsInline onDoubleClick={() => toggleFullscreen(stageBoxRef.current)} className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
                   ) : (
                     <div className="flex flex-col items-center justify-center p-6 text-center">
                       <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-2xl mb-2">🖥️</div>
                       <p className="text-sm font-semibold">{remoteSharer?.displayName ?? "Um membro"} iniciou uma transmissão</p>
-                      <p className="text-xs text-[var(--dim)] mt-1">Entre na voz desta sala para assistir à tela compartilhada.</p>
+                      {voice.spectating ? (
+                        <>
+                          <p className="text-xs text-[var(--dim)] mt-1">Conectando à transmissão…</p>
+                          <button type="button" onClick={() => voice.stopWatching()} className="mt-3 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-medium">
+                            Parar de assistir
+                          </button>
+                        </>
+                      ) : remoteSharer && !voice.voiceRoomId ? (
+                        <>
+                          <p className="text-xs text-[var(--dim)] mt-1">Assista sem entrar na voz.</p>
+                          <button type="button" onClick={() => void voice.watchScreen(room.id)} className="mt-3 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold">
+                            ▶ Assistir à tela
+                          </button>
+                        </>
+                      ) : (
+                        <p className="text-xs text-[var(--dim)] mt-1">Entre na voz desta sala para assistir à tela compartilhada.</p>
+                      )}
                     </div>
                   )}
                   <div className="pointer-events-none absolute inset-0 overflow-hidden">
@@ -4032,6 +4473,58 @@ export function App() {
                     ))}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* PiP da tela (palco minimizado): mini-player flutuante no
+                canto do chat — a conversa continua usável enquanto assiste.
+                Fechar para de assistir; ⤢ volta ao palco; ⛶ tela cheia. */}
+            {stageActive && allowed && stageMinimized && (
+              <div ref={pipBoxRef} className="absolute bottom-20 right-4 z-30 w-[320px] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl">
+                <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs">
+                  <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
+                  <span className="font-semibold truncate flex-1">
+                    {voice.sharing ? "Você está transmitindo" : remoteSharer ? `${remoteSharer.displayName} está transmitindo` : "Transmissão de tela"}
+                  </span>
+                  <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
+                    ⛶
+                  </button>
+                  <button type="button" onClick={() => setStageMinimized(false)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Voltar ao palco" aria-label="Voltar ao palco">
+                    ⤢
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStageMinimized(false);
+                      if (voice.spectating) voice.stopWatching();
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                    title="Fechar (para de assistir)"
+                    aria-label="Fechar mini-player"
+                  >
+                    ✕
+                  </button>
+                </div>
+                {voice.sharing || voice.remoteScreen ? (
+                  <video
+                    ref={pipVideoRef}
+                    autoPlay
+                    playsInline
+                    muted={voice.sharing}
+                    onDoubleClick={() => toggleFullscreen(pipBoxRef.current)}
+                    className="w-full aspect-video bg-black object-contain"
+                    aria-label="Transmissão de tela minimizada"
+                  />
+                ) : (
+                  <div className="aspect-video bg-black flex flex-col items-center justify-center p-3 text-center">
+                    <p className="text-xs font-semibold">{voice.spectating ? "Conectando à transmissão…" : "Aguardando transmissão…"}</p>
+                    {voice.spectating && (
+                      <button type="button" onClick={() => voice.stopWatching()} className="mt-2 px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-[var(--border)] text-[11px]">
+                        Parar de assistir
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -4116,7 +4609,7 @@ export function App() {
                           className={`group flex items-start gap-2.5 rounded-lg px-1.5 py-0.5 hover:bg-white/[0.03] ${highlightId === msg.id ? "bg-amber-500/15 ring-1 ring-amber-500/40" : ""} ${mentionsMe ? "bg-amber-500/10 border-l-2 border-amber-400/60" : ""}`}
                         >
                           {!grouped ? (
-                            msg.senderId === "me" ? (
+                            isOwn ? (
                               <PawnBadge pawn={msg.pawn} nickCode={msg.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
                             ) : (
                               <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-sm shrink-0 mt-0.5">
@@ -4129,7 +4622,7 @@ export function App() {
                           <div className="min-w-0 flex-1">
                             {!grouped && (
                               <div className="flex items-center gap-2 flex-wrap">
-                                {msg.senderId === "me" ? (
+                                {isOwn ? (
                                   <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-xs font-bold" />
                                 ) : (
                                   <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
@@ -4610,93 +5103,40 @@ export function App() {
           </section>
           )}
 
-          {/* --- Right rail: members --- */}
+          {/* --- Right rail: members (enxuta: na voz no topo, offline atrás
+              de toggle e agrupado por tag; ações só no hover/foco) --- */}
           {!stageExpanded && navMode === "group" && (
-            <aside className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 flex flex-col min-h-0" aria-label="Membros do grupo">
-              <div className="flex items-center justify-between shrink-0">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros & Tags ({group.members.length})</h3>
+            <aside className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-3 flex flex-col min-h-0" aria-label="Membros do grupo">
+              <div className="flex items-center justify-between shrink-0 px-1">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros ({group.members.length})</h3>
               </div>
-              <p className="text-[11px] text-[var(--muted)] mt-1 shrink-0">● verde = na voz agora. Passe o mouse para Tags, PV ou Trade.</p>
-              <div className="space-y-2 overflow-y-auto custom-scroll pr-1 mt-3 min-h-0">
-                {[...group.members]
-                  .sort(
-                    (a, b) =>
-                      Number(roomParticipants.some((p) => p.displayName === b.name) || (b.isSelf && inThisRoomVoice)) -
-                      Number(roomParticipants.some((p) => p.displayName === a.name) || (a.isSelf && inThisRoomVoice)),
-                  )
-                  .map((m) => {
-                  const mMagic = m.isSelf ? profile.equippedMagic : m.magic;
-                  const inVoice = roomParticipants.some((p) => p.displayName === m.name) || (m.isSelf && inThisRoomVoice);
-                  return (
-                    <div key={m.id} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          {inVoice ? (
-                            <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" title="Online — na voz agora" />
-                          ) : (
-                            <span className="w-2 h-2 rounded-full bg-zinc-600 shrink-0" title="Offline" />
-                          )}
-                          {m.isSelf ? (
-                            <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
-                          ) : (
-                            <span className="text-sm">{m.pawn}</span>
-                          )}
-                          {m.isSelf ? (
-                            <StyledName name={m.name} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="text-xs font-bold truncate" />
-                          ) : (
-                            <span className={`text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{m.name}</span>
-                          )}
-                          {inVoice && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">🎙️ Voz</span>}
+              <div className="space-y-0.5 overflow-y-auto custom-scroll pr-1 mt-2 min-h-0">
+                {onlineMembers.length > 0 && (
+                  <>
+                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">Na voz · {onlineMembers.length}</p>
+                    {onlineMembers.map((m) => renderMemberRow(m, true))}
+                  </>
+                )}
+                {offlineMembers.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setOfflineOpen((v) => !(v ?? onlineMembers.length === 0))}
+                      aria-expanded={offlineShown}
+                      className="w-full flex items-center justify-between px-2 pt-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white"
+                    >
+                      <span>Offline · {offlineMembers.length}</span>
+                      <span>{offlineShown ? "▾" : "▸"}</span>
+                    </button>
+                    {offlineShown &&
+                      offlineGroups.map(([tagName, ms]) => (
+                        <div key={tagName}>
+                          <p className="px-2 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">{tagName}</p>
+                          {ms.map((m) => renderMemberRow(m, false))}
                         </div>
-                        {m.isSelf && profile.statusText && <p className="text-[11px] text-[var(--dim)] italic truncate mt-0.5"><StyledStatus raw={profile.statusText} /></p>}
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {m.tagIds.length === 0 ? (
-                            <span className="text-[10px] text-[var(--muted)]">Sem tags</span>
-                          ) : (
-                            m.tagIds.map((tid) => {
-                              const t = group.tags.find((x) => x.id === tid);
-                              if (!t) return null;
-                              return (
-                                <span key={tid} className={`text-[10px] px-1.5 py-0.5 rounded border ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
-                                  {t.name}
-                                </span>
-                              );
-                            })
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {m.isSelf && (
-                          <button type="button" onClick={() => setModal("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
-                            ✏️
-                          </button>
-                        )}
-                        <button type="button" onClick={() => setModal("tags")} title="Gerenciar Tags" aria-label={`Gerenciar tags de ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
-                          🏷️
-                        </button>
-                        {!m.isSelf && (
-                          <>
-                            <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10">
-                              💬
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTradeTarget(m);
-                                setModal("trade");
-                              }}
-                              title="Trade Seguro"
-                              aria-label={`Trade seguro com ${m.name}`}
-                              className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-[11px] hover:bg-white/10"
-                            >
-                              🤝
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+                      ))}
+                  </>
+                )}
               </div>
             </aside>
           )}
@@ -5426,21 +5866,10 @@ function NickStudio({
     <section className="relative overflow-hidden bg-[var(--surface)] border border-amber-500/25 rounded-2xl" aria-label="Estúdio de Nick estilo xat">
       <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-rose-500 via-amber-400 to-sky-500" aria-hidden="true" />
       <div className="p-5 space-y-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="text-xl font-bold">🎨 Estúdio de Nick <span className="text-sm font-semibold text-amber-300">estilo xat</span></h2>
-            <p className="text-sm text-[var(--dim)] mt-1 max-w-2xl">
-              No xat, a combinação vai <strong className="text-zinc-100">dentro do seu nome</strong> e aparece em toda conversa: brilho, cor, gradiente em onda, bandeira, gema, chapéu no peão e status.
-              Monte a sua aqui, veja a prévia ao vivo e salve — vale no chat, na lista de membros da direita e no PV.
-              <span className="block mt-1">Correção do xat: o Nameglow <strong className="text-zinc-100">não tem smilie de chat</strong> — o efeito de verdade é o código (glow) dentro do nome, não uma carinha na mensagem.</span>
-            </p>
-          </div>
-          {savedNickCode ? (
-            <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">✓ Nick personalizado ativo</span>
-          ) : (
-            <span className="text-[11px] px-2.5 py-1 rounded-full bg-white/5 text-[var(--dim)] border border-[var(--border)] font-bold">Você ainda não salvou um nick</span>
-          )}
-        </div>
+        <p className="text-xs text-[var(--dim)] leading-relaxed">
+          No xat, a combinação vai <strong className="text-zinc-100">dentro do seu nome</strong> e aparece em toda conversa: brilho, cor, gradiente em onda, bandeira, gema, chapéu no peão e status.
+          Correção do xat: o Nameglow <strong className="text-zinc-100">não tem smilie de chat</strong> — o efeito de verdade é o código (glow) dentro do nome.
+        </p>
 
         {/* Live preview: simula a sua linha no chat e na lista de membros */}
         <div className="grid md:grid-cols-2 gap-3">
@@ -5794,6 +6223,17 @@ function PowersStore({
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("Todas");
   const [onlyOwned, setOnlyOwned] = useState(false);
+  // Painéis pesados começam recolhidos (Task 3): um toggle abre cada um.
+  // O estado é lembrado; o conteúdo fica montado (hidden) para não perder
+  // o rascunho ao recolher.
+  const [nickOpen, setNickOpen] = useState(() => {
+    try { return localStorage.getItem("finfo_nick_open") === "1"; } catch { return false; }
+  });
+  const [labOpen, setLabOpen] = useState(() => {
+    try { return localStorage.getItem("finfo_lab_open") === "1"; } catch { return false; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_nick_open", nickOpen ? "1" : "0"); } catch { /* ignore */ } }, [nickOpen]);
+  useEffect(() => { try { localStorage.setItem("finfo_lab_open", labOpen ? "1" : "0"); } catch { /* ignore */ } }, [labOpen]);
 
   // Hat builder
   const [hatBase, setHatBase] = useState("r");
@@ -5857,6 +6297,25 @@ function PowersStore({
   return (
     <main className="flex-1 overflow-y-auto custom-scroll p-4 min-h-0">
       <div className="max-w-6xl mx-auto space-y-4">
+        <section className="bg-[var(--surface)] border border-amber-500/25 rounded-2xl overflow-hidden" aria-label="Estúdio de Nick estilo xat">
+          <button
+            type="button"
+            onClick={() => setNickOpen((v) => !v)}
+            aria-expanded={nickOpen}
+            className="w-full flex items-center justify-between gap-3 px-5 py-4 text-left hover:bg-white/[0.03]"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <span className="text-base">🎨</span>
+              <span className="font-bold truncate">Estúdio de Nick <span className="text-sm font-semibold text-amber-300">estilo xat</span></span>
+              {nickStudio.savedNickCode ? (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold shrink-0">✓ ativo</span>
+              ) : (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/5 text-[var(--dim)] border border-[var(--border)] font-bold shrink-0">sem nick salvo</span>
+              )}
+            </span>
+            <span className="text-[var(--dim)] text-xs shrink-0">{nickOpen ? "▾ Recolher" : "▸ Abrir"}</span>
+          </button>
+          <div className={nickOpen ? "" : "hidden"}>
         <NickStudio
           displayName={nickStudio.displayName}
           pawn={nickStudio.pawn}
@@ -5871,6 +6330,8 @@ function PowersStore({
           saving={nickStudio.saving}
           notify={notify}
         />
+          </div>
+        </section>
         <div className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-xl font-bold">Loja de Powers FinFo</h2>
@@ -5984,12 +6445,21 @@ function PowersStore({
           })}
         </section>
 
-        {/* ===== Combination lab ===== */}
-        <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 space-y-5" aria-label="Laboratório de combinações de powers">
-          <div>
-            <h3 className="font-bold text-base">🧪 Laboratório de Combinações</h3>
-            <p className="text-xs text-[var(--dim)] mt-1">Monte os códigos do mesmo jeito que no xat e copie para usar no seu nome ou nas mensagens. O laboratório avisa quais powers da combinação você já tem.</p>
-          </div>
+        {/* ===== Combination lab — começa recolhido (Task 3) ===== */}
+        <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden" aria-label="Laboratório de combinações de powers">
+          <button
+            type="button"
+            onClick={() => setLabOpen((v) => !v)}
+            aria-expanded={labOpen}
+            className="w-full flex items-center justify-between gap-3 px-5 py-4 text-left hover:bg-white/[0.03]"
+          >
+            <span className="min-w-0">
+              <span className="font-bold text-base block">🧪 Laboratório de Combinações</span>
+              <span className="text-xs text-[var(--dim)] block mt-0.5">Monte os códigos como no xat e copie para o nome ou as mensagens.</span>
+            </span>
+            <span className="text-[var(--dim)] text-xs shrink-0">{labOpen ? "▾ Recolher" : "▸ Abrir"}</span>
+          </button>
+          <div className={`px-5 pb-5 space-y-5 ${labOpen ? "" : "hidden"}`}>
 
           <div className="grid grid-cols-2 gap-4">
             {/* Hat builder */}
@@ -6199,6 +6669,7 @@ function PowersStore({
               </div>
               <p className="text-[11px] text-[var(--muted)]">1 unidade = animação 1 · 2 = animação 2 · 4 = animação 3 · 8 = animação 4 (todas). No chat: <code className="mono">$blastban=3</code> escolhe a animação e <code className="mono">$blast=off</code> desativa os Blasts para você.</p>
             </div>
+          </div>
           </div>
         </section>
 
