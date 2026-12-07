@@ -6,7 +6,7 @@
 - **Causa:** `flex items-center justify-between` com os 3 botões (`shrink-0`) tomando ~150px dos ~240px da coluna, sobrando ~70px para rótulo + código.
 - **Correção:** `client/src/App.tsx` — caixa reestruturada em pilha vertical: rótulo numa linha, código inteiro numa linha (`break-all`, sem `truncate`), botões numa linha abaixo com `flex-wrap`.
 - **Verificação local:** `bun run typecheck` limpo; `bun run build` ok.
-- **Pendente:** subir ao GitHub, republicar na RTCloud (lembrar: o commit apaga o comando de início — regravar depois) e conferir o painel ao vivo com print.
+- **Verificado ao vivo em 13:00:** subido ao GitHub (App.tsx 576e17a, TEST-REPORT eca8f51), republicado na RTCloud — o commit apagou o comando de início de novo, como previsto, e foi regravado depois; app Online sob Bun e o site renderiza a tela principal com a caixa de convite e os botões Copiar/Link.
 
 ## Correção 2026-12-07 12:36 — Link de convite abria página preta
 
