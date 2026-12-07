@@ -1,5 +1,14 @@
 # TEST-REPORT — FinFo standalone
 
+## Correção 2026-12-07 12:36 — Link de convite abria página preta
+
+- **Bug:** `https://finfo.rtsystems.app/invite/FNF-...` abria página totalmente preta (título carregava, app não renderizava). Reproduzido ao vivo no Chrome do usuário com o link do grupo "tetste" (FNF-AZ83-91).
+- **Causa:** `client/dist/index.html` referenciava os assets com caminho relativo (`./assets/index-....js/css`). Na raiz funciona; em `/invite/...` o navegador resolve para `/invite/assets/...` (404) e o JS nem carrega. O mesmo valia para os sons de voz no JS (`./assets/divine-drop....mp3`).
+- **Correção:** `client/build.mjs` — prefixo dos assets virou absoluto (`/assets/...`, nas formas nua e já prefixada, para TODOS os arquivos emitidos, não só kind "asset", senão o `<script>` do index.html ficava relativo) e o build agora limpa `client/dist` antes (sem chunks velhos).
+- **Verificação local:** `bun run typecheck` limpo; `bun run build` com `index.html` em `/assets/...` e zero ocorrências de `./assets/` no dist; servidor temporário: `GET /invite/FNF-TEST` 200 com `src="/assets/..."`, entry JS 200, `/` 200.
+- **Bateria da API — 380/380 PASSOU** (`test-api.sh` contra servidor temporário novo em 127.0.0.1:3123, banco limpo; a primeira tentativa sem servidor no ar deu 19/381 e foi descartada como inválida — o script não sobe o servidor sozinho).
+- **Pendente:** subir `client/build.mjs` ao GitHub, republicar na RTCloud e retestar o link ao vivo.
+
 ## Atualização 2026-12-07 — Plataforma de desenvolvedores + Electron
 
 Data: 2026-12-07 (manhã, America/Sao_Paulo). Nada commitado, publicado ou
