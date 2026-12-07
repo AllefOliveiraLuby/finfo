@@ -854,6 +854,8 @@ type VoiceApi = {
   leave: () => Promise<void>;
   toggleMute: () => void;
   toggleDeafen: () => void;
+  noiseReduction: boolean;
+  toggleNoiseReduction: () => void;
   toggleShare: () => Promise<void>;
   registerAudioHost: (el: HTMLDivElement | null) => void;
 };
@@ -896,6 +898,17 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
+  // Redução de ruído do microfone (noiseSuppression do navegador): ligada
+  // por padrão e lembrada entre sessões. Desligar ajuda quando a voz fica
+  // cortada ou robótica em microfones fracos.
+  const [noiseReduction, setNoiseReduction] = useState(() => {
+    try {
+      return localStorage.getItem("tracfe_noise_reduction") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const noiseReductionRef = useRef(noiseReduction);
   const [sharing, setSharing] = useState(false);
   const [speaking, setSpeaking] = useState<Set<string>>(new Set());
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
@@ -1341,7 +1354,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     }
     const processed: MediaTrackConstraints = {
       echoCancellation: true,
-      noiseSuppression: true,
+      noiseSuppression: noiseReductionRef.current,
       autoGainControl: true,
     };
     const attempts: MediaStreamConstraints[] = [];
@@ -1528,6 +1541,25 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     setDeafened(next);
   }, []);
 
+  const toggleNoiseReduction = useCallback(() => {
+    const next = !noiseReductionRef.current;
+    noiseReductionRef.current = next;
+    setNoiseReduction(next);
+    try {
+      localStorage.setItem("tracfe_noise_reduction", next ? "1" : "0");
+    } catch {
+      /* best-effort */
+    }
+    // Aplica na captura que já está no ar, sem precisar sair e entrar
+    // na voz de novo. Alguns navegadores não aceitam trocar em tempo
+    // real — nesse caso vale na próxima entrada na voz.
+    localStreamRef.current?.getAudioTracks().forEach((t) => {
+      void t.applyConstraints({ noiseSuppression: next }).catch(() => {
+        /* navegador não aceitou a troca ao vivo */
+      });
+    });
+  }, []);
+
   const stopShareInternal = useCallback(() => {
     // No SFU, isto despublica a tela (o SDK para a faixa de captura); a
     // sala SFU continua aberta para assistir aos outros.
@@ -1706,6 +1738,8 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     leave,
     toggleMute,
     toggleDeafen,
+    noiseReduction,
+    toggleNoiseReduction,
     toggleShare,
     registerAudioHost: (el: HTMLDivElement | null) => {
       audioHostRef.current = el;
@@ -2578,6 +2612,15 @@ export function App() {
                   <button type="button" onClick={voice.toggleMute} title="Silenciar microfone (Ctrl+M)" aria-label="Silenciar microfone" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     {voice.muted ? "🔇" : "🎙️"}
                   </button>
+                  <button
+                    type="button"
+                    onClick={voice.toggleNoiseReduction}
+                    title={voice.noiseReduction ? "Redução de ruído ligada — clique para desligar" : "Redução de ruído desligada — clique para ligar (corta barulho de fundo: ventilador, teclado, rua)"}
+                    aria-label="Redução de ruído do microfone"
+                    className={`px-2 py-1.5 rounded-lg border text-xs hover:bg-white/10 ${voice.noiseReduction ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                  >
+                    🎧
+                  </button>
                   <button type="button" onClick={voice.toggleDeafen} title="Ensurdecer (não ouvir ninguém)" aria-label="Ensurdecer" className="px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     {voice.deafened ? "🔕" : "🔊"}
                   </button>
@@ -2721,6 +2764,14 @@ export function App() {
                         )}
                         <button
                           type="button"
+                          onClick={voice.toggleNoiseReduction}
+                          title="Redução de ruído do microfone: corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica."
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                        >
+                          🎧 {voice.noiseReduction ? "Ruído: Ligado" : "Ruído: Desligado"}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void voice.join(room.id)}
                           disabled={voice.joining}
                           title="O navegador vai pedir permissão para usar o microfone"
@@ -2738,6 +2789,14 @@ export function App() {
                           className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.muted ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
                           {voice.muted ? "🔇 Mutado" : "🎙️ Mic Ativo"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={voice.toggleNoiseReduction}
+                          title="Redução de ruído do microfone: corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica."
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                        >
+                          🎧 {voice.noiseReduction ? "Ruído: Ligado" : "Ruído: Desligado"}
                         </button>
                         <button
                           type="button"
