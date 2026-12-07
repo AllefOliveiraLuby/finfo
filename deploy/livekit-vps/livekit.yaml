@@ -13,9 +13,12 @@ rtc:
 turn:
   enabled: true
   domain: ${LIVEKIT_DOMAIN}
+  udp_port: 3478
   # Sem porta TLS: o TURN simples na 3478 funciona sem certificado.
   # Com porta TLS o livekit-server exige arquivos de certificado TLS
   # e falha com "TURN tls cert required" quando não existem.
+  # A porta UDP precisa estar explícita: sem ela (e sem porta TLS)
+  # o servidor morre com "invalid TURN ports".
 keys:
   ${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}
 room:
