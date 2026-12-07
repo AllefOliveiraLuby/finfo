@@ -347,3 +347,42 @@
     min-height: 2.25rem;
   }
 }
+
+/* Tela cheia da transmissão (palco e PiP): o vídeo preenche a tela de
+   verdade. Causa do bug "não maximiza": o palco ia para fullscreen,
+   mas a área do vídeo ficava presa nos 300px do palco (altura fixa no
+   elemento interno) — o vídeo continuava uma faixinha no topo da tela
+   cheia. Em fullscreen o container vira coluna flex e a área do vídeo
+   cresce até preencher o resto da tela; no PiP o vídeo perde o
+   aspect-video e preenche altura e largura. O cabeçalho com os botões
+   continua visível por cima, como antes. */
+.stage-box:fullscreen,
+.stage-box:-webkit-full-screen {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+.stage-box:fullscreen .stage-video-wrap,
+.stage-box:-webkit-full-screen .stage-video-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+.pip-box:fullscreen,
+.pip-box:-webkit-full-screen {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+.pip-box:fullscreen .pip-video,
+.pip-box:-webkit-full-screen .pip-video {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+}

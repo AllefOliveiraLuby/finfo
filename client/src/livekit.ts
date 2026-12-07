@@ -99,6 +99,12 @@ export class ScreenShareSession {
   private roomName: string | null = null;
   private screenPublication: LocalTrackPublication | null = null;
   private events: ScreenEvents;
+  // Tela remota por participante: o MESMO MediaStream carrega vídeo +
+  // áudio do sistema — o <video> do palco toca os dois juntos. O áudio
+  // pode chegar antes do vídeo (ordem de assinatura não é garantida),
+  // então faixas de áudio órfãs esperam aqui até o vídeo chegar.
+  private remoteStreams = new Map<string, MediaStream>();
+  private pendingScreenAudio = new Map<string, MediaStreamTrack[]>();
 
   constructor(events: ScreenEvents) {
     this.events = events;
@@ -131,13 +137,47 @@ export class ScreenShareSession {
       publishDefaults: { videoCodec: pickScreenCodec() },
     });
     lk.on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
+      // Vídeo da tela: cria (ou reaproveita) o stream do participante e
+      // pendura nele o áudio do sistema que já tiver chegado.
       if (track.kind === Track.Kind.Video && pub.source === Track.Source.ScreenShare) {
-        this.events.onRemoteScreen(participant.identity, new MediaStream([track.mediaStreamTrack]));
+        const stream = this.remoteStreams.get(participant.identity) ?? new MediaStream();
+        stream.addTrack(track.mediaStreamTrack);
+        const pending = this.pendingScreenAudio.get(participant.identity) ?? [];
+        for (const t of pending) {
+          try { stream.addTrack(t); } catch { /* faixa morta */ }
+        }
+        this.pendingScreenAudio.delete(participant.identity);
+        this.remoteStreams.set(participant.identity, stream);
+        this.events.onRemoteScreen(participant.identity, stream);
+        return;
+      }
+      // Áudio do sistema da tela (publicado junto pelo startShare com
+      // audio: true): vai para o MESMO stream do vídeo, para o <video>
+      // do palco tocar. Antes era ignorado — quem assistia via SFU não
+      // ouvia nada da tela, mesmo com o áudio publicado.
+      if (track.kind === Track.Kind.Audio && pub.source === Track.Source.ScreenShareAudio) {
+        const stream = this.remoteStreams.get(participant.identity);
+        if (stream) {
+          try { stream.addTrack(track.mediaStreamTrack); } catch { /* faixa morta */ }
+        } else {
+          const pending = this.pendingScreenAudio.get(participant.identity) ?? [];
+          pending.push(track.mediaStreamTrack);
+          this.pendingScreenAudio.set(participant.identity, pending);
+        }
       }
     });
     lk.on(RoomEvent.TrackUnsubscribed, (track, pub, participant) => {
       if (track.kind === Track.Kind.Video && pub.source === Track.Source.ScreenShare) {
+        this.remoteStreams.delete(participant.identity);
+        this.pendingScreenAudio.delete(participant.identity);
         this.events.onRemoteScreenGone(participant.identity);
+        return;
+      }
+      if (track.kind === Track.Kind.Audio && pub.source === Track.Source.ScreenShareAudio) {
+        const stream = this.remoteStreams.get(participant.identity);
+        if (stream) {
+          try { stream.removeTrack(track.mediaStreamTrack); } catch { /* ignore */ }
+        }
       }
     });
     lk.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
@@ -147,6 +187,8 @@ export class ScreenShareSession {
       this.room = null;
       this.roomName = null;
       this.screenPublication = null;
+      this.remoteStreams.clear();
+      this.pendingScreenAudio.clear();
     });
     await lk.connect(url, token);
     this.room = lk;
