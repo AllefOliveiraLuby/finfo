@@ -8,7 +8,7 @@ LiveKit**, layout estilo Discord e app de desktop instalável (Tauri 2).
 
 > O que está pronto para subir e o que falta está em
 > [TEST-REPORT.md](TEST-REPORT.md) e na seção "O que falta" abaixo. Resumo:
-> a versão web está pronta para a RTCloud; faltam as credenciais do Allef
+> a versão web está pronta para a RTCloud; faltam as credenciais do Google
 > (Google OAuth e, se quiser o SFU, LiveKit) e a escolha do subdomínio.
 
 ## Rodar localmente
@@ -28,7 +28,7 @@ fundador e cria o primeiro grupo.
 
 ## Deploy na RTCloud (nuvem brasileira, Pix automático)
 
-A conta e o plano na RTCloud já foram criados pelo Allef. Falta subir o
+A conta e o plano na RTCloud já foram criados. Falta subir o
 código — passos no painel da RTCloud:
 
 1. **Repositório GitHub** (a criar, ver abaixo): nome sugerido `finfo`,
@@ -70,7 +70,7 @@ PostgreSQL gerenciado da RTCloud é um passo possível, não feito aqui.
 
 O botão "Entrar com o Google" **não é mais o formulário falso** (que
 aceitava qualquer e-mail digitado): sem configuração ele mostra que o login
-Google não está configurado. Para ligar, o Allef cria no
+Google não está configurado. Para ligar, crie no
 [Google Cloud Console](https://console.cloud.google.com/):
 
 1. Criar projeto → tela de consentimento OAuth → credenciais → **ID do
@@ -191,20 +191,20 @@ Portada do espaço Hatch ao vivo (`~/workspace/ts-spaces/tracfe/`, slug
 - O espaço ao vivo **não foi modificado** — as mudanças no FinFo continuam
   sendo feitas lá e depois portadas para cá.
 
-## O que falta (precisa do Allef)
+## O que falta
 
 1. **Criar o repositório GitHub** `finfo` (**privado**) e subir esta pasta.
 2. **Escolher o subdomínio** na RTCloud (ex.: `finfo.rtsystems.app`) e criar
    a aplicação apontando para o repo.
 3. **Google OAuth**: criar o client ID no Google Cloud Console (só ele pode)
    e colar ID + segredo nas variáveis da RTCloud. Sem isso, o teste com
-   usuários reais usa só usuário/senha — e o Allef já decidiu esperar o
+   usuários reais usa só usuário/senha — e já foi decidido esperar o
    Google de verdade para o primeiro teste.
 4. **Go Live via SFU (opcional, recomendado)**: criar o projeto no LiveKit
    Cloud (grátis para testar) ou um VPS, e colar `LIVEKIT_*` na RTCloud. Sem
    isso a tela funciona no P2P.
 5. **App desktop**: gerar o `.exe` no Windows ou no GitHub Actions; decidir
    sobre updater com repo privado e sobre o certificado de assinatura.
-6. **Testes que só o Allef pode fazer**: voz e tela ao vivo com 2 pessoas
+6. **Testes manuais pendentes**: voz e tela ao vivo com 2 pessoas
    (microfone, tela, SFU), e o teste do Zoom (a correção do Zoom no espaço
    ao vivo nunca foi verificada).
