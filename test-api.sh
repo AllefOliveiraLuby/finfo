@@ -33,6 +33,19 @@ expect_eq "estado inicial: 0 grupos" "['data']['groups'].__len__()" "0"
 expect_eq "estado inicial: 0 coins" "['data']['profile']['coins']" "0"
 expect_eq "estado inicial: 0 powers" "['data']['ownedMagics'].__len__()" "0"
 
+# 2b. 100 primeiros: preenche as 100 vagas do grant de powers (o usuário
+# de teste principal vira a conta nº 101, SEM o grant — os testes de
+# "sem power" (§7, §10, §26) dependem disso. O grant em si é testado
+# no §33 com a conta nº 1 e a nº 100 daqui.
+TOKEN_F1=""; TOKEN_F100=""
+for i in $(seq 1 100); do
+  act x registerAccount "{\"displayName\":\"Filler $i\",\"username\":\"filler$i\",\"email\":\"filler$i@teste.com\",\"password\":\"senha123\"}"
+  T=$(has "['data']['token']")
+  [ "$i" = "1" ] && TOKEN_F1="$T"
+  [ "$i" = "100" ] && TOKEN_F100="$T"
+done
+[ -n "$TOKEN_F1" ] && [ -n "$TOKEN_F100" ] && ok "100 fillers criados (vagas do grant)" || bad "fillers" "sem token"
+
 # 3. registro
 act x registerAccount '{"displayName":"Usuário Teste","username":"usuario_teste","email":"usuario@teste.com","password":"senha123"}'
 TOKEN=$(has "['data']['token']")
@@ -76,14 +89,18 @@ expect_eq "listMessages: texto da minha msg" "['data']['messages'][1]['text']" "
 act x getPowersCatalog '{}'
 expect_eq "catálogo: 171 powers" "['data']['powers'].__len__()" "171"
 
-# 9. comprar sem coins -> erro; +1000 coins -> compra neon (450)
+# 9. Coins pausados: comprar power rejeitado ("Coins em breve"); nem
+# com saldo a compra destrava — o gasto com Coins está bloqueado no
+# servidor até o lançamento das Coins.
 act x buyMagic '{"magicId":"neon","token":"'$TOKEN'"}'
-expect_err "buyMagic sem coins rejeitado" "Coins insuficientes"
+expect_err "buyMagic com Coins pausados rejeitado" "Coins em breve"
 act x addCoins '{"amount":1000}'
 expect_eq "addCoins: 1000" "['data']['coins']" "1000"
 act x buyMagic '{"magicId":"neon","token":"'$TOKEN'"}'
-expect_eq "buyMagic neon: saldo 550" "['data']['state']['profile']['coins']" "550"
-expect_eq "buyMagic neon: possui neon" "['data']['state']['ownedMagics'].__contains__('neon')" "True"
+expect_err "buyMagic com saldo mas Coins pausados rejeitado" "Coins em breve"
+act x getState '{"token":"'$TOKEN'"}'
+expect_eq "buyMagic rejeitado não gastou nada" "['data']['profile']['coins']" "1000"
+expect_eq "buyMagic rejeitado não deu o power" "['data']['ownedMagics'].__contains__('neon')" "False"
 
 # 10. agora (six#hat) sem o power Hat continua bloqueado; com six comprado, não.
 act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"(six#hat)\",\"token\":\"$TOKEN\"}"
@@ -475,17 +492,21 @@ CODE_HTTP3=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/rota-que-nao-existe")
 # 24. trade seguro (task 3): item escolhido pelo usuário, não fixo
 # O servidor aceita qualquer itemLabel (1–80 chars); o cliente agora envia
 # o item digitado no modal em vez de "Power Prisma" fixo.
+# Coins pausados: trade COM Coins é rejeitado no servidor; trade só com
+# item (coinsOffered 0) continua funcionando e não mexe no saldo.
 act x addCoins '{"amount":1000}'
-expect_eq "saldo para o trade" "['data']['coins']" "1550"
+expect_eq "saldo para o trade" "['data']['coins']" "2000"
 act x createTrade "{\"partnerId\":\"$MIDB\",\"partnerName\":\"Segundo Usuário\",\"coinsOffered\":250,\"itemLabel\":\"Power Rubi\"}"
-expect_eq "trade com item escolhido" "['data']['coins']" "1300"
+expect_err "trade com Coins pausado rejeitado" "Coins em breve"
+act x createTrade "{\"partnerId\":\"$MIDB\",\"partnerName\":\"Segundo Usuário\",\"coinsOffered\":0,\"itemLabel\":\"Power Rubi\"}"
+expect_eq "trade com item escolhido" "['data']['coins']" "2000"
 act x listTrades '{"limit":10}'
 expect_eq "trade listado com o item certo" "['data']['trades'][0]['itemLabel']" "Power Rubi"
 expect_eq "trade listado com o parceiro certo" "['data']['trades'][0]['partnerName']" "Segundo Usuário"
 act x createTrade '{"partnerId":"x","partnerName":"Ninguém","coinsOffered":10,"itemLabel":""}'
 expect_err "trade sem item rejeitado" "itemLabel"
 act x createTrade '{"partnerId":"x","partnerName":"Ninguém","coinsOffered":999999,"itemLabel":"Power Rubi"}'
-expect_err "trade acima do saldo rejeitado" "Coins insuficientes"
+expect_err "trade com Coins acima do saldo rejeitado (pausa)" "Coins em breve"
 
 # 25. Plataforma de Desenvolvedores (Fase 1): portal + OAuth2 + bots
 # O segredo e os tokens vivem só em variáveis do shell — nunca vão para
@@ -1375,6 +1396,93 @@ act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":
 expect_eq "sinal novo após o join continua chegando" "['data']['signals'].__len__()" "1"
 act x voiceLeave "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"token\":\"$TOKEN_Z\"}"
 expect_eq "Z sai da voz (limpeza)" "['data']['ok']" "True"
+
+# 32. Coins pausados: todo gasto com Coins rejeitado no servidor
+# (O grupo da §6 foi excluído na §29: cria um grupo novo aqui para o
+# teste do upgrade — ele também serve de sala para a §33.)
+act x createGroup '{"name":"Grupo Pausa Teste","icon":"⏸️","tier":"standard","token":"'$TOKEN'"}'
+GID32=$(has "['data']['groupId']"); CODE32=$(has "['data']['inviteCode']")
+[ -n "$GID32" ] && ok "grupo §32 criado" || bad "grupo §32" "$OUT"
+act x getState '{"token":"'$TOKEN'"}'
+RID32=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([r['id'] for g in d['data']['groups'] if g['id']=='$GID32' for r in g['rooms']][0])" <<<"$OUT" 2>/dev/null)
+[ -n "$RID32" ] && ok "sala §32: $RID32" || bad "sala §32" "$OUT"
+act x buyAllPowers '{"token":"'$TOKEN'"}'
+expect_err "buyAllPowers com Coins pausados rejeitado" "Coins em breve"
+act x createGroup '{"name":"Grupo Supremo Teste","icon":"👑","tier":"supreme","token":"'$TOKEN'"}'
+expect_err "criar Grupo Supremo com Coins pausados rejeitado" "Coins em breve"
+act x upgradeSupreme "{\"groupId\":\"$GID32\",\"token\":\"$TOKEN\"}"
+expect_err "upgrade para Supremo com Coins pausados rejeitado" "Coins em breve"
+act x getState '{"token":"'$TOKEN'"}'
+expect_eq "nada foi gasto com a pausa" "['data']['profile']['coins']" "2000"
+
+# 33. Powers liberados para os 100 primeiros (por ordem de criação)
+# Conta nº 1 (filler01) e nº 100 (filler100) têm o grant; a conta nº 101
+# (usuário de teste principal) não tem. O grant vale no chat, no nick e
+# em equipar — sem comprar nada.
+act x getState "{\"token\":\"$TOKEN_F1\"}"
+expect_eq "conta nº 1 tem powersFree" "['data']['powersFree']" "True"
+expect_eq "conta nº 1 tem os 171 powers" "['data']['ownedMagics'].__len__()" "171"
+act x getState "{\"token\":\"$TOKEN_F100\"}"
+expect_eq "conta nº 100 tem powersFree" "['data']['powersFree']" "True"
+act x getState '{"token":"'$TOKEN'"}'
+expect_eq "conta nº 101 NÃO tem powersFree" "['data']['powersFree']" "False"
+expect_eq "conta nº 101 não tem powers" "['data']['ownedMagics'].__len__()" "0"
+# A conta nº 1 entra no grupo pelo convite e usa power no chat sem comprar.
+act x joinByInvite "{\"code\":\"$CODE32\",\"token\":\"$TOKEN_F1\"}"
+expect_eq "conta nº 1 entra no grupo" "['data']['groupId']" "$GID32"
+# O selo do perfil: a flag powersFree viaja na linha de cada membro, então
+# o card de qualquer pessoa mostra o selo quando ela tem o grant.
+UID_F1=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='filler1'\").fetchone()[0])")
+act x getState '{"token":"'$TOKEN'"}'
+python3 -c "
+import sys,json
+gs=json.load(sys.stdin)['data']['groups']
+g=[x for x in gs if x['id']=='$GID32'][0]
+ms=g['members']
+f1=[m for m in ms if m['userId']=='$UID_F1'][0]
+assert f1['powersFree'] is True, f1
+me=[m for m in ms if m['isSelf']][0]
+assert me['powersFree'] is False, me
+" <<<"$OUT" && ok "membro: nº 1 com powersFree, nº 101 sem" || bad "membro powersFree" "$OUT"
+act x getState "{\"token\":\"$TOKEN_F1\"}"
+python3 -c "
+import sys,json
+gs=json.load(sys.stdin)['data']['groups']
+g=[x for x in gs if x['id']=='$GID32'][0]
+me=[m for m in g['members'] if m['isSelf']][0]
+assert me['powersFree'] is True, me
+" <<<"$OUT" && ok "nº 1 vê o próprio powersFree no membro" || bad "nº 1 powersFree no membro" "$OUT"
+act x sendMessage "{\"groupId\":\"$GID32\",\"roomId\":\"$RID32\",\"text\":\"(six#hat)\",\"token\":\"$TOKEN_F1\"}"
+expect_eq "conta nº 1 usa (six#hat) sem comprar" "['data']['message']['usedPowers'].__contains__('hat')" "True"
+act x equipMagic '{"magicId":"neon","token":"'$TOKEN_F1'"}'
+expect_eq "conta nº 1 equipa neon sem comprar" "['data']['state']['profile']['equippedMagic']" "neon"
+act x updateNickStyle '{"nickCode":"(glow#FFFFFF)","statusText":"","pawnFx":"none","avatarUrl":"","token":"'$TOKEN_F1'"}'
+expect_eq "conta nº 1 salva nick com glow sem comprar" "['data']['state']['profile']['nickCode']" "(glow#FFFFFF)"
+# A conta nº 101 continua sem: equipar e nick com power são rejeitados.
+act x equipMagic '{"magicId":"neon","token":"'$TOKEN'"}'
+expect_err "conta nº 101 não equipa power que não tem" "não possui este Power"
+act x sendMessage "{\"groupId\":\"$GID32\",\"roomId\":\"$RID32\",\"text\":\"(six#hat)\",\"token\":\"$TOKEN\"}"
+expect_eq "conta nº 101: (six#hat) fica sem power" "['data']['message']['usedPowers']" "[]"
+
+# 34. Adicionar amigo pelo perfil/lista (por id da conta)
+# usuario_c pede a usuario_d: sem pedido anterior entre eles (§20 só
+# ligou o usuário de teste a usuario_b).
+UID_C=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_c'\").fetchone()[0])")
+UID_D=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_d'\").fetchone()[0])")
+act x sendFriendRequestByUserId "{\"token\":\"$TOKEN_C\",\"userId\":\"$UID_D\"}"
+expect_eq "pedido pelo perfil (por id) ok" "['data']['ok']" "True"
+expect_eq "pedido pelo perfil: para o nome certo" "['data']['toDisplayName']" "Quarto Usuário"
+act x sendFriendRequestByUserId "{\"token\":\"$TOKEN_C\",\"userId\":\"$UID_D\"}"
+expect_err "pedido duplicado (por id) rejeitado" "Já existe um pedido"
+act x sendFriendRequestByUserId "{\"token\":\"$TOKEN_C\",\"userId\":\"$UID_C\"}"
+expect_err "adicionar a si mesmo (por id) rejeitado" "si mesmo"
+act x sendFriendRequestByUserId '{"token":"'$TOKEN_C'","userId":"usr-inexistente"}'
+expect_err "usuário inexistente (por id) rejeitado" "não encontrado"
+act x listFriendRequests "{\"token\":\"$TOKEN_D\"}"
+expect_eq "pedido visível nos Pedidos do destinatário" "['data']['incoming'].__len__()" "1"
+expect_eq "pedido veio do usuário certo" "['data']['incoming'][0]['fromDisplayName']" "Terceiro Usuário"
+act x listFriendRequests "{\"token\":\"$TOKEN_C\"}"
+expect_eq "pedido visível nos enviados de quem pediu" "['data']['outgoing'].__len__()" "1"
 
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
