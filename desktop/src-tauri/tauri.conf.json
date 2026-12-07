@@ -1,1 +1,53 @@
-ewogICIkc2NoZW1hIjogImh0dHBzOi8vc2NoZW1hLnRhdXJpLmFwcC9jb25maWcvMiIsCiAgImFwcCI6IHsKICAgICJzZWN1cml0eSI6IHsKICAgICAgImNzcCI6ICJkZWZhdWx0LXNyYyAnc2VsZicgaHR0cHM6Ly9maW5mby5ydHN5c3RlbXMuYXBwOyBjb25uZWN0LXNyYyAnc2VsZicgaHR0cHM6Ly9maW5mby5ydHN5c3RlbXMuYXBwIHdzczovL2ZpbmZvLnJ0c3lzdGVtcy5hcHAgaHR0cHM6Ly9mb250cy5nb29nbGVhcGlzLmNvbSBodHRwczovL2ZvbnRzLmdzdGF0aWMuY29tOyBpbWctc3JjICdzZWxmJyBodHRwczogZGF0YTogYmxvYjo7IG1lZGlhLXNyYyAnc2VsZicgYmxvYjo7IHN0eWxlLXNyYyAnc2VsZicgJ3Vuc2FmZS1pbmxpbmUnIGh0dHBzOi8vZm9udHMuZ29vZ2xlYXBpcy5jb207IHNjcmlwdC1zcmMgJ3NlbGYnICd1bnNhZmUtaW5saW5lJzsgZm9udC1zcmMgJ3NlbGYnIGh0dHBzOi8vZm9udHMuZ3N0YXRpYy5jb20gZGF0YToiCiAgICB9LAogICAgIndpbmRvd3MiOiBbCiAgICAgIHsKICAgICAgICAiZnVsbHNjcmVlbiI6IGZhbHNlLAogICAgICAgICJoZWlnaHQiOiA4MDAsCiAgICAgICAgIm1pbkhlaWdodCI6IDcwMCwKICAgICAgICAibWluV2lkdGgiOiAxMTgwLAogICAgICAgICJyZXNpemFibGUiOiB0cnVlLAogICAgICAgICJ0aXRsZSI6ICJGaW5GbyIsCiAgICAgICAgInVybCI6ICJodHRwczovL2ZpbmZvLnJ0c3lzdGVtcy5hcHAiLAogICAgICAgICJ3aWR0aCI6IDEyODAKICAgICAgfQogICAgXQogIH0sCiAgImJ1aWxkIjogewogICAgImJlZm9yZUJ1aWxkQ29tbWFuZCI6ICIiLAogICAgImRldlVybCI6ICJodHRwOi8vbG9jYWxob3N0OjMwMDAiLAogICAgImZyb250ZW5kRGlzdCI6ICIuLi8uLi9jbGllbnQvZGlzdCIKICB9LAogICJidW5kbGUiOiB7CiAgICAiYWN0aXZlIjogdHJ1ZSwKICAgICJjYXRlZ29yeSI6ICJTb2NpYWwiLAogICAgImljb24iOiBbCiAgICAgICJpY29ucy9pY29uLnBuZyIsCiAgICAgICJpY29ucy9pY29uLmljbyIKICAgIF0sCiAgICAibG9uZ0Rlc2NyaXB0aW9uIjogIkZpbkZvOiBjb211bmlkYWRlcyBwcml2YWRhcyBjb20gc2FsYXMgZGUgdGV4dG8gZSB2b3ogdmluY3VsYWRhcywgZ3J1cG9zIHBvciBjb252aXRlLCBUYWdzLCBMb2phIGRlIFBvd2VycyBlc3RpbG8geGF0LCBDb2lucyBlIHRyYWRlIHNlZ3Vyby4iLAogICAgInNob3J0RGVzY3JpcHRpb24iOiAiRmluRm8gXHUyMDE0IGNvbXVuaWRhZGVzIHByaXZhZGFzIGNvbSBzYWxhcyBkZSB0ZXh0byBlIHZveiIsCiAgICAidGFyZ2V0cyI6IFsKICAgICAgIm5zaXMiCiAgICBdLAogICAgIndpbmRvd3MiOiB7CiAgICAgICJkaWdlc3RBbGdvcml0aG0iOiAic2hhMjU2IiwKICAgICAgInRpbWVzdGFtcFVybCI6ICJodHRwOi8vdGltZXN0YW1wLmRpZ2ljZXJ0LmNvbSIKICAgIH0KICB9LAogICJpZGVudGlmaWVyIjogImNvbS5maW5mby5hcHAiLAogICJwbHVnaW5zIjogewogICAgInVwZGF0ZXIiOiB7CiAgICAgICJlbmRwb2ludHMiOiBbCiAgICAgICAgImh0dHBzOi8vZ2l0aHViLmNvbS9BbGxlZk9saXZlaXJhTHVieS9maW5mby9yZWxlYXNlcy9sYXRlc3QvZG93bmxvYWQvbGF0ZXN0Lmpzb24iCiAgICAgIF0sCiAgICAgICJwdWJrZXkiOiAiIgogICAgfQogIH0sCiAgInByb2R1Y3ROYW1lIjogIkZpbkZvIiwKICAidmVyc2lvbiI6ICIxLjAuMCIKfQ==
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": "default-src 'self' https://finfo.rtsystems.app; connect-src 'self' https://finfo.rtsystems.app wss://finfo.rtsystems.app https://fonts.googleapis.com https://fonts.gstatic.com; img-src 'self' https: data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com data:"
+    },
+    "windows": [
+      {
+        "fullscreen": false,
+        "height": 800,
+        "minHeight": 700,
+        "minWidth": 1180,
+        "resizable": true,
+        "title": "FinFo",
+        "url": "https://finfo.rtsystems.app",
+        "width": 1280
+      }
+    ]
+  },
+  "build": {
+    "beforeBuildCommand": "",
+    "devUrl": "http://localhost:3000",
+    "frontendDist": "../../client/dist"
+  },
+  "bundle": {
+    "active": true,
+    "category": "Social",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "longDescription": "FinFo: comunidades privadas com salas de texto e voz vinculadas, grupos por convite, Tags, Loja de Powers estilo xat, Coins e trade seguro.",
+    "shortDescription": "FinFo \u2014 comunidades privadas com salas de texto e voz",
+    "targets": [
+      "nsis"
+    ],
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com"
+    }
+  },
+  "identifier": "com.finfo.app",
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/AllefOliveiraLuby/finfo/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
+    }
+  },
+  "productName": "FinFo",
+  "version": "1.0.0"
+}
