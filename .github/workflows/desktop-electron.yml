@@ -1,16 +1,21 @@
 # Gera o instalador Windows do FinFo desktop (Electron) e publica no GitHub Releases.
 #
-# Dispara: manualmente (workflow_dispatch) ou ao criar uma tag v* (ex.: v1.0.0).
+# Dispara: manualmente (workflow_dispatch) ou ao criar uma tag v* (ex.: v1.0.1).
 # Não precisa de secrets para compilar. A publicação na release usa o
 # GITHUB_TOKEN automático.
 #
+# Atualizações no app: o passo "Publicar na Release" (só em tags) envia
+# `.exe` + `latest.yml` + `.blockmap` para a release — o electron-updater
+# do app instalado PRECISA do `latest.yml` na release para detectar a
+# versão nova. Sem ele, o app nunca oferece atualização. A release v1.0.0
+# ficou sem `latest.yml` porque o `.exe` dela foi anexado à mão, fora do
+# workflow — a partir da v1.0.1, publicar é só criar a tag (ver
+# TEST-REPORT.md, entrada das Atualizações). O repo é PÚBLICO desde
+# 2026-12-07: releases públicas são baixáveis anonimamente, então o
+# updater funciona sem token.
+#
 # Limitações conhecidas (ver desktop-electron/README.md):
-# - O repo é PRIVADO: releases privadas não são baixáveis anonimamente, então
-#   o updater do app instalado não baixa a atualização sem token. O
-#   instalador em si funciona — só a atualização automática fica pendente
-#   até as releases ficarem públicas (o código continua privado) ou um
-#   fluxo com token ser adicionado.
-# - Sem assinatura de código na v1: o Windows SmartScreen mostra
+# - Sem assinatura de código: o Windows SmartScreen mostra
 #   "Editor desconhecido" na primeira instalação (mesmo aviso do Tauri).
 #   Para assinar, um certificado pago e os secrets WINDOWS_CERTIFICATE /
 #   WINDOWS_CERTIFICATE_PASSWORD (ver desktop/README.md do Tauri).
