@@ -31,6 +31,18 @@
 //                                        para o token do login Google que
 //                                        voltou pelo deep link; retorna
 //                                        função para cancelar
+//   window.finfo.checkForUpdates()  -> Promise<{ ok, error? }>: pede uma
+//                                        verificação de atualização (o
+//                                        resultado chega por onUpdateEvent)
+//   window.finfo.downloadUpdate()   -> Promise<{ ok, error? }>: baixa a
+//                                        atualização disponível
+//   window.finfo.quitAndInstall()   -> Promise<boolean>: fecha o app e
+//                                        instala a atualização baixada
+//   window.finfo.onUpdateEvent(cb)  -> registra cb(evento) para os eventos
+//                                        do atualizador (checking /
+//                                        available / not-available /
+//                                        progress / downloaded / error);
+//                                        retorna função para cancelar
 //
 // Não há controles de janela aqui: a v1 usa a barra de título nativa.
 "use strict";
@@ -39,6 +51,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 const deepLinkListeners = new Set();
 const authTokenListeners = new Set();
+const updateListeners = new Set();
 
 // Token do login Google que chegou antes de o cliente assinar onAuthToken
 // (a entrega acontece no did-finish-load e o React pode ainda não ter
@@ -68,6 +81,19 @@ ipcRenderer.on("finfo:auth-token", (_event, payload) => {
       listener(payload);
     } catch (err) {
       console.error("[finfo] erro no listener de token de login:", err);
+    }
+  }
+});
+
+// Eventos do atualizador (electron-updater): checking, available,
+// not-available, progress, downloaded, error. O main emite; o renderer
+// assina por onUpdateEvent (o estado vive no React, não aqui).
+ipcRenderer.on("finfo:update-event", (_event, payload) => {
+  for (const listener of [...updateListeners]) {
+    try {
+      listener(payload);
+    } catch (err) {
+      console.error("[finfo] erro no listener de atualização:", err);
     }
   }
 });
@@ -127,6 +153,31 @@ contextBridge.exposeInMainWorld("finfo", {
     }
     return () => {
       authTokenListeners.delete(callback);
+    };
+  },
+
+  // Atualizações do app (electron-updater, provedor GitHub): o resultado
+  // da verificação/download chega por onUpdateEvent; o retorno do invoke
+  // só diz se a ação foi disparada ({ ok, error? } — "dev" no modo de
+  // desenvolvimento, "no-update" quando não há o que baixar).
+  checkForUpdates: () => ipcRenderer.invoke("finfo:check-for-updates"),
+
+  downloadUpdate: () => ipcRenderer.invoke("finfo:download-update"),
+
+  quitAndInstall: () => ipcRenderer.invoke("finfo:quit-and-install"),
+
+  // Registra cb(evento) para os eventos do atualizador; retorna função
+  // para cancelar. Eventos: { type: "checking" }, { type: "available",
+  // version }, { type: "not-available" }, { type: "progress", percent,
+  // transferred, total }, { type: "downloaded", version },
+  // { type: "error", message }.
+  onUpdateEvent: (callback) => {
+    if (typeof callback !== "function") {
+      throw new TypeError("onUpdateEvent espera uma função");
+    }
+    updateListeners.add(callback);
+    return () => {
+      updateListeners.delete(callback);
     };
   },
 });

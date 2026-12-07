@@ -305,12 +305,16 @@ function createWindow() {
             const info = await mainWindow.webContents.executeJavaScript(`(async () => {
               const f = window.finfo;
               if (!f) return { ok: false, reason: "window.finfo ausente" };
-              const keys = ["isDesktop", "getVersion", "getPlatform", "onDeepLink", "listCaptureSources", "setCaptureSource", "getAudioInfo", "openGoogleAuth", "onAuthToken"];
+              const keys = ["isDesktop", "getVersion", "getPlatform", "onDeepLink", "listCaptureSources", "setCaptureSource", "getAudioInfo", "openGoogleAuth", "onAuthToken", "checkForUpdates", "downloadUpdate", "quitAndInstall", "onUpdateEvent"];
               const missing = keys.filter((k) => typeof f[k] !== "function");
               if (missing.length) return { ok: false, reason: "faltando: " + missing.join(", ") };
               const sources = await f.listCaptureSources();
               const audio = await f.getAudioInfo();
-              return { ok: true, isDesktop: f.isDesktop(), sources: Array.isArray(sources) ? sources.length : -1, audio };
+              // Updater em dev (não empacotado): a verificação devolve o
+              // erro "dev" sem tentar — tem que resolver, nunca travar.
+              const upd = await f.checkForUpdates();
+              if (!upd || typeof upd.ok !== "boolean") return { ok: false, reason: "checkForUpdates sem resposta" };
+              return { ok: true, isDesktop: f.isDesktop(), sources: Array.isArray(sources) ? sources.length : -1, audio, updateCheck: upd };
             })()`);
             console.log(`[finfo] smoke test: ${JSON.stringify(info)}`);
             if (!info.ok) {
@@ -354,36 +358,149 @@ function createWindow() {
 
 // ---------------------------------------------------------------------------
 // Auto-updater (electron-updater, provedor GitHub)
+//
+// O app verifica atualizações de dois jeitos:
+//   - automático: ~12s depois de abrir (só no app empacotado), em silêncio
+//     — sem popup quando já está atualizado; o resultado chega ao renderer
+//     como evento (o usuário vê em Configurações → Atualizações, se abrir);
+//   - manual: o renderer pede por IPC (botão "Verificar atualizações" em
+//     Configurações → Atualizações) e controla download e instalação.
+//
+// O download NÃO é automático: quando há versão nova, o renderer avisa e
+// o usuário escolhe baixar; depois de baixado, "Reiniciar e instalar"
+// fecha o app e instala (autoUpdater.quitAndInstall). Nada aqui reinicia
+// o app sozinho nem mostra popup do sistema — checkForUpdatesAndNotify
+// NÃO é usado de propósito. Erros (sem internet, GitHub fora do ar,
+// nenhuma release) viram evento de erro em pt-BR — nunca travam o app.
 // ---------------------------------------------------------------------------
+
+// Estado do updater (o renderer também espelha por eventos).
+let updateCheckInFlight = false;
+let updateAvailableVersion = null; // string | null
+let updateDownloadedVersion = null; // string | null
+
+function sendUpdateEvent(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("finfo:update-event", payload);
+  }
+}
+
+// Mensagem amigável (pt-BR) para os erros mais comuns do updater; o erro
+// cru vai para o log do main, sem vazar detalhe técnico para a tela.
+function friendlyUpdateError(err) {
+  const msg = String(err?.message ?? err ?? "");
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|network|offline|ERR_INTERNET_DISCONNECTED|ERR_NETWORK/i.test(msg)) {
+    return "Sem conexão com a internet ou o GitHub está fora do ar. Verifique a conexão e tente de novo.";
+  }
+  if (/404|not found|no release/i.test(msg)) {
+    return "Nenhuma versão mais recente encontrada na release do FinFo.";
+  }
+  return "Não foi possível verificar atualizações agora. Tente de novo em instantes.";
+}
+
+// Dispara uma verificação; devolve { ok } ou { ok: false, error }.
+// Não deixa duas verificações rodarem ao mesmo tempo. O resultado chega
+// ao renderer pelos eventos (checking/available/not-available/error);
+// o retorno só diz se a verificação foi disparada.
+async function triggerUpdateCheck() {
+  if (updateCheckInFlight) return { ok: true, status: "checking" };
+  updateCheckInFlight = true;
+  try {
+    await autoUpdater.checkForUpdates();
+    return { ok: true };
+  } catch (err) {
+    // O evento "error" já avisa o renderer; aqui só devolve o motivo.
+    return { ok: false, error: friendlyUpdateError(err) };
+  } finally {
+    updateCheckInFlight = false;
+  }
+}
+
+// Atualizações do app (electron-updater): o renderer pede por IPC e o
+// resultado volta por eventos ("finfo:update-event"). Em dev (não
+// empacotado) não há feed de atualização — devolve erro "dev" sem
+// tentar, para o cliente mostrar a mensagem certa. Registrados fora do
+// setupAutoUpdater de propósito: o smoke test (dev) chama
+// checkForUpdates e espera uma resposta graciosa, sem travar.
+ipcMain.handle("finfo:check-for-updates", async () => {
+  if (!app.isPackaged) return { ok: false, error: "dev" };
+  try {
+    return await triggerUpdateCheck();
+  } catch (err) {
+    return { ok: false, error: friendlyUpdateError(err) };
+  }
+});
+
+ipcMain.handle("finfo:download-update", async () => {
+  if (!app.isPackaged) return { ok: false, error: "dev" };
+  if (!updateAvailableVersion) return { ok: false, error: "no-update" };
+  try {
+    await autoUpdater.downloadUpdate();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: friendlyUpdateError(err) };
+  }
+});
+
+ipcMain.handle("finfo:quit-and-install", () => {
+  if (!app.isPackaged) return false;
+  if (!updateDownloadedVersion) return false;
+  // Fecha o app e instala a atualização baixada (não volta daqui).
+  autoUpdater.quitAndInstall();
+  return true;
+});
 
 function setupAutoUpdater() {
   if (!app.isPackaged) {
     console.log("[finfo] updater desativado em dev (app não empacotado)");
     return;
   }
-  autoUpdater.autoDownload = true;
+  // O download é manual (botão em Configurações → Atualizações); a
+  // verificação automática só descobre que há versão nova. Instalar ao
+  // fechar continua ligado: se o usuário baixou e fechou o app sem clicar
+  // em "Reiniciar e instalar", a atualização instala no fechamento.
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+
   autoUpdater.on("checking-for-update", () => {
     console.log("[finfo] updater: verificando atualizações…");
+    sendUpdateEvent({ type: "checking" });
   });
   autoUpdater.on("update-available", (info) => {
-    console.log(`[finfo] updater: atualização disponível (${info.version})`);
+    updateAvailableVersion = info?.version ?? null;
+    console.log(`[finfo] updater: atualização disponível (${updateAvailableVersion})`);
+    sendUpdateEvent({ type: "available", version: updateAvailableVersion });
   });
   autoUpdater.on("update-not-available", () => {
     console.log("[finfo] updater: app atualizado");
+    sendUpdateEvent({ type: "not-available" });
+  });
+  autoUpdater.on("download-progress", (progress) => {
+    sendUpdateEvent({
+      type: "progress",
+      percent: Math.round(progress?.percent ?? 0),
+      transferred: progress?.transferred ?? 0,
+      total: progress?.total ?? 0,
+    });
   });
   autoUpdater.on("update-downloaded", (info) => {
-    console.log(
-      `[finfo] updater: ${info.version} baixada — será instalada ao fechar o app`,
-    );
+    updateDownloadedVersion = info?.version ?? updateAvailableVersion;
+    console.log(`[finfo] updater: ${updateDownloadedVersion} baixada — pronta para instalar`);
+    sendUpdateEvent({ type: "downloaded", version: updateDownloadedVersion });
   });
   autoUpdater.on("error", (err) => {
-    // Esperado enquanto o repo for privado: releases privadas não são
-    // baixáveis anonimamente. Ver desktop-electron/README.md.
-    console.warn(`[finfo] updater: ${err.message}`);
+    console.warn(`[finfo] updater: ${err?.message ?? err}`);
+    sendUpdateEvent({ type: "error", message: friendlyUpdateError(err) });
   });
-  void autoUpdater.checkForUpdatesAndNotify().catch((err) => {
-    console.warn(`[finfo] updater: ${err.message}`);
-  });
+
+  // Verificação automática, em silêncio, alguns segundos depois de abrir.
+  // Sem popup quando já está atualizado — o resultado só aparece na aba
+  // Atualizações (se o usuário abrir) ou no log do main.
+  setTimeout(() => {
+    void triggerUpdateCheck().catch((err) => {
+      console.warn(`[finfo] updater (auto): ${err?.message ?? err}`);
+    });
+  }, 12000);
 }
 
 // ---------------------------------------------------------------------------
