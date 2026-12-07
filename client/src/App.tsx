@@ -1264,10 +1264,16 @@ type PeerConn = {
   // assiste sem entrar na chamada. O syncPeers não fecha a conexão de um
   // espectador enquanto estivermos transmitindo tela para ele.
   spectator: boolean;
-  // Volume individual (Task 8): cadeia MediaElementSource -> GainNode ->
-  // destino, criada só quando o volume sai de 100% ou o peer é silenciado.
+  // Volume individual (Task 8): 0–100% usa o volume do próprio <audio>;
+  // acima de 100% o som sai do STREAM remoto via MediaStreamSource ->
+  // GainNode -> destino. NÃO usar createMediaElementSource no elemento:
+  // no Chromium/Electron ele entrega silêncio para elementos tocando
+  // MediaStream (o slider mudava o ganho, mas o som seguia a 100%).
   gain: GainNode | null;
-  source: MediaElementAudioSourceNode | null;
+  volSource: MediaStreamAudioSourceNode | null;
+  // Nome de exibição do peer (chave do volume): o ontrack reaplica o
+  // volume quando a faixa remota chega (o grafo só existe com a faixa).
+  peerName: string;
 };
 
 type VoiceApi = {
@@ -1609,33 +1615,51 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   useEffect(() => {
     remoteScreenRef.current = remoteScreen;
   }, [remoteScreen]);
-  // participante no elemento de áudio dele. Até 100% usa o volume do
-  // elemento; acima de 100% passa por um GainNode (amplifica até 2x).
+  // participante no elemento de áudio dele. 0–100% usa o volume do
+  // elemento; acima de 100% amplifica pelo grafo (ver PeerConn).
   const applyPeerVolume = useCallback((entry: PeerConn, displayName: string) => {
+    entry.peerName = displayName;
     const vol = peerVolumesRef.current[displayName] ?? 100;
     const muted = peerMutedRef.current[displayName] ?? false;
-    if (vol === 100 && !muted && !entry.source) {
-      entry.audioEl.volume = 1;
-      return;
-    }
-    const ctx = ensureAudioCtx();
-    if (!ctx) {
-      entry.audioEl.volume = muted ? 0 : Math.min(1, vol / 100);
-      return;
-    }
-    if (!entry.source) {
-      try {
-        entry.source = ctx.createMediaElementSource(entry.audioEl);
-        entry.gain = ctx.createGain();
-        entry.source.connect(entry.gain);
-        entry.gain.connect(ctx.destination);
-      } catch {
-        entry.audioEl.volume = muted ? 0 : Math.min(1, vol / 100);
-        return;
+    const deafened = deafenedRef.current;
+    // Acima de 100% o elemento sozinho não amplifica (volume máx. 1):
+    // o som sai do STREAM remoto via MediaStreamSource -> GainNode.
+    // (O caminho antigo, MediaElementSource no elemento, entrega
+    // silêncio para MediaStream no Chromium — o slider mexia o ganho
+    // de um grafo mudo e o elemento seguia tocando a 100%.)
+    if (vol > 100 && !muted && !deafened) {
+      const ctx = ensureAudioCtx();
+      if (ctx && entry.remoteStream.getAudioTracks().length > 0) {
+        if (!entry.volSource) {
+          try {
+            entry.volSource = ctx.createMediaStreamSource(entry.remoteStream);
+            entry.gain = ctx.createGain();
+            entry.volSource.connect(entry.gain);
+            entry.gain.connect(ctx.destination);
+          } catch {
+            entry.volSource = null;
+            entry.gain = null;
+          }
+        }
+        if (entry.gain) {
+          entry.gain.gain.value = vol / 100;
+          entry.audioEl.volume = 0; // o som sai pelo grafo, não pelo elemento
+          return;
+        }
+        // Sem grafo (AudioContext indisponível): cai para o elemento.
       }
     }
-    if (entry.gain) entry.gain.gain.value = muted ? 0 : vol / 100;
-    entry.audioEl.volume = 1;
+    // 0–100% (ou mudo/ensurdecido): volume direto do elemento — sem
+    // grafo. Mantém o fone escolhido (setSinkId) funcionando.
+    if (entry.volSource) {
+      try { entry.volSource.disconnect(); } catch { /* já desconectado */ }
+      entry.volSource = null;
+    }
+    if (entry.gain) {
+      try { entry.gain.disconnect(); } catch { /* já desconectado */ }
+      entry.gain = null;
+    }
+    entry.audioEl.volume = muted || deafened ? 0 : Math.min(1, vol / 100);
   }, []);
 
   const setPeerVolume = useCallback(
@@ -1733,9 +1757,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     (entry: PeerConn) => {
       const el = entry.audioEl;
       if (!el.srcObject) return;
-      // A cadeia de ganho (volume por usuário) passa por um AudioContext:
-      // se ele estiver suspenso, o som não sai mesmo com o elemento
-      // tocando — retoma aqui, dentro do gesto/fluxo de entrada.
+      // Acima de 100% o volume passa por um AudioContext (grafo do
+      // stream remoto): se ele estiver suspenso, o som amplificado não
+      // sai mesmo com o elemento tocando — retoma aqui, dentro do
+      // gesto/fluxo de entrada.
       ensureAudioCtx();
       let p: Promise<void> | undefined;
       try {
@@ -2066,6 +2091,16 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     if (entry) {
       entry.pc.close();
       entry.audioEl.remove();
+      // Desliga o grafo de volume (amplificação >100%): sem isso os nós
+      // vazam e o próximo peer herdaria ganho de um stream morto.
+      if (entry.volSource) {
+        try { entry.volSource.disconnect(); } catch { /* já desconectado */ }
+        entry.volSource = null;
+      }
+      if (entry.gain) {
+        try { entry.gain.disconnect(); } catch { /* já desconectado */ }
+        entry.gain = null;
+      }
       pcsRef.current.delete(remoteId);
     }
     analysersRef.current.delete(remoteId);
@@ -2096,7 +2131,8 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         remoteStream: new MediaStream(),
         spectator: opts?.recvOnly ?? false,
         gain: null,
-        source: null,
+        volSource: null,
+        peerName: "",
       };
       pcsRef.current.set(remoteId, entry);
 
@@ -2187,6 +2223,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
             // Não basta confiar no autoplay (ver playRemote): dá o play de
             // verdade quando a faixa remota chega.
             playRemote(entry);
+            // A faixa chegou: reaplica o volume desta pessoa — acima de
+            // 100% o grafo de amplificação só pode ser criado agora, com
+            // a faixa no stream (o syncPeers roda antes do ontrack).
+            if (entry.peerName) applyPeerVolume(entry, entry.peerName);
           }
         } else if (track.kind === "video") {
           entry.screenStream.addTrack(track);
@@ -2197,6 +2237,11 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       pc.onnegotiationneeded = async () => {
         const sig = sigRoom();
         if (!sig) return;
+        // Oferta remota sendo respondida (handleSignal): o setLocalDescription
+        // de lá é o dono da resposta — criar uma oferta aqui no meio faria
+        // as duas chamadas brigarem e a oferta remota cairia. O evento
+        // dispara de novo quando voltar a "stable".
+        if (pc.signalingState !== "stable") return;
         try {
           entry.makingOffer = true;
           await pc.setLocalDescription();
@@ -2218,7 +2263,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       };
       return entry;
     },
-    [applyOutputSink, attachAnalyser, peerId, playRemote],
+    [applyOutputSink, applyPeerVolume, attachAnalyser, peerId, playRemote],
   );
 
   // Sinalização WebRTC (oferta/resposta/ICE) de uma sala. A sala vem por
@@ -2237,7 +2282,11 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
             if (!(desc.sdp ?? "").includes("m=audio")) entry.spectator = true;
             const collision = entry.makingOffer || pc.signalingState !== "stable";
             if (collision && !entry.polite) return;
-            if (collision) await pc.setLocalDescription({ type: "rollback" });
+            // Rollback só desfaz uma oferta local JÁ aplicada: se a nossa
+            // oferta ainda está sendo criada (makingOffer, mas "stable"),
+            // não há nada para desfazer — o rollback lançaria e a oferta
+            // remota seria descartada em silêncio, travando a chamada.
+            if (pc.signalingState === "have-local-offer") await pc.setLocalDescription({ type: "rollback" });
             await pc.setRemoteDescription(desc);
             await pc.setLocalDescription();
             if (pc.localDescription) {
@@ -2573,6 +2622,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       if (roomRef.current && roomRef.current !== roomId) {
         await teardownRoom(false);
       }
+      // Rejoin com uma conexão de espectador reaproveitada (sair da voz
+      // com a tela de outro no ar mantém a conexão com quem transmite):
+      // ela segura o remetente do microfone ANTIGO — parado na saída — e
+      // o createPeer a devolveria intacta, sem nunca adicionar a faixa
+      // nova; o outro lado ouviria silêncio. Fecha tudo para o syncPeers
+      // recriar do zero com o microfone novo (a tela volta pela conexão
+      // nova, com um piscar breve; no SFU a sala LiveKit não é tocada).
+      for (const remoteId of Array.from(pcsRef.current.keys())) closePeer(remoteId);
       roomRef.current = roomId;
       setVoiceRoomId(roomId);
       try {
@@ -2598,7 +2655,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       }
       joinInFlightRef.current = false;
     },
-    [acquireMic, attachAnalyser, handleParticipantChange, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
+    [acquireMic, attachAnalyser, closePeer, handleParticipantChange, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
   );
 
   // Troca o microfone no meio da chamada: adquire o novo dispositivo e
@@ -2746,10 +2803,16 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const toggleDeafen = useCallback(() => {
     const next = !deafenedRef.current;
     deafenedRef.current = next;
-    pcsRef.current.forEach((entry) => (entry.audioEl.muted = next));
+    // Reaplica o volume de cada peer: acima de 100% o som sai do grafo
+    // (stream -> GainNode), que não passa pelo elemento — só o muted do
+    // elemento não o calaria; o applyPeerVolume zera o ganho/direto.
+    pcsRef.current.forEach((entry) => {
+      entry.audioEl.muted = next;
+      if (entry.peerName) applyPeerVolume(entry, entry.peerName);
+    });
     localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next && !mutedRef.current));
     setDeafened(next);
-  }, []);
+  }, [applyPeerVolume]);
 
   const toggleNoiseReduction = useCallback(() => {
     const next = !noiseReductionRef.current;
@@ -4124,6 +4187,15 @@ export function App() {
   // palco normal ao trocar de sala.
   const [stageMinimized, setStageMinimized] = useState(false);
   const [stageFullscreen, setStageFullscreen] = useState(false);
+  // Tela fechada só para mim (estilo Discord): { peerId de quem transmite,
+  // roomId }. A transmissão continua para os outros; o palco/PiP somem
+  // para mim até eu clicar em "Assistir transmissão" — ou até outra
+  // pessoa começar a transmitir. Não é "Encerrar Tela" (essa é do
+  // transmissor e acaba com a live para todos).
+  const [closedScreen, setClosedScreen] = useState<{ peerId: string; roomId: string } | null>(null);
+  // Dono da última tela vista: só limpa o registro acima quando a tela
+  // que existia some ou troca de dono (não quando ainda não há tela).
+  const prevScreenPeerRef = useRef<string | null>(null);
   // Volume do áudio da transmissão de tela (só para quem assiste):
   // 0–100%, lembrado; independente do volume da voz (por pessoa) e dos
   // sons de entrada/saída. O mudo é separado do 0% para o slider não
@@ -4469,7 +4541,41 @@ export function App() {
   });
   const roomParticipants: Participant[] = inThisRoomVoice ? voice.participants : (presenceQuery.data?.participants ?? []);
   const remoteSharer = roomParticipants.find((p) => p.sharing && p.peerId !== voice.peerId);
-  const stageActive = voice.sharing || Boolean(voice.remoteScreen) || Boolean(remoteSharer) || voice.spectating;
+  // Fechei a live só para mim: o palco some enquanto ESTA pessoa
+  // transmitir nesta sala; outra pessoa transmitindo mostra de novo.
+  const screenClosedForMe = Boolean(
+    !voice.sharing && closedScreen && room && closedScreen.roomId === room.id && remoteSharer?.peerId === closedScreen.peerId,
+  );
+  const stageActive = (voice.sharing || Boolean(voice.remoteScreen) || Boolean(remoteSharer) || voice.spectating) && !screenClosedForMe;
+
+  // Fechar a live SÓ para mim (estilo Discord): não encerra a transmissão
+  // de ninguém. Na voz, a conexão continua (a voz não cai) — só some o
+  // palco/PiP e o áudio da tela; fora da voz, para de assistir de vez.
+  const closeScreenForMe = useCallback(() => {
+    if (voice.sharing || !room) return;
+    const sharerId = remoteSharer?.peerId ?? voice.remoteScreen?.peerId;
+    if (!sharerId) return;
+    setClosedScreen({ peerId: sharerId, roomId: room.id });
+    setStageMinimized(false);
+    if (voice.spectating) voice.stopWatching();
+  }, [voice.sharing, voice.spectating, voice.stopWatching, voice.remoteScreen, remoteSharer, room]);
+
+  // Voltar a assistir: na voz a tela já está fluindo pela conexão (o
+  // palco só remonta e o vídeo/áudio voltam); fora da voz, abre a
+  // conexão de espectador de novo.
+  const watchScreenAgain = useCallback(() => {
+    if (!room) return;
+    setClosedScreen(null);
+    if (!voice.voiceRoomId) void voice.watchScreen(room.id);
+  }, [room, voice.voiceRoomId, voice.watchScreen]);
+
+  // A live que eu fechei acabou ou trocou de transmissor: esquece o
+  // registro, para a próxima live aparecer sozinha (como no Discord).
+  useEffect(() => {
+    const cur = voice.remoteScreen?.peerId ?? null;
+    if (prevScreenPeerRef.current && cur !== prevScreenPeerRef.current) setClosedScreen(null);
+    prevScreenPeerRef.current = cur;
+  }, [voice.remoteScreen]);
 
   // Sair da sala (trocar de sala/grupo ou ir para Amigos) encerra o modo
   // espectador: a tela assistida pertence àquela sala.
@@ -6152,6 +6258,21 @@ export function App() {
                                 {isMe ? "Você" : p.displayName.split(" ")[0]}
                               </button>
                               {p.sharing && <span className="text-[10px] text-rose-300">🖥️ ao vivo</span>}
+                              {/* Fechei a live só para mim: o transmissor
+                                  continua ao vivo — este botão volta a
+                                  assistir (na voz o palco remonta; fora
+                                  dela, abre a conexão de espectador). */}
+                              {p.sharing && screenClosedForMe && closedScreen?.peerId === p.peerId && (
+                                <button
+                                  type="button"
+                                  onClick={watchScreenAgain}
+                                  title="Voltar a assistir à transmissão desta pessoa"
+                                  aria-label="Assistir transmissão"
+                                  className="px-1.5 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-[10px] font-bold shrink-0"
+                                >
+                                  ▶ Assistir transmissão
+                                </button>
+                              )}
                               {p.muted && <span className="text-[10px] text-rose-400">🔇</span>}
                               {!isMe && inThisRoomVoice && (
                                 <>
@@ -6437,6 +6558,14 @@ export function App() {
                     <button type="button" onClick={() => setStageExpanded((v) => !v)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageExpanded ? "Reduzir o palco" : "Ampliar o palco"} aria-label="Ampliar ou reduzir o palco">
                       {stageExpanded ? "⤡" : "⤢"}
                     </button>
+                    {/* Fechar a live SÓ para mim (só quem assiste vê): a
+                        transmissão continua para os outros; para ver de
+                        novo, "Assistir transmissão" na barra de voz. */}
+                    {!voice.sharing && (voice.remoteScreen || remoteSharer) && (
+                      <button type="button" onClick={closeScreenForMe} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Fechar só para mim — a transmissão continua para os outros" aria-label="Fechar transmissão só para mim">
+                        ✕
+                      </button>
+                    )}
                     {voice.sharing && (
                       <button type="button" onClick={() => void voice.toggleShare()} title="Encerrar sua transmissão de tela" className="px-2 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-medium">
                         Encerrar Tela
@@ -6525,12 +6654,18 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      setStageMinimized(false);
-                      if (voice.spectating) voice.stopWatching();
+                      // Transmitindo, o ✕ só volta ao palco (o "Encerrar
+                      // Tela" é o que acaba a live). Assistindo, fecha a
+                      // live só para mim — a transmissão continua.
+                      if (voice.sharing) {
+                        setStageMinimized(false);
+                        return;
+                      }
+                      closeScreenForMe();
                     }}
                     className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
-                    title="Fechar (para de assistir)"
-                    aria-label="Fechar mini-player"
+                    title={voice.sharing ? "Voltar ao palco" : "Fechar só para mim — a transmissão continua para os outros"}
+                    aria-label={voice.sharing ? "Voltar ao palco" : "Fechar transmissão só para mim"}
                   >
                     ✕
                   </button>
