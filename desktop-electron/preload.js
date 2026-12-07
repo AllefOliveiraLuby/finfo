@@ -43,6 +43,16 @@
 //                                        available / not-available /
 //                                        progress / downloaded / error);
 //                                        retorna função para cancelar
+//   window.finfo.getAutoStart()     -> Promise<{ ok, enabled }>: lê do
+//                                        sistema operacional se o app abre
+//                                        junto com o Windows (no Linux, o
+//                                        arquivo .desktop em
+//                                        ~/.config/autostart — o
+//                                        setLoginItemSettings do Electron
+//                                        não funciona lá)
+//   window.finfo.setAutoStart(on)   -> Promise<{ ok, enabled }>: liga ou
+//                                        desliga abrir junto com o Windows;
+//                                        devolve o valor real aplicado
 //
 // Não há controles de janela aqui: a v1 usa a barra de título nativa.
 "use strict";
@@ -180,4 +190,12 @@ contextBridge.exposeInMainWorld("finfo", {
       updateListeners.delete(callback);
     };
   },
+
+  // Iniciar com o Windows: lê (get) e grava (set) a configuração real
+  // do sistema operacional (app.setLoginItemSettings no main). O set
+  // devolve o valor aplicado — o renderer mostra o que o SO vai fazer,
+  // não um palpite.
+  getAutoStart: () => ipcRenderer.invoke("finfo:get-auto-start"),
+
+  setAutoStart: (enabled) => ipcRenderer.invoke("finfo:set-auto-start", enabled === true),
 });

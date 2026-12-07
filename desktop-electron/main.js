@@ -11,6 +11,7 @@
 "use strict";
 
 const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } = require("electron");
+const fs = require("node:fs");
 const path = require("node:path");
 const { autoUpdater } = require("electron-updater");
 
@@ -297,15 +298,35 @@ function createWindow() {
       handleDeepLink(raw);
     }
     // Smoke test local (FINFO_SMOKE_TEST=1): verifica a superfície do
-    // preload no renderer (inclui a nova superfície de captura) e sai.
+    // preload no renderer (inclui captura, updater e auto-start) e sai.
+    // Com FINFO_SMOKE_SESSION=<token> (token válido de um servidor de
+    // teste em FINFO_URL), grava o token no localStorage, recarrega e
+    // confirma que o app restaura a sessão sem mostrar a tela de login —
+    // é o teste de "ficar logado" sem precisar do Windows.
     if (process.env.FINFO_SMOKE_TEST === "1") {
       setTimeout(() => {
         void (async () => {
           try {
+            const smokeToken = process.env.FINFO_SMOKE_SESSION || "";
+            // Restauração de sessão: na primeira carga o token ainda não
+            // está guardado — grava e recarrega; o teste roda na segunda.
+            if (smokeToken) {
+              const stored = await mainWindow.webContents.executeJavaScript(
+                "localStorage.getItem('tracfe_session_token')",
+              );
+              if (stored !== smokeToken) {
+                await mainWindow.webContents.executeJavaScript(
+                  `localStorage.setItem('tracfe_session_token', ${JSON.stringify(smokeToken)})`,
+                );
+                console.log("[finfo] smoke test: token gravado, recarregando para testar a restauração…");
+                void mainWindow.loadURL(APP_URL);
+                return;
+              }
+            }
             const info = await mainWindow.webContents.executeJavaScript(`(async () => {
               const f = window.finfo;
               if (!f) return { ok: false, reason: "window.finfo ausente" };
-              const keys = ["isDesktop", "getVersion", "getPlatform", "onDeepLink", "listCaptureSources", "setCaptureSource", "getAudioInfo", "openGoogleAuth", "onAuthToken", "checkForUpdates", "downloadUpdate", "quitAndInstall", "onUpdateEvent"];
+              const keys = ["isDesktop", "getVersion", "getPlatform", "onDeepLink", "listCaptureSources", "setCaptureSource", "getAudioInfo", "openGoogleAuth", "onAuthToken", "checkForUpdates", "downloadUpdate", "quitAndInstall", "onUpdateEvent", "getAutoStart", "setAutoStart"];
               const missing = keys.filter((k) => typeof f[k] !== "function");
               if (missing.length) return { ok: false, reason: "faltando: " + missing.join(", ") };
               const sources = await f.listCaptureSources();
@@ -314,19 +335,80 @@ function createWindow() {
               // erro "dev" sem tentar — tem que resolver, nunca travar.
               const upd = await f.checkForUpdates();
               if (!upd || typeof upd.ok !== "boolean") return { ok: false, reason: "checkForUpdates sem resposta" };
-              return { ok: true, isDesktop: f.isDesktop(), sources: Array.isArray(sources) ? sources.length : -1, audio, updateCheck: upd };
+              // Auto-start: coleta os valores do vai-e-volta (liga, lê,
+              // desliga). A exigência é feita no main, abaixo — vale em
+              // dev e no empacotado, porque no Linux o fallback XDG
+              // funciona nos dois (em dev o Exec aponta para o binário
+              // do Electron de desenvolvimento, e o teste termina sempre
+              // DESLIGADO, sem deixar nada ligado).
+              const auto0 = await f.getAutoStart();
+              if (!auto0 || typeof auto0.enabled !== "boolean") return { ok: false, reason: "getAutoStart sem resposta" };
+              const autoOn = await f.setAutoStart(true);
+              if (!autoOn || typeof autoOn.enabled !== "boolean") return { ok: false, reason: "setAutoStart sem resposta" };
+              const autoOnCheck = await f.getAutoStart();
+              const autoOff = await f.setAutoStart(false);
+              if (!autoOff || typeof autoOff.enabled !== "boolean") return { ok: false, reason: "setAutoStart(false) sem resposta" };
+              return { ok: true, isDesktop: f.isDesktop(), sources: Array.isArray(sources) ? sources.length : -1, audio, updateCheck: upd, autoStart: { initial: auto0.enabled, setTrue: autoOn, afterTrue: autoOnCheck.enabled, setFalse: autoOff } };
             })()`);
             console.log(`[finfo] smoke test: ${JSON.stringify(info)}`);
             if (!info.ok) {
               console.error("[finfo] smoke test FALHOU");
               process.exitCode = 1;
             }
+            // Auto-start: o vai-e-volta é exigido em dev e no empacotado
+            // (no Linux o fallback XDG funciona nos dois). Termina sempre
+            // DESLIGADO, venha de onde vier.
+            if (info.ok) {
+              const a = info.autoStart;
+              if (!a || !a.setTrue.ok || a.setTrue.enabled !== true || a.afterTrue !== true || !a.setFalse.ok || a.setFalse.enabled !== false) {
+                console.error(`[finfo] smoke test de auto-start FALHOU: ${JSON.stringify(a)}`);
+                process.exitCode = 1;
+              } else {
+                console.log("[finfo] smoke test auto-start: vai-e-volta on->off ok");
+              }
+            }
+            if (info.ok && smokeToken) {
+              // Restauração de sessão: espera a tela principal (conta
+              // nova, sem grupos) — a tela de login tem "Continuar com o
+              // Google" e a principal não. O token tem que continuar
+              // guardado no localStorage depois da restauração.
+              let restored = null;
+              for (let i = 0; i < 20; i++) {
+                const text = await mainWindow.webContents.executeJavaScript(
+                  "document.body.innerText || ''",
+                );
+                if (text.includes("Você ainda não tem nenhum grupo")) {
+                  restored = { ok: true, marker: "empty-groups" };
+                  break;
+                }
+                if (text.includes("Sala Principal")) {
+                  restored = { ok: true, marker: "main-screen" };
+                  break;
+                }
+                if (text.includes("Continuar com o Google")) {
+                  restored = { ok: false, reason: "tela de login apareceu com token válido" };
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, 500));
+              }
+              if (!restored) restored = { ok: false, reason: "tela principal não apareceu em 10s" };
+              const kept = await mainWindow.webContents.executeJavaScript(
+                "localStorage.getItem('tracfe_session_token')",
+              );
+              console.log(`[finfo] smoke test sessão: ${JSON.stringify({ ...restored, tokenKept: kept === smokeToken })}`);
+              if (!restored.ok || kept !== smokeToken) {
+                console.error("[finfo] smoke test de sessão FALHOU");
+                process.exitCode = 1;
+              }
+            }
           } catch (err) {
             console.error(`[finfo] smoke test FALHOU: ${err.message}`);
             process.exitCode = 1;
           }
-          console.log("[finfo] smoke test ok — encerrando");
-          setTimeout(() => app.quit(), 500);
+          // app.exit (não app.quit): o quit não propaga process.exitCode
+          // e o smoke marcaria 0 mesmo falhando.
+          console.log("[finfo] smoke test encerrando");
+          setTimeout(() => app.exit(process.exitCode ? 1 : 0), 500);
         })();
       }, 500);
     }
@@ -449,6 +531,97 @@ ipcMain.handle("finfo:quit-and-install", () => {
   autoUpdater.quitAndInstall();
   return true;
 });
+
+// Iniciar com o Windows (auto-start).
+//
+// Windows/macOS: app.setLoginItemSettings do Electron (chave Run do
+// registro no Windows, item de login no macOS) — o caminho oficial.
+// Linux: o setLoginItemSettings do Electron é macOS + Windows APENAS —
+// no Linux é um no-op silencioso (o suporte via portal XDG só chegou
+// depois do Electron 44). No Linux, o caminho é o padrão XDG Autostart:
+// um arquivo .desktop em ~/.config/autostart, lido e gravado aqui à mão.
+// Nos dois casos o renderer lê o estado REAL do sistema operacional —
+// nunca um flag guardado — então o toggle da tela reflete o que o SO vai
+// fazer de verdade, mesmo que o usuário tenha mudado fora do app.
+const AUTO_START_DESKTOP_FILE = "finfo-desktop.desktop";
+
+function linuxAutostartPath() {
+  const base = process.env.XDG_CONFIG_HOME || path.join(app.getPath("home"), ".config");
+  return path.join(base, "autostart", AUTO_START_DESKTOP_FILE);
+}
+
+// No Linux, "ligado" = o arquivo existe e não está desativado (o GNOME
+// Tweaks / editor de autostart do KDE desativam escrevendo Hidden=true
+// ou X-GNOME-Autostart-enabled=false em vez de apagar o arquivo).
+function linuxAutostartEnabled() {
+  try {
+    const content = fs.readFileSync(linuxAutostartPath(), "utf8");
+    if (/^\s*Hidden\s*=\s*true\s*$/mi.test(content)) return false;
+    if (/^\s*X-GNOME-Autostart-enabled\s*=\s*false\s*$/mi.test(content)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function linuxSetAutostart(enabled) {
+  const file = linuxAutostartPath();
+  if (!enabled) {
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      /* já não existia */
+    }
+    return;
+  }
+  const entry = [
+    "[Desktop Entry]",
+    "Type=Application",
+    "Name=FinFo",
+    "Comment=FinFo — comunidades privadas",
+    `Exec="${process.execPath}"`,
+    "Hidden=false",
+    "X-GNOME-Autostart-enabled=true",
+    "",
+  ].join("\n");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, entry, "utf8");
+}
+
+function getAutoStartState() {
+  if (process.platform === "linux") {
+    return { ok: true, enabled: linuxAutostartEnabled() };
+  }
+  try {
+    return { ok: true, enabled: app.getLoginItemSettings().openAtLogin === true };
+  } catch (err) {
+    console.error(`[finfo] falha ao ler auto-start: ${err.message}`);
+    return { ok: false, enabled: false };
+  }
+}
+
+function setAutoStartState(want) {
+  try {
+    if (process.platform === "linux") {
+      linuxSetAutostart(want);
+    } else {
+      app.setLoginItemSettings({ openAtLogin: want });
+    }
+  } catch (err) {
+    console.error(`[finfo] falha ao gravar auto-start: ${err.message}`);
+    const current = getAutoStartState();
+    return { ok: false, enabled: current.enabled };
+  }
+  const actual = getAutoStartState();
+  if (actual.enabled !== want) {
+    console.error(`[finfo] auto-start pedido ${want ? "ligado" : "desligado"} mas o SO devolveu ${actual.enabled}`);
+  }
+  return { ok: actual.enabled === want, enabled: actual.enabled };
+}
+
+ipcMain.handle("finfo:get-auto-start", () => getAutoStartState());
+
+ipcMain.handle("finfo:set-auto-start", (_event, enabled) => setAutoStartState(enabled === true));
 
 function setupAutoUpdater() {
   if (!app.isPackaged) {
