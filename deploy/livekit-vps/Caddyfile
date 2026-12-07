@@ -1,0 +1,5 @@
+# Proxy reverso: wss://<domínio> -> LiveKit na porta 7880.
+# O Caddy emite o certificado TLS automaticamente (Let's Encrypt).
+{$LIVEKIT_DOMAIN} {
+	reverse_proxy livekit:7880
+}

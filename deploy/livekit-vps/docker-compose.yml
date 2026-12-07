@@ -1,0 +1,48 @@
+# LiveKit SFU do FinFo — VPS própria
+# Uso: copiar este diretório para a VPS e rodar `docker compose up -d`.
+# Antes: definir LIVEKIT_DOMAIN (ex.: live.finfo.rtsystems.app) e gerar
+# LIVEKIT_API_KEY / LIVEKIT_API_SECRET com `openssl rand -hex 16`.
+
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: finfo-livekit
+    restart: unless-stopped
+    command:
+      - --config
+      - /etc/livekit.yaml
+    environment:
+      - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
+      - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
+    ports:
+      - "7880:7880"
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "50000-60000:50000-60000/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    networks:
+      - finfo-live
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: finfo-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    environment:
+      - LIVEKIT_DOMAIN=${LIVEKIT_DOMAIN}
+    networks:
+      - finfo-live
+
+networks:
+  finfo-live:
+
+volumes:
+  caddy-data:
+  caddy-config:
