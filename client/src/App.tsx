@@ -4,6 +4,17 @@ import { FIELDS } from "./fields";
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import type { LiveKitHealth, ScreenShareSession } from "./livekit";
+// Ponte do app de desktop (Electron): detecção, fontes de captura de tela
+// e áudio nativo. No web, window.finfo não existe e tudo degrada sem
+// mudar o comportamento do navegador.
+import {
+  isDesktopApp,
+  isScreenSourceId,
+  listCaptureSources,
+  openGoogleAuth,
+  setCaptureSource,
+  type CaptureSource,
+} from "./desktop";
 // Sons de voz (Task 9): o som de entrada é o arquivo divine-drop.mp3
 // (som estilo Divine do PoE, do vídeo indicado pelo usuário); o de saída é
 // o arquivo chaos-saida.wav (estilo Chaos). Viram assets do build.
@@ -1094,6 +1105,19 @@ type VoiceApi = {
   selectOutput: (deviceId: string) => void;
   refreshOutputDevices: () => Promise<{ deviceId: string; label: string }[]>;
   supportsOutputSelection: boolean;
+  // App de desktop (Electron): true quando roda no .exe. No desktop a
+  // captura de tela usa o seletor próprio (desktopCapturer) e a voz usa o
+  // caminho nativo (enumeração/permissão pela sessão); no web, tudo segue
+  // como antes (getDisplayMedia / WebRTC do navegador).
+  isDesktop: boolean;
+  // Seletor próprio de fonte de captura (só no desktop): estado do modal
+  // e as ações de confirmar/cancelar a escolha do usuário.
+  capturePicker: CapturePickerState | null;
+  confirmCaptureSource: (id: string, audio: boolean) => void;
+  cancelCapturePicker: () => void;
+  // Troca a tela/janela transmitida no meio da transmissão, sem sair da
+  // voz (só no desktop; no web o botão nem aparece).
+  switchShareSource: () => Promise<void>;
   joining: boolean;
   clearMicError: () => void;
   join: (roomId: string) => Promise<void>;
@@ -1163,6 +1187,25 @@ function describeMicError(e: unknown, permState: string | null): string {
   }
 }
 
+// Seletor próprio de fonte de captura (só no desktop): estado do modal
+// aberto pelo useVoice. `nonce` muda a cada abertura para o modal
+// reiniciar a seleção local.
+type CapturePickerState = {
+  mode: "start" | "switch";
+  sources: CaptureSource[];
+  nonce: number;
+};
+
+// Resultado da escolha de fonte no desktop:
+// - "direct": não é desktop, ou o seletor falhou — chama getDisplayMedia
+//   direto (no desktop o handler do main resolve com a primeira tela).
+// - "choice": fonte escolhida e já gravada no main.
+// - "cancelled": o usuário fechou o modal — não chama getDisplayMedia.
+type CapturePick =
+  | { kind: "direct" }
+  | { kind: "choice"; id: string; audio: boolean }
+  | { kind: "cancelled" };
+
 function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => void, sessionToken: string | null): VoiceApi {
   const peerId = useRef(myPeerId()).current;
   // Sessão espelhada em ref: os callbacks de voz/sinalização leem o token
@@ -1200,6 +1243,56 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const spectateRoomRef = useRef<string | null>(null);
   const remoteScreenRef = useRef<{ peerId: string; stream: MediaStream } | null>(null);
   const [shareQuality, setShareQuality] = useState<{ tier: string; rttMs: number | null } | null>(null);
+  // App de desktop (Electron): o preload expõe window.finfo; no web é
+  // sempre false e nada aqui muda o comportamento do navegador.
+  const isDesktop = useRef(isDesktopApp()).current;
+  // Seletor próprio de fonte de captura (só no desktop): o modal vive no
+  // componente principal, mas a promessa da escolha vive aqui — o
+  // toggleShare/switchShareSource aguardam o usuário escolher.
+  const [capturePicker, setCapturePicker] = useState<CapturePickerState | null>(null);
+  const capturePickRef = useRef<((pick: CapturePick) => void) | null>(null);
+  const captureNonceRef = useRef(0);
+
+  // Abre o seletor próprio de fonte (desktop) e aguarda a escolha.
+  // No web, ou se a lista de fontes falhar, devolve "direct" — quem chama
+  // segue com getDisplayMedia como hoje (no desktop o handler do main
+  // resolve com a primeira tela). Cancelar devolve "cancelled".
+  const openCapturePicker = useCallback(
+    async (mode: "start" | "switch"): Promise<CapturePick> => {
+      if (!isDesktop) return { kind: "direct" };
+      if (capturePickRef.current) return { kind: "cancelled" };
+      let sources: CaptureSource[];
+      try {
+        sources = await listCaptureSources();
+      } catch {
+        sources = [];
+      }
+      if (sources.length === 0) return { kind: "direct" };
+      captureNonceRef.current += 1;
+      setCapturePicker({ mode, sources, nonce: captureNonceRef.current });
+      const pick = await new Promise<CapturePick>((resolve) => {
+        capturePickRef.current = resolve;
+      });
+      capturePickRef.current = null;
+      setCapturePicker(null);
+      if (pick.kind === "choice") {
+        // Grava antes do getDisplayMedia: o handler do main resolve com
+        // esta fonte (validada lá contra um getSources fresco). Se gravar
+        // falhar, segue mesmo assim — o handler cai para a primeira tela.
+        await setCaptureSource(pick.id, { audio: pick.audio });
+      }
+      return pick;
+    },
+    [isDesktop],
+  );
+
+  const confirmCaptureSource = useCallback((id: string, audio: boolean) => {
+    capturePickRef.current?.({ kind: "choice", id, audio });
+  }, []);
+
+  const cancelCapturePicker = useCallback(() => {
+    capturePickRef.current?.({ kind: "cancelled" });
+  }, []);
   const [micError, setMicError] = useState<string | null>(null);
   const [micDetail, setMicDetail] = useState<string | null>(null);
   const [micDevices, setMicDevices] = useState<{ deviceId: string; label: string }[]>([]);
@@ -2466,10 +2559,15 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     // Go Live via SFU (LiveKit), quando configurado: abre o seletor nativo
     // de tela/janela/aba igual ao Discord e publica no SFU, que encaminha
     // para a sala. Se o SFU falhar, cai para o P2P de antes.
+    // No desktop, o seletor próprio (modal) abre ANTES da chamada: a
+    // escolha é gravada no main e o handler resolve o getDisplayMedia
+    // interno do LiveKit com ela. No web, o picker é o do navegador.
     if (lkConfigRef.current.configured) {
       try {
         const ok = await ensureLkRoom();
         if (ok && lkRef.current) {
+          const pick = await openCapturePicker("start");
+          if (pick.kind === "cancelled") return;
           const stream = await lkRef.current.startShare();
           const vt = stream.getVideoTracks()[0];
           if (!vt) throw new Error("no video track");
@@ -2487,6 +2585,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       }
     }
     try {
+      // No desktop o seletor próprio abre antes do getDisplayMedia; no
+      // web, o picker é o do navegador (comportamento de antes).
+      const pick = await openCapturePicker("start");
+      if (pick.kind === "cancelled") return;
       const startTier = SHARE_TIERS[SHARE_START_TIER];
       // Capture already capped at the starting tier: the browser never
       // captures (or encodes) more pixels/frames than we intend to send.
@@ -2517,7 +2619,65 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     } catch {
       notify("Compartilhamento de tela cancelado ou não suportado neste navegador.");
     }
-  }, [applyShareTier, ensureLkRoom, notify, stopShareInternal]);
+  }, [applyShareTier, ensureLkRoom, notify, openCapturePicker, stopShareInternal]);
+
+  // Troca a tela/janela transmitida no meio da transmissão, sem sair da
+  // voz (só no desktop — o botão só aparece lá). Reabre o seletor, para a
+  // faixa atual e captura a nova: no SFU despublica e republica; no P2P
+  // faz replaceTrack em todas as conexões (mesmo padrão do selectMic).
+  // Se a nova captura falhar, no P2P a antiga segue no ar; no SFU a
+  // transmissão é encerrada de forma limpa (a publicação já tinha caído).
+  const switchShareSource = useCallback(async () => {
+    if (!isDesktop || !sharingRef.current || !screenStreamRef.current) return;
+    const pick = await openCapturePicker("switch");
+    if (pick.kind === "cancelled") return;
+    const oldStream = screenStreamRef.current;
+    if (lkRef.current?.connected) {
+      try {
+        await lkRef.current.stopShare();
+        const stream = await lkRef.current.startShare();
+        const vt = stream.getVideoTracks()[0];
+        if (!vt) throw new Error("no video track");
+        vt.contentHint = "motion";
+        screenStreamRef.current = stream;
+        setLocalScreenStream(stream);
+        vt.onended = () => stopShareInternal();
+        oldStream.getTracks().forEach((t) => t.stop());
+        notify("🖥️ Fonte da transmissão trocada.");
+      } catch {
+        stopShareInternal();
+        notify("Não foi possível trocar a fonte — a transmissão foi encerrada. Clique em Transmitir tela para começar de novo.");
+      }
+      return;
+    }
+    try {
+      const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { max: tier.width },
+          height: { max: tier.height },
+          frameRate: { max: tier.fps },
+        },
+        audio: false,
+      });
+      const vt = stream.getVideoTracks()[0];
+      if (!vt) throw new Error("no video track");
+      vt.contentHint = "motion";
+      screenStreamRef.current = stream;
+      setLocalScreenStream(stream);
+      for (const entry of pcsRef.current.values()) {
+        const sender = entry.pc.getSenders().find((s) => s.track?.kind === "video");
+        if (sender) void sender.replaceTrack(vt).catch(() => undefined);
+        else entry.videoSender = entry.pc.addTrack(vt, stream);
+      }
+      vt.onended = () => stopShareInternal();
+      oldStream.getTracks().forEach((t) => t.stop());
+      notify("🖥️ Fonte da transmissão trocada.");
+    } catch {
+      // A faixa antiga nunca foi parada: a transmissão atual continua.
+      notify("Troca de fonte cancelada — a transmissão atual continua.");
+    }
+  }, [isDesktop, notify, openCapturePicker, stopShareInternal]);
 
   // Adaptive quality: every 3s read real connection stats from each peer
   // connection and walk the ladder down on congestion, up (slowly) when the
@@ -2624,6 +2784,11 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     noiseReduction,
     toggleNoiseReduction,
     toggleShare,
+    isDesktop,
+    capturePicker,
+    confirmCaptureSource,
+    cancelCapturePicker,
+    switchShareSource,
     registerAudioHost: (el: HTMLDivElement | null) => {
       audioHostRef.current = el;
     },
@@ -3532,6 +3697,46 @@ export function App() {
     },
     [queryClient],
   );
+
+  // Login Google no desktop (Electron): o token volta pelo deep link
+  // finfo://auth depois que o usuário entra com o Google no navegador do
+  // sistema — o Google bloqueia o login dentro da janela do Electron
+  // (user agent com "Electron" → "This browser or app may not be
+  // secure"). O listener vive no App (não na AuthScreen) para não perder
+  // o token se a tela de login remontar; token repetido é ignorado.
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let lastToken: string | null = null;
+    let unsubscribe: (() => void) | undefined;
+    try {
+      unsubscribe = window.finfo?.onAuthToken?.((payload) => {
+        if (payload.token) {
+          if (payload.token === lastToken) return;
+          lastToken = payload.token;
+          handleAuthed(payload.token);
+          return;
+        }
+        if (payload.error) {
+          if (payload.error === "state") {
+            setGoogleError("A sessão do login com o Google expirou. Tente entrar de novo.");
+          } else if (payload.error === "conta") {
+            setGoogleError("O Google não confirmou o e-mail desta conta. Use outra conta ou usuário e senha.");
+          } else {
+            setGoogleError("O login com o Google falhou. Tente de novo ou entre com usuário e senha.");
+          }
+        }
+      });
+    } catch {
+      /* ponte do desktop indisponível: o login web continua funcionando */
+    }
+    return () => {
+      try {
+        unsubscribe?.();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, [handleAuthed]);
 
   const logoutMut = useMutation({
     mutationFn: async () => {
@@ -5801,6 +6006,11 @@ export function App() {
                         Encerrar Tela
                       </button>
                     )}
+                    {voice.sharing && voice.isDesktop && (
+                      <button type="button" onClick={() => void voice.switchShareSource()} title="Trocar a tela ou janela transmitida sem sair da voz" className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs font-medium">
+                        ⇄ Trocar fonte
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className={`relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[300px]"}`}>
@@ -5852,6 +6062,11 @@ export function App() {
                   <span className="font-semibold truncate flex-1">
                     {voice.sharing ? "Você está transmitindo" : remoteSharer ? `${remoteSharer.displayName} está transmitindo` : "Transmissão de tela"}
                   </span>
+                  {voice.sharing && voice.isDesktop && (
+                    <button type="button" onClick={() => void voice.switchShareSource()} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Trocar a tela ou janela transmitida sem sair da voz" aria-label="Trocar fonte da transmissão">
+                      ⇄
+                    </button>
+                  )}
                   <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
                     ⛶
                   </button>
@@ -6999,6 +7214,16 @@ export function App() {
           theme={profile.theme}
           onTheme={(t) => themeMut.mutate(t)}
           themeSaving={themeMut.isPending}
+        />
+      )}
+
+      {/* Seletor próprio de fonte de captura (só no app de desktop). */}
+      {voice.capturePicker && (
+        <CaptureSourceModal
+          key={voice.capturePicker.nonce}
+          picker={voice.capturePicker}
+          onConfirm={voice.confirmCaptureSource}
+          onCancel={voice.cancelCapturePicker}
         />
       )}
 
@@ -8939,6 +9164,17 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
   const [tab, setTab] = useState<"login" | "register">("login");
   const [googleOpen, setGoogleOpen] = useState(false);
   const [googleErrorVisible, setGoogleErrorVisible] = useState(Boolean(googleError));
+  // O erro pode chegar DEPOIS da montagem (no desktop, o erro do login
+  // Google volta por deep link finfo://auth e o App atualiza a prop): sem
+  // este efeito, o banner ficaria escondido porque o estado inicial foi
+  // calculado quando googleError ainda era null.
+  useEffect(() => {
+    if (googleError) setGoogleErrorVisible(true);
+  }, [googleError]);
+  // Desktop (Electron): o login Google abre no navegador do sistema; se o
+  // navegador não abrir, mostra o erro aqui em vez de navegar para lugar nenhum.
+  const [googleDesktopFailed, setGoogleDesktopFailed] = useState(false);
+  const [googleDesktopBusy, setGoogleDesktopBusy] = useState(false);
 
   const [identifier, setIdentifier] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -9036,8 +9272,26 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
           ) : null}
           {googleOpen ? (
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
+                // No desktop (Electron), o Google bloqueia o login dentro da
+                // janela do app ("This browser or app may not be secure"):
+                // abre a autenticação no navegador do sistema e o token
+                // volta por deep link finfo://auth (ver o listener no App).
+                // No navegador web, o fluxo atual continua igual.
+                if (isDesktopApp()) {
+                  setGoogleDesktopFailed(false);
+                  setGoogleDesktopBusy(true);
+                  try {
+                    const opened = await openGoogleAuth();
+                    if (!opened) setGoogleDesktopFailed(true);
+                  } catch {
+                    setGoogleDesktopFailed(true);
+                  } finally {
+                    setGoogleDesktopBusy(false);
+                  }
+                  return;
+                }
                 window.location.href = "/auth/google";
               }}
               className="space-y-3"
@@ -9047,12 +9301,19 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
                 <h2 className="font-bold text-base">Entrar com o Google</h2>
               </div>
               <p className="text-xs text-[var(--dim)]">
-                Você vai para a tela do Google para escolher sua conta — o FinFo nunca vê a sua senha do Google.
+                {isDesktopApp()
+                  ? "Vamos abrir o navegador do seu computador para você escolher sua conta — o FinFo nunca vê a sua senha do Google. Depois do login, você volta para o aplicativo automaticamente."
+                  : "Você vai para a tela do Google para escolher sua conta — o FinFo nunca vê a sua senha do Google."}
                 Se o login Google ainda não estiver configurado no servidor, você verá um aviso e poderá voltar
                 para usuário e senha.
               </p>
-              <button type="submit" className={`${btnPrimary} w-full`}>
-                Continuar com o Google
+              {googleDesktopFailed ? (
+                <div role="alert" className="rounded-xl border border-red-500/50 bg-red-500/10 px-3 py-2 text-sm text-red-200">
+                  Não consegui abrir o navegador para o login com o Google. Tente de novo ou entre com usuário e senha.
+                </div>
+              ) : null}
+              <button type="submit" disabled={googleDesktopBusy} className={`${btnPrimary} w-full disabled:opacity-60`}>
+                {googleDesktopBusy ? "Abrindo o navegador…" : "Continuar com o Google"}
               </button>
               <button
                 type="button"
@@ -9167,6 +9428,130 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
 }
 
 // ---------------------------------------------------------------------------
+// Seletor próprio de fonte de captura (só no app de desktop, estilo
+// Discord): grade com miniaturas das telas e janelas, opção de áudio do
+// sistema quando a fonte é uma tela inteira. A escolha é gravada no main
+// antes do getDisplayMedia — o picker do navegador nunca aparece no
+// desktop. No web este modal nunca abre (o picker é o do navegador).
+// ---------------------------------------------------------------------------
+function CaptureSourceModal({
+  picker,
+  onConfirm,
+  onCancel,
+}: {
+  picker: CapturePickerState;
+  onConfirm: (id: string, audio: boolean) => void;
+  onCancel: () => void;
+}) {
+  const screens = picker.sources.filter((s) => isScreenSourceId(s.id));
+  const windows = picker.sources.filter((s) => !isScreenSourceId(s.id));
+  const [selectedId, setSelectedId] = useState(
+    () => screens[0]?.id ?? picker.sources[0]?.id ?? "",
+  );
+  const [includeAudio, setIncludeAudio] = useState(true);
+  const selectedIsScreen = isScreenSourceId(selectedId);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+
+  const confirm = () => {
+    if (!selectedId) return;
+    onConfirm(selectedId, selectedIsScreen && includeAudio);
+  };
+
+  const renderSource = (s: CaptureSource) => (
+    <button
+      key={s.id}
+      type="button"
+      onClick={() => setSelectedId(s.id)}
+      onDoubleClick={confirm}
+      aria-pressed={selectedId === s.id}
+      title={s.name}
+      className={`text-left rounded-xl overflow-hidden border transition ${
+        selectedId === s.id
+          ? "border-sky-500 ring-2 ring-sky-500/40"
+          : "border-[var(--border)] hover:border-white/30"
+      } bg-black/40`}
+    >
+      {s.thumbnail ? (
+        <img src={s.thumbnail} alt={s.name} className="w-full aspect-video object-cover bg-zinc-950" />
+      ) : (
+        <span className="w-full aspect-video flex items-center justify-center text-2xl bg-zinc-950">🖥️</span>
+      )}
+      <span className="flex items-center gap-1.5 px-2 py-1.5 text-xs min-w-0">
+        {s.appIcon && <img src={s.appIcon} alt="" className="w-4 h-4 shrink-0 rounded-sm" />}
+        <span className="truncate">{s.name}</span>
+      </span>
+    </button>
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="Escolher o que transmitir">
+      <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="px-5 pt-4 pb-3 border-b border-[var(--border)]">
+          <h3 className="font-bold text-base">
+            {picker.mode === "switch" ? "⇄ Trocar o que você está transmitindo" : "🖥️ Escolha o que transmitir"}
+          </h3>
+          <p className="text-xs text-[var(--dim)] mt-0.5">
+            {picker.mode === "switch"
+              ? "A transmissão atual continua até você confirmar a nova fonte."
+              : "Tela inteira ou uma janela — só o app de desktop vê esta lista."}
+          </p>
+        </div>
+        <div className="flex-1 min-w-0 overflow-y-auto custom-scroll p-5 space-y-5">
+          {screens.length > 0 && (
+            <section>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Telas</h4>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{screens.map(renderSource)}</div>
+            </section>
+          )}
+          {windows.length > 0 && (
+            <section>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Janelas</h4>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{windows.map(renderSource)}</div>
+            </section>
+          )}
+          {picker.sources.length === 0 && (
+            <p className="text-sm text-[var(--dim)]">Nenhuma tela ou janela encontrada para transmitir.</p>
+          )}
+        </div>
+        <div className="px-5 py-3.5 border-t border-[var(--border)] flex items-center justify-between gap-3 flex-wrap">
+          <label className={`flex items-center gap-2 text-xs select-none ${selectedIsScreen ? "cursor-pointer" : "opacity-40 cursor-not-allowed"}`}>
+            <input
+              type="checkbox"
+              checked={includeAudio}
+              disabled={!selectedIsScreen}
+              onChange={(e) => setIncludeAudio(e.target.checked)}
+              className="accent-sky-500"
+            />
+            🔊 Incluir o áudio do sistema
+            {!selectedIsScreen && <span className="text-[var(--dim)]">(só para tela inteira)</span>}
+          </label>
+          <div className="flex gap-2">
+            <button type="button" onClick={onCancel} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-medium">
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={confirm}
+              disabled={!selectedId}
+              className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-white text-xs font-bold"
+            >
+              {picker.mode === "switch" ? "Trocar fonte" : "Transmitir"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Configurações do sistema (estilo Discord): janela com categorias na
 // lateral esquerda e o conteúdo à direita. Aberta pela engrenagem ⚙️ do
 // painel do usuário. Categorias: Minha Conta (o antigo modal de conta),
@@ -9258,6 +9643,11 @@ function SystemSettings({
               <div>
                 <h4 className="font-bold text-base">🎙️ Voz e Vídeo</h4>
                 <p className="text-xs text-[var(--dim)] mt-0.5">Microfone, fone de ouvido e sons da chamada. As escolhas ficam salvas neste navegador.</p>
+                {voice.isDesktop && (
+                  <p className="mt-2 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-300 font-semibold">
+                    🖥️ Áudio nativo (Electron) — microfone e fone usam o caminho nativo do app de desktop.
+                  </p>
+                )}
               </div>
 
               <section className="space-y-3">
