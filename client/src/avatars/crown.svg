@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#581c87"/>
+      <stop offset="1" stop-color="#3b0764"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fde68a"/>
+      <stop offset="0.55" stop-color="#f59e0b"/>
+      <stop offset="1" stop-color="#b45309"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" fill="url(#bg)"/>
+  <circle cx="52" cy="12" r="4" fill="#fbbf24" opacity="0.3"/>
+  <circle cx="10" cy="50" r="6" fill="#a78bfa" opacity="0.25"/>
+  <!-- coroa -->
+  <path d="M12 44L10 22l12 9L32 14l10 17 12-9-2 22z" fill="url(#gold)"/>
+  <circle cx="10" cy="20" r="3.4" fill="#fde68a"/>
+  <circle cx="32" cy="12" r="3.4" fill="#fde68a"/>
+  <circle cx="54" cy="20" r="3.4" fill="#fde68a"/>
+  <rect x="12" y="44" width="40" height="5" rx="2" fill="#f59e0b"/>
+  <circle cx="20" cy="46.5" r="1.8" fill="#7c2d12"/>
+  <circle cx="32" cy="46.5" r="1.8" fill="#7c2d12"/>
+  <circle cx="44" cy="46.5" r="1.8" fill="#7c2d12"/>
+  <circle cx="26" cy="34" r="2.2" fill="#fff7ed" opacity="0.85"/>
+  <circle cx="38" cy="34" r="2.2" fill="#fff7ed" opacity="0.85"/>
+</svg>

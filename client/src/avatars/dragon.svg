@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14532d"/>
+      <stop offset="1" stop-color="#052e16"/>
+    </linearGradient>
+    <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4ade80"/>
+      <stop offset="1" stop-color="#16a34a"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" fill="url(#bg)"/>
+  <circle cx="54" cy="52" r="6" fill="#86efac" opacity="0.25"/>
+  <circle cx="10" cy="12" r="4" fill="#86efac" opacity="0.2"/>
+  <!-- chifres -->
+  <path d="M18 22L10 8l12 8z" fill="#fde68a"/>
+  <path d="M46 22l8-14-12 8z" fill="#fde68a"/>
+  <!-- cabeça -->
+  <path d="M32 14c-10 0-17 6-17 15 0 5 2.5 8.5 5 11.5 2 2.4 3.5 5 5 8h14c1.5-3 3-5.6 5-8 2.5-3 5-6.5 5-11.5 0-9-7-15-17-15z" fill="url(#skin)"/>
+  <!-- sobrancelha / olhos -->
+  <path d="M19 28l7-2.5M45 28l-7-2.5" stroke="#052e16" stroke-width="2" stroke-linecap="round"/>
+  <ellipse cx="24" cy="32" rx="3.4" ry="4.4" fill="#052e16"/>
+  <ellipse cx="40" cy="32" rx="3.4" ry="4.4" fill="#052e16"/>
+  <circle cx="25.2" cy="30.5" r="1.3" fill="#fff"/>
+  <circle cx="41.2" cy="30.5" r="1.3" fill="#fff"/>
+  <!-- focinho -->
+  <ellipse cx="32" cy="42" rx="7" ry="5" fill="#86efac"/>
+  <circle cx="29.5" cy="41" r="1.4" fill="#052e16"/>
+  <circle cx="34.5" cy="41" r="1.4" fill="#052e16"/>
+  <path d="M28 45.5h8" stroke="#052e16" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

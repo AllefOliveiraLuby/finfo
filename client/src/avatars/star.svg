@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e3a8a"/>
+      <stop offset="1" stop-color="#172554"/>
+    </linearGradient>
+    <linearGradient id="star" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fef08a"/>
+      <stop offset="1" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" fill="url(#bg)"/>
+  <circle cx="12" cy="12" r="1.6" fill="#fff" opacity="0.9"/>
+  <circle cx="52" cy="14" r="1.6" fill="#fff" opacity="0.7"/>
+  <circle cx="54" cy="50" r="1.6" fill="#fff" opacity="0.8"/>
+  <circle cx="10" cy="50" r="1.3" fill="#fff" opacity="0.6"/>
+  <circle cx="32" cy="8" r="1.3" fill="#fff" opacity="0.6"/>
+  <!-- estrela -->
+  <path d="M32 12l5.6 11.4 12.6 1.8-9.1 8.9 2.1 12.5L32 40.9l-11.2 5.7 2.1-12.5-9.1-8.9 12.6-1.8z" fill="url(#star)"/>
+  <circle cx="29" cy="27" r="1.8" fill="#451a03" opacity="0.55"/>
+  <circle cx="36" cy="27" r="1.8" fill="#451a03" opacity="0.55"/>
+  <path d="M28 33c1.5 1.6 6.5 1.6 8 0" stroke="#451a03" stroke-width="1.8" fill="none" stroke-linecap="round" opacity="0.7"/>
+</svg>
