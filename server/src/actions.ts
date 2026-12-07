@@ -2718,6 +2718,13 @@ export const Actions = {
           target: [schema.voiceParticipants.roomId, schema.voiceParticipants.peerId],
           set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now },
         });
+      // Rejoin limpo: sinais antigos endereçados a este peer (de uma
+      // sessão anterior — ex. se o voiceLeave falhou na saída) não podem
+      // ser reprocessados com o cursor zerado: uma oferta velha faria o
+      // peer novo responder com SDP de sessão morta e travar mudo.
+      await db
+        .delete(schema.voiceSignals)
+        .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId)));
       return { participants: await freshParticipants(ctx, args.roomId) };
     },
   }),
