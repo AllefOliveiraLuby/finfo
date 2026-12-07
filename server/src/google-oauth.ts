@@ -9,6 +9,17 @@
 // provider=google -> cria sessão de 30 dias -> redireciona para /?token=...
 // O cliente guarda o token no localStorage (mesma chave de antes).
 //
+// ATENÇÃO — origem por trás de proxy: o FinFo roda atrás do proxy da
+// RTCloud na porta 80, então req.url chega como http://... e o Google
+// rejeita a troca do code se o redirect_uri da troca for diferente do
+// usado no pedido de autorização (redirect_uri_mismatch). Por isso a
+// origem canônica é sempre a mesma nos dois passos: PUBLIC_URL (se
+// definida) > RTCLOUD_URL (a RTCloud preenche com https://...) >
+// cabeçalho x-forwarded-proto do proxy > req.url. E o state anti-CSRF
+// vai também num cookie HttpOnly de curta duração, para não depender
+// só do Map em memória (um restart entre /auth/google e o callback
+// mataria o login).
+//
 // Sem as variáveis configuradas, /auth/google responde 503 explicando
 // o que falta — e a action antiga googleSignIn (nome/Gmail digitados,
 // sem verificação) está DESATIVADA em actions.ts: ela aceitava qualquer
@@ -23,6 +34,30 @@ export function isGoogleConfigured(): boolean {
   return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
 }
 
+/** Motivos genéricos de falha do login Google (vão para ?google=erro&motivo=...). */
+export type GoogleFailureReason = "state" | "google" | "conta";
+
+function oauthError(message: string, motivo: GoogleFailureReason): Error & { motivo: GoogleFailureReason } {
+  const err = new Error(message) as Error & { motivo: GoogleFailureReason };
+  err.motivo = motivo;
+  return err;
+}
+
+export function getGoogleFailureReason(err: unknown): GoogleFailureReason {
+  const motivo = (err as { motivo?: unknown } | null)?.motivo;
+  return motivo === "state" || motivo === "conta" ? motivo : "google";
+}
+
+/** Origem pública canônica do FinFo — a MESMA nos dois passos do OAuth. */
+export function canonicalOrigin(req: Request): string {
+  const fromEnv = (process.env.PUBLIC_URL ?? process.env.RTCLOUD_URL ?? "").trim().replace(/\/+$/, "");
+  if (fromEnv) return fromEnv;
+  const url = new URL(req.url);
+  const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  const proto = forwardedProto || url.protocol.replace(":", "");
+  return `${proto}://${url.host}`;
+}
+
 function randomHex(bytes: number): string {
   const arr = new Uint8Array(bytes);
   crypto.getRandomValues(arr);
@@ -32,7 +67,26 @@ function randomHex(bytes: number): string {
 // state anti-CSRF do OAuth (memória; vale 10 min; servidor é instância única)
 const states = new Map<string, number>();
 
-export function googleAuthUrl(origin: string): string | null {
+const OAUTH_STATE_COOKIE = "finfo_oauth_state";
+
+/** Cookie HttpOnly com o state — sobrevive a restart do processo. */
+export function oauthStateCookie(state: string, origin: string): string {
+  const secure = origin.startsWith("https://") ? "; Secure" : "";
+  return `${OAUTH_STATE_COOKIE}=${encodeURIComponent(state)}; HttpOnly; Path=/auth/google/callback; Max-Age=600; SameSite=Lax${secure}`;
+}
+
+export function readOAuthStateCookie(req: Request): string | null {
+  const cookie = req.headers.get("cookie") ?? "";
+  const match = new RegExp(`(?:^|;\\s*)${OAUTH_STATE_COOKIE}=([^;]+)`).exec(cookie);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+export function googleAuthUrl(origin: string): { url: string; state: string } | null {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId || !process.env.GOOGLE_CLIENT_SECRET) return null;
   const state = randomHex(16);
@@ -45,7 +99,10 @@ export function googleAuthUrl(origin: string): string | null {
     state,
     prompt: "select_account",
   });
-  return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+  return {
+    url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+    state,
+  };
 }
 
 export function googleNotConfiguredHtml(): string {
@@ -62,23 +119,46 @@ Enquanto isso, crie sua conta com usuário e senha na tela de login.</p>
 interface TokenInfo {
   aud?: string;
   email?: string;
-  email_verified?: string;
+  // O tokeninfo do Google devolve email_verified como a string "true"
+  // (alguns endpoints devolvem booleano) — aceitar os dois formatos.
+  email_verified?: string | boolean;
   name?: string;
   sub?: string;
 }
 
-/** Troca o code do Google por uma sessão FinFo. Devolve o token ou lança erro. */
-export async function exchangeCodeForSession(code: string, state: string, origin: string): Promise<string> {
-  const created = states.get(state);
-  states.delete(state);
-  if (!created || Date.now() - created > 10 * 60 * 1000) {
-    throw new Error("Sessão do Google expirada ou inválida (state). Tente entrar de novo.");
+/**
+ * Troca o code do Google por uma sessão FinFo. Devolve o token ou lança erro
+ * (com `motivo`: "state" | "google" | "conta" — ver getGoogleFailureReason).
+ * O state é validado primeiro contra o cookie HttpOnly (sobrevive a restart)
+ * e, sem cookie, contra o Map em memória.
+ */
+export async function exchangeCodeForSession(
+  code: string,
+  state: string,
+  origin: string,
+  cookieState: string | null,
+): Promise<string> {
+  const stateFromCookie = cookieState !== null && cookieState !== "";
+  if (stateFromCookie) {
+    if (cookieState !== state) {
+      throw oauthError("Sessão do Google expirada ou inválida (state). Tente entrar de novo.", "state");
+    }
+    states.delete(state);
+  } else {
+    const created = states.get(state);
+    states.delete(state);
+    if (!created || Date.now() - created > 10 * 60 * 1000) {
+      throw oauthError("Sessão do Google expirada ou inválida (state). Tente entrar de novo.", "state");
+    }
   }
   const clientId = process.env.GOOGLE_CLIENT_ID ?? "";
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET ?? "";
   const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
+    // Sem timeout, um Google lento deixava o callback pendurado até o
+    // servidor cortar a conexão (10 s) sem redirecionar o usuário.
+    signal: AbortSignal.timeout(8000),
     body: new URLSearchParams({
       code,
       client_id: clientId,
@@ -87,17 +167,18 @@ export async function exchangeCodeForSession(code: string, state: string, origin
       grant_type: "authorization_code",
     }),
   });
-  if (!tokenRes.ok) throw new Error("O Google recusou a troca do código de login.");
+  if (!tokenRes.ok) throw oauthError("O Google recusou a troca do código de login.", "google");
   const tokens = (await tokenRes.json()) as { id_token?: string };
-  if (!tokens.id_token) throw new Error("O Google não devolveu o token de identidade.");
+  if (!tokens.id_token) throw oauthError("O Google não devolveu o token de identidade.", "google");
   const infoRes = await fetch(
     `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokens.id_token)}`,
+    { signal: AbortSignal.timeout(8000) },
   );
-  if (!infoRes.ok) throw new Error("Não foi possível verificar a conta Google.");
+  if (!infoRes.ok) throw oauthError("Não foi possível verificar a conta Google.", "google");
   const info = (await infoRes.json()) as TokenInfo;
-  if (info.aud !== clientId) throw new Error("Token do Google inválido para este app.");
-  if (info.email_verified !== "true" || !info.email) {
-    throw new Error("O Google não confirmou o e-mail desta conta.");
+  if (info.aud !== clientId) throw oauthError("Token do Google inválido para este app.", "google");
+  if ((info.email_verified !== true && info.email_verified !== "true") || !info.email) {
+    throw oauthError("O Google não confirmou o e-mail desta conta.", "conta");
   }
   const email = info.email.toLowerCase();
   const displayName = info.name?.trim() || email.split("@")[0] || "Usuário Google";
