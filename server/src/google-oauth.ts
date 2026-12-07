@@ -85,10 +85,18 @@ export function readOAuthStateCookie(req: Request): string | null {
   }
 }
 
-export function googleAuthUrl(origin: string): { url: string; state: string } | null {
+export function googleAuthUrl(
+  origin: string,
+  opts?: { desktop?: boolean },
+): { url: string; state: string } | null {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId || !process.env.GOOGLE_CLIENT_SECRET) return null;
-  const state = randomHex(16);
+  // Fluxo desktop (app Electron): o state ganha o prefixo "d1." — ele
+  // sobrevive à ida e volta ao Google (e ao cookie HttpOnly), então o
+  // callback sabe que deve devolver o token por deep link finfo:// em
+  // vez de redirecionar para /?token=... O prefixo não afeta a validação
+  // do state (cookie e query carregam o mesmo valor).
+  const state = opts?.desktop ? `d1.${randomHex(16)}` : randomHex(16);
   states.set(state, Date.now());
   const params = new URLSearchParams({
     client_id: clientId,
@@ -102,6 +110,57 @@ export function googleAuthUrl(origin: string): { url: string; state: string } | 
     url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
     state,
   };
+}
+
+/** true quando o state do OAuth veio do fluxo desktop (prefixo "d1."). */
+export function isDesktopOAuthState(state: string): boolean {
+  return state.startsWith("d1.");
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/**
+ * Página intermediária do fluxo desktop (Electron): o login aconteceu no
+ * navegador do sistema, então o callback não pode redirecionar para
+ * /?token=... (isso abriria a sessão no navegador, não no app). A página
+ * volta sozinha para o app pelo deep link finfo://auth?token=... e, se o
+ * navegador bloquear o redirecionamento automático, mostra o botão para
+ * abrir o FinFo manualmente. O token é a sessão do próprio usuário, servida
+ * por HTTPS — a mesma exposição do /?token=... do fluxo web.
+ */
+export function googleDesktopDoneHtml(token: string): string {
+  const link = `finfo://auth?token=${encodeURIComponent(token)}`;
+  const safe = escapeHtmlAttr(link);
+  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${safe}"><title>FinFo — Login concluído</title></head>
+<body style="font-family:sans-serif;background:#09090b;color:#fafafa;padding:40px;max-width:640px;margin:auto;text-align:center">
+<h1>Login concluído!</h1>
+<p>Você já pode voltar para o aplicativo FinFo.</p>
+<p><a href="${safe}" style="display:inline-block;background:#7c3aed;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold">Abrir o FinFo</a></p>
+<p style="color:#a1a1aa;font-size:13px">Se o aplicativo não abrir sozinho, toque no botão acima. Você pode fechar esta aba.</p>
+<script>window.location.replace(${JSON.stringify(link)});</script>
+</body></html>`;
+}
+
+/** Página intermediária do fluxo desktop quando o login com o Google falha. */
+export function googleDesktopErrorHtml(motivo: GoogleFailureReason): string {
+  const message =
+    motivo === "state"
+      ? "A sessão do login com o Google expirou. Tente entrar de novo."
+      : motivo === "conta"
+        ? "O Google não confirmou o e-mail desta conta. Use outra conta ou usuário e senha."
+        : "O login com o Google falhou. Tente de novo ou entre com usuário e senha.";
+  const link = `finfo://auth?error=${encodeURIComponent(motivo)}`;
+  const safe = escapeHtmlAttr(link);
+  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${safe}"><title>FinFo — Falha no login</title></head>
+<body style="font-family:sans-serif;background:#09090b;color:#fafafa;padding:40px;max-width:640px;margin:auto;text-align:center">
+<h1>Não foi possível entrar com o Google</h1>
+<p>${message}</p>
+<p><a href="${safe}" style="display:inline-block;background:#7c3aed;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold">Voltar ao FinFo</a></p>
+<p style="color:#a1a1aa;font-size:13px">Você pode fechar esta aba.</p>
+<script>window.location.replace(${JSON.stringify(link)});</script>
+</body></html>`;
 }
 
 export function googleNotConfiguredHtml(): string {

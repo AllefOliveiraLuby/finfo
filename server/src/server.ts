@@ -20,7 +20,10 @@ import {
   exchangeCodeForSession,
   getGoogleFailureReason,
   googleAuthUrl,
+  googleDesktopDoneHtml,
+  googleDesktopErrorHtml,
   googleNotConfiguredHtml,
+  isDesktopOAuthState,
   isGoogleConfigured,
   oauthStateCookie,
   readOAuthStateCookie,
@@ -191,7 +194,11 @@ const server = Bun.serve<{ connId: string }>({
     }
 
     if (req.method === "GET" && url.pathname === "/auth/google") {
-      const auth = googleAuthUrl(origin);
+      // ?desktop=1 (app Electron): o token volta por deep link finfo://
+      // em vez de /?token=... — ver google-oauth.ts (state com prefixo
+      // "d1.") e o callback abaixo.
+      const desktop = url.searchParams.get("desktop") === "1";
+      const auth = googleAuthUrl(origin, { desktop });
       if (!auth) {
         return new Response(googleNotConfiguredHtml(), {
           status: 503,
@@ -213,16 +220,33 @@ const server = Bun.serve<{ connId: string }>({
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
       const errParam = url.searchParams.get("error");
+      // Fluxo desktop (Electron): o login aconteceu no navegador do
+      // sistema; a resposta volta para o app por deep link finfo://, nunca
+      // por /?token=... (isso logaria no navegador, não no app).
+      const desktop = isDesktopOAuthState(state ?? "");
+      const desktopError = (motivo: "state" | "google" | "conta") =>
+        new Response(googleDesktopErrorHtml(motivo), {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
       if (errParam) {
         console.error("[finfo] Google recusou o login no consentimento:", errParam);
+        if (desktop) return desktopError("google");
         return Response.redirect(`/?google=erro&motivo=google`, 302);
       }
       if (!code || !state) {
         console.error("[finfo] Callback do Google sem code/state.");
+        if (desktop) return desktopError("state");
         return Response.redirect(`/?google=erro&motivo=state`, 302);
       }
       try {
         const token = await exchangeCodeForSession(code, state, origin, readOAuthStateCookie(req));
+        if (desktop) {
+          return new Response(googleDesktopDoneHtml(token), {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
         return Response.redirect(`/?token=${encodeURIComponent(token)}`, 302);
       } catch (err) {
         // Nunca registrar code/token/segredo — só o motivo genérico.
@@ -231,6 +255,7 @@ const server = Bun.serve<{ connId: string }>({
           getGoogleFailureReason(err),
           err instanceof Error ? err.message : "erro desconhecido",
         );
+        if (desktop) return desktopError(getGoogleFailureReason(err));
         return Response.redirect(`/?google=erro&motivo=${getGoogleFailureReason(err)}`, 302);
       }
     }
