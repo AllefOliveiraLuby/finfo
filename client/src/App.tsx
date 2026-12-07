@@ -8,12 +8,18 @@ import type { LiveKitHealth, ScreenShareSession } from "./livekit";
 // e áudio nativo. No web, window.finfo não existe e tudo degrada sem
 // mudar o comportamento do navegador.
 import {
+  checkForUpdates,
+  downloadUpdate,
+  getAppVersion,
   isDesktopApp,
   isScreenSourceId,
   listCaptureSources,
+  onUpdateEvent,
   openGoogleAuth,
+  quitAndInstall,
   setCaptureSource,
   type CaptureSource,
+  type UpdateEvent,
 } from "./desktop";
 // Sons de voz (Task 9): o som de entrada é o arquivo divine-drop.mp3
 // (som estilo Divine do PoE, do vídeo indicado pelo usuário); o de saída é
@@ -3811,10 +3817,88 @@ export function App() {
   // direita. Aberta pela engrenagem ⚙️ do painel do usuário (e pelo nome
   // da conta). A aba lembrada na sessão é a que reabre.
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"account" | "voice" | "appearance">("account");
-  const openSettings = useCallback((tab: "account" | "voice" | "appearance") => {
+  const [settingsTab, setSettingsTab] = useState<"account" | "voice" | "appearance" | "updates">("account");
+  const openSettings = useCallback((tab: "account" | "voice" | "appearance" | "updates") => {
     setSettingsTab(tab);
     setSettingsOpen(true);
+  }, []);
+  // Atualizações do app (só no .exe): estado do updater (electron-updater).
+  // O main verifica sozinho ~12s depois de abrir e avisa por evento; o
+  // usuário também pode verificar/baixar/instalar em Configurações →
+  // Atualizações. A assinatura vive aqui (não na janela de configurações)
+  // para o evento da verificação automática não se perder quando a janela
+  // está fechada. No web não há updater — a aba mostra só o aviso.
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let cancelled = false;
+    void getAppVersion().then((v) => {
+      if (!cancelled && v) setAppVersion(v);
+    });
+    const off = onUpdateEvent((ev: UpdateEvent) => {
+      if (cancelled) return;
+      switch (ev.type) {
+        case "checking":
+          setUpdateStatus("checking");
+          setUpdateError(null);
+          break;
+        case "available":
+          setUpdateStatus("available");
+          setUpdateVersion(ev.version);
+          setUpdateError(null);
+          break;
+        case "not-available":
+          setUpdateStatus("not-available");
+          setUpdateVersion(null);
+          setUpdateError(null);
+          break;
+        case "progress":
+          setUpdateStatus("downloading");
+          setUpdateProgress(ev.percent);
+          break;
+        case "downloaded":
+          setUpdateStatus("downloaded");
+          setUpdateVersion(ev.version);
+          setUpdateProgress(100);
+          break;
+        case "error":
+          setUpdateStatus("error");
+          setUpdateError(ev.message);
+          break;
+      }
+    });
+    return () => {
+      cancelled = true;
+      off();
+    };
+  }, []);
+  const handleCheckUpdates = useCallback(async () => {
+    setUpdateStatus("checking");
+    setUpdateError(null);
+    const res = await checkForUpdates();
+    if (!res.ok && res.error === "dev") {
+      setUpdateStatus("error");
+      setUpdateError("A verificação de atualizações só funciona no app instalado — não no modo de desenvolvimento.");
+    }
+    // Nos demais casos o resultado chega pelo evento do updater.
+  }, []);
+  const handleDownloadUpdate = useCallback(async () => {
+    const res = await downloadUpdate();
+    if (!res.ok) {
+      setUpdateStatus("error");
+      setUpdateError(
+        res.error === "no-update"
+          ? "Nenhuma atualização disponível para baixar."
+          : "Não foi possível baixar a atualização. Tente de novo.",
+      );
+    }
+  }, []);
+  const handleQuitAndInstall = useCallback(async () => {
+    await quitAndInstall();
   }, []);
   const [devOpen, setDevOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
@@ -7337,6 +7421,15 @@ export function App() {
           theme={profile.theme}
           onTheme={(t) => themeMut.mutate(t)}
           themeSaving={themeMut.isPending}
+          isDesktop={isDesktopApp()}
+          appVersion={appVersion}
+          updateStatus={updateStatus}
+          updateVersion={updateVersion}
+          updateProgress={updateProgress}
+          updateError={updateError}
+          onCheckUpdates={handleCheckUpdates}
+          onDownloadUpdate={handleDownloadUpdate}
+          onQuitAndInstall={handleQuitAndInstall}
         />
       )}
 
@@ -9678,11 +9771,15 @@ function CaptureSourceModal({
 // Configurações do sistema (estilo Discord): janela com categorias na
 // lateral esquerda e o conteúdo à direita. Aberta pela engrenagem ⚙️ do
 // painel do usuário. Categorias: Minha Conta (o antigo modal de conta),
-// Voz e Vídeo (microfone, fone, redução de ruído, sons de entrada/saída)
-// e Aparência (tema). Tudo que era opção espalhada (seletor de microfone
-// da barra de voz, toggles 🎧/🔔, menu de temas do cabeçalho) vive aqui.
+// Voz e Vídeo (microfone, fone, redução de ruído, sons de entrada/saída),
+// Aparência (tema) e Atualizações (só no app de desktop: verificação,
+// download e instalação de versões novas — no web a aba mostra só o
+// aviso de que a web atualiza sozinha). Tudo que era opção espalhada
+// (seletor de microfone da barra de voz, toggles 🎧/🔔, menu de temas do
+// cabeçalho) vive aqui.
 // ---------------------------------------------------------------------------
-type SettingsTab = "account" | "voice" | "appearance";
+type SettingsTab = "account" | "voice" | "appearance" | "updates";
+type UpdateStatus = "idle" | "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
 
 function SystemSettings({
   tab,
@@ -9698,6 +9795,15 @@ function SystemSettings({
   theme,
   onTheme,
   themeSaving,
+  isDesktop,
+  appVersion,
+  updateStatus,
+  updateVersion,
+  updateProgress,
+  updateError,
+  onCheckUpdates,
+  onDownloadUpdate,
+  onQuitAndInstall,
 }: {
   tab: SettingsTab;
   onTab: (t: SettingsTab) => void;
@@ -9712,12 +9818,41 @@ function SystemSettings({
   theme: string;
   onTheme: (t: "dark" | "graphite" | "nebula") => void;
   themeSaving: boolean;
+  /** true só no app de desktop (.exe); no web a aba Atualizações é só aviso. */
+  isDesktop: boolean;
+  /** Versão do app instalado (package.json); null enquanto carrega. */
+  appVersion: string | null;
+  updateStatus: UpdateStatus;
+  /** Versão da atualização disponível/baixada, quando houver. */
+  updateVersion: string | null;
+  /** Progresso do download, 0–100. */
+  updateProgress: number;
+  /** Mensagem de erro do updater, já em pt-BR, quando houver. */
+  updateError: string | null;
+  onCheckUpdates: () => void;
+  onDownloadUpdate: () => void;
+  onQuitAndInstall: () => void;
 }) {
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: "account", label: "👤 Minha Conta" },
     { id: "voice", label: "🎙️ Voz e Vídeo" },
     { id: "appearance", label: "🎨 Aparência" },
+    { id: "updates", label: "🔄 Atualizações" },
   ];
+  const updateStatusText =
+    updateStatus === "idle"
+      ? "Ainda não verificado nesta sessão — o app verifica sozinho logo depois de abrir."
+      : updateStatus === "checking"
+        ? "Verificando atualizações…"
+        : updateStatus === "available"
+          ? `Nova versão disponível: v${updateVersion ?? "?"} — baixe quando quiser.`
+          : updateStatus === "not-available"
+            ? "Você já está na versão mais recente. 🎉"
+            : updateStatus === "downloading"
+              ? `Baixando atualização… ${updateProgress}%`
+              : updateStatus === "downloaded"
+                ? `Atualização v${updateVersion ?? "?"} baixada e pronta para instalar.`
+                : "Não foi possível verificar atualizações.";
   const micValue = voice.micDevices.some((d) => d.deviceId === voice.selectedMicId)
     ? voice.selectedMicId
     : (voice.micDevices[0]?.deviceId ?? "");
@@ -9971,6 +10106,75 @@ function SystemSettings({
                   </button>
                 ))}
               </div>
+            </div>
+          )}
+          {tab === "updates" && (
+            <div className="space-y-6">
+              <div>
+                <h4 className="font-bold text-base">🔄 Atualizações</h4>
+                <p className="text-xs text-[var(--dim)] mt-0.5">
+                  O app verifica se há versão nova sozinho alguns segundos depois de abrir. Você também pode verificar, baixar e instalar por aqui — o app nunca reinicia sozinho.
+                </p>
+              </div>
+              {!isDesktop ? (
+                <p className="text-sm text-[var(--dim)] px-3 py-3 rounded-xl bg-black/30 border border-[var(--border)]">
+                  Você está usando o FinFo na web — a versão da web atualiza sozinha quando a página é recarregada. A verificação de atualizações é só para o app instalado no Windows.
+                </p>
+              ) : (
+                <>
+                  <section className="space-y-3">
+                    <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+                      <span className="text-sm font-semibold">Versão instalada</span>
+                      <span className="text-sm font-mono">{appVersion ?? "…"}</span>
+                    </div>
+                    <p className="text-sm text-[var(--dim)] px-1">{updateStatusText}</p>
+                    {updateStatus === "downloading" && (
+                      <div>
+                        <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                          <div className="h-full bg-emerald-400 transition-all" style={{ width: `${Math.min(100, Math.max(0, updateProgress))}%` }} />
+                        </div>
+                        <p className="text-[11px] text-[var(--dim)] mt-1">{updateProgress}% baixado — não feche o app até terminar.</p>
+                      </div>
+                    )}
+                    {updateStatus === "error" && updateError && (
+                      <p className="text-sm text-red-300 px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/30">{updateError}</p>
+                    )}
+                  </section>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={onCheckUpdates}
+                      disabled={updateStatus === "checking" || updateStatus === "downloading"}
+                      className="text-sm font-semibold px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] disabled:opacity-40"
+                    >
+                      🔄 Verificar atualizações
+                    </button>
+                    {updateStatus === "available" && updateVersion && (
+                      <button
+                        type="button"
+                        onClick={onDownloadUpdate}
+                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200"
+                      >
+                        ⬇️ Baixar atualização (v{updateVersion})
+                      </button>
+                    )}
+                    {updateStatus === "downloaded" && (
+                      <button
+                        type="button"
+                        onClick={onQuitAndInstall}
+                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200"
+                      >
+                        ↻ Reiniciar e instalar{updateVersion ? ` (v${updateVersion})` : ""}
+                      </button>
+                    )}
+                  </div>
+                  {updateStatus === "downloaded" && (
+                    <p className="text-[11px] text-[var(--dim)]">
+                      A atualização já está baixada. Ao clicar, o app fecha, instala e abre de novo na versão nova. Se fechar o app sem instalar, ela instala sozinha no fechamento.
+                    </p>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>
