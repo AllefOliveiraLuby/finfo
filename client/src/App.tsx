@@ -7,8 +7,23 @@ import type { LiveKitHealth, ScreenShareSession } from "./livekit";
 // Sons de voz (Task 9): o som de entrada é o arquivo divine-drop.mp3
 // (som estilo Divine do PoE, do vídeo indicado pelo usuário); o de saída é
 // o arquivo chaos-saida.wav (estilo Chaos). Viram assets do build.
+// Desde a escolha de sons, o usuário pode trocar entrada/saída entre
+// Divine, Chaos, Sino, Pop e Nenhum — ver VOICE_CUE_SOUNDS abaixo
+// (sino.wav e pop.wav são sintetizados no mesmo padrão do chaos-saida.wav).
 import divineDropUrl from "./sounds/divine-drop.mp3";
 import chaosSaidaUrl from "./sounds/chaos-saida.wav";
+import sinoUrl from "./sounds/sino.wav";
+import popUrl from "./sounds/pop.wav";
+
+// Sons de entrada/saída da voz que o usuário pode escolher em
+// Configurações do sistema → Voz e Vídeo. "none" = sem som.
+const VOICE_CUE_SOUNDS: { id: string; label: string; url: string | null }[] = [
+  { id: "divine", label: "Divine (PoE)", url: divineDropUrl },
+  { id: "chaos", label: "Chaos (PoE)", url: chaosSaidaUrl },
+  { id: "sino", label: "Sino", url: sinoUrl },
+  { id: "pop", label: "Pop", url: popUrl },
+  { id: "none", label: "Nenhum", url: null },
+];
 
 // O SDK do LiveKit (Go Live) pesa ~1 MB e só faz sentido para quem entra na
 // voz ou transmite tela: ele é carregado sob demanda, e o bundle inicial do
@@ -1071,6 +1086,14 @@ type VoiceApi = {
   selectedMicId: string;
   selectMic: (deviceId: string) => void;
   refreshMicDevices: () => Promise<{ deviceId: string; label: string }[]>;
+  // Saída de áudio (Fone): lista de audiooutput, dispositivo escolhido e
+  // se o navegador permite escolher a saída (setSinkId). Sem suporte, o
+  // seletor some e a saída segue a do sistema.
+  outputDevices: { deviceId: string; label: string }[];
+  selectedOutputId: string;
+  selectOutput: (deviceId: string) => void;
+  refreshOutputDevices: () => Promise<{ deviceId: string; label: string }[]>;
+  supportsOutputSelection: boolean;
   joining: boolean;
   clearMicError: () => void;
   join: (roomId: string) => Promise<void>;
@@ -1095,6 +1118,17 @@ type VoiceApi = {
   // Sons de entrada/saída da voz (Task 9): estilo Divine / estilo Chaos.
   voiceSounds: boolean;
   toggleVoiceSounds: () => void;
+  // Som de entrada/saída escolhido (id de VOICE_CUE_SOUNDS) + prévia.
+  joinSound: string;
+  leaveSound: string;
+  setJoinSound: (id: string) => void;
+  setLeaveSound: (id: string) => void;
+  previewVoiceCue: (kind: "join" | "leave") => void;
+  // Áudio remoto bloqueado pelo navegador (autoplay): true quando o play()
+  // do áudio do outro usuário foi recusado; resumeRemoteAudio tenta de
+  // novo (gesto do usuário) e limpa a flag quando volta a tocar.
+  audioBlocked: boolean;
+  resumeRemoteAudio: () => void;
 };
 
 // Maps a getUserMedia failure to what the user can actually do about it, in
@@ -1111,7 +1145,7 @@ function describeMicError(e: unknown, permState: string | null): string {
     case "PermissionDeniedError":
     case "SecurityError":
       if (permState === "granted") {
-        return "O Chrome informa que a permissão do microfone JÁ está liberada para este site, mas a captura foi recusada ao abrir o dispositivo. Isso acontece quando o microfone padrão do Chrome está indisponível (fone Bluetooth desligado, microfone virtual ou desconectado) ou quando o sistema bloqueia o Chrome. Faça isto: 1) escolha outro microfone no seletor ao lado do botão de entrar na voz; 2) em chrome://settings/content/microphone, confira qual microfone está marcado como Padrão; 3) no Windows, Configurações → Privacidade e segurança → Microfone → ative 'Permitir que os aplicativos acessem seu microfone' e 'Permitir que os aplicativos de área de trabalho acessem seu microfone'; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone → libere o Chrome. Depois clique em Tentar de novo.";
+        return "O Chrome informa que a permissão do microfone JÁ está liberada para este site, mas a captura foi recusada ao abrir o dispositivo. Isso acontece quando o microfone padrão do Chrome está indisponível (fone Bluetooth desligado, microfone virtual ou desconectado) ou quando o sistema bloqueia o Chrome. Faça isto: 1) escolha outro microfone em Configurações do sistema (⚙️ no painel do usuário, embaixo à esquerda) → Voz e Vídeo → Microfone; 2) em chrome://settings/content/microphone, confira qual microfone está marcado como Padrão; 3) no Windows, Configurações → Privacidade e segurança → Microfone → ative 'Permitir que os aplicativos acessem seu microfone' e 'Permitir que os aplicativos de área de trabalho acessem seu microfone'; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone → libere o Chrome. Depois clique em Tentar de novo.";
       }
       return "A permissão do microfone foi negada ou bloqueada. Para liberar: clique no ícone de cadeado/microfone na barra de endereços do navegador e defina Microfone como Permitir para este site; no Windows, confira Configurações → Privacidade e segurança → Microfone; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone (libere o navegador ou o app Muse). Depois clique em Tentar de novo. Se nenhum aviso de permissão aparecer nesta janela, abra o FinFo direto no Chrome ou no Edge.";
     case "NotFoundError":
@@ -1205,6 +1239,42 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     }
   });
   const voiceSoundsRef = useRef(voiceSounds);
+  // Som de entrada/saída escolhido (id de VOICE_CUE_SOUNDS): Divine ao
+  // entrar e Chaos ao sair por padrão, lembrados entre sessões.
+  const [joinSound, setJoinSoundState] = useState(() => {
+    try {
+      return localStorage.getItem("finfo_join_sound") ?? "divine";
+    } catch {
+      return "divine";
+    }
+  });
+  const [leaveSound, setLeaveSoundState] = useState(() => {
+    try {
+      return localStorage.getItem("finfo_leave_sound") ?? "chaos";
+    } catch {
+      return "chaos";
+    }
+  });
+  const joinSoundRef = useRef(joinSound);
+  const leaveSoundRef = useRef(leaveSound);
+  // Dispositivo de saída (Fone): "" = padrão do sistema. Lembrado.
+  const [outputDevices, setOutputDevices] = useState<{ deviceId: string; label: string }[]>([]);
+  const [selectedOutputId, setSelectedOutputId] = useState<string>(() => {
+    try {
+      return localStorage.getItem("finfo_output_device") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const selectedOutputRef = useRef(selectedOutputId);
+  // Áudio remoto bloqueado pelo navegador (ver playRemote): a barra de
+  // voz mostra o aviso e o botão de liberar enquanto for true.
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const audioBlockedRef = useRef(false);
+  const setAudioBlockedBoth = useCallback((v: boolean) => {
+    audioBlockedRef.current = v;
+    setAudioBlocked(v);
+  }, []);
   const participantsRef = useRef<Participant[]>([]);
   // Última lista de participantes vista: o diff dela dispara os sons de
   // entrada/saída. null = ainda não entramos (não toca som de quem já
@@ -1327,20 +1397,140 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     }
   }, []);
 
+  const setJoinSound = useCallback((id: string) => {
+    const valid = VOICE_CUE_SOUNDS.some((s) => s.id === id) ? id : "divine";
+    joinSoundRef.current = valid;
+    setJoinSoundState(valid);
+    try {
+      localStorage.setItem("finfo_join_sound", valid);
+    } catch {
+      /* best-effort */
+    }
+  }, []);
+
+  const setLeaveSound = useCallback((id: string) => {
+    const valid = VOICE_CUE_SOUNDS.some((s) => s.id === id) ? id : "chaos";
+    leaveSoundRef.current = valid;
+    setLeaveSoundState(valid);
+    try {
+      localStorage.setItem("finfo_leave_sound", valid);
+    } catch {
+      /* best-effort */
+    }
+  }, []);
+
+  // Direciona um elemento de áudio para o fone escolhido (setSinkId).
+  // Navegadores sem suporte (Safari, Firefox) ignoram: a saída segue a
+  // do sistema. "" = dispositivo padrão do sistema.
+  const applyOutputSink = useCallback((el: HTMLAudioElement) => {
+    const sink = selectedOutputRef.current;
+    const withSink = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+    if (typeof withSink.setSinkId !== "function") return;
+    void withSink.setSinkId(sink).catch(() => undefined);
+  }, []);
+
+  // Toca o áudio remoto de um peer de forma explícita. CORREÇÃO do "não
+  // escuto o outro usuário": antes o código confiava SÓ no atributo
+  // autoplay do <audio>. O Chrome só deixa tocar com som depois de um
+  // gesto do usuário (ou MEI alto) — e a faixa remota costuma chegar
+  // segundos depois do clique de entrar na voz (voiceJoin + poll de
+  // sinalização de 1,2 s + troca de oferta/resposta + ICE), quando a
+  // ativação transitória já expirou; quando o OUTRO entra depois de
+  // nós, nem gesto recente há. O autoplay era recusado em silêncio, sem
+  // erro, sem retry e sem nada na tela: o elemento ficava pausado para
+  // sempre. Agora o play() é chamado de verdade, a recusa (NotAllowed)
+  // acende o aviso na barra de voz e o próximo gesto do usuário tenta
+  // de novo (ver o efeito abaixo).
+  const playRemote = useCallback(
+    (entry: PeerConn) => {
+      const el = entry.audioEl;
+      if (!el.srcObject) return;
+      // A cadeia de ganho (volume por usuário) passa por um AudioContext:
+      // se ele estiver suspenso, o som não sai mesmo com o elemento
+      // tocando — retoma aqui, dentro do gesto/fluxo de entrada.
+      ensureAudioCtx();
+      let p: Promise<void> | undefined;
+      try {
+        p = el.play();
+      } catch {
+        return;
+      }
+      if (!p) return;
+      p.then(() => {
+        if (audioBlockedRef.current) setAudioBlockedBoth(false);
+      }).catch((e: unknown) => {
+        if ((e as { name?: string } | null)?.name === "NotAllowedError") setAudioBlockedBoth(true);
+      });
+    },
+    [setAudioBlockedBoth],
+  );
+
+  // Tenta liberar o áudio remoto: retoma o AudioContext e dá play() em
+  // todos os áudios dos peers. Chamado pelo botão do aviso e por qualquer
+  // gesto do usuário enquanto o áudio estiver bloqueado.
+  const resumeRemoteAudio = useCallback(() => {
+    ensureAudioCtx();
+    for (const entry of pcsRef.current.values()) {
+      if (entry.audioEl.srcObject) playRemote(entry);
+    }
+  }, [playRemote]);
+
+  // Enquanto o áudio remoto estiver bloqueado, o próximo gesto do usuário
+  // (clique ou tecla) tenta liberar o som — o Discord faz o mesmo ao
+  // retomar o contexto de áudio no primeiro gesto.
+  useEffect(() => {
+    if (!audioBlocked) return;
+    const onGesture = () => resumeRemoteAudio();
+    window.addEventListener("pointerdown", onGesture);
+    window.addEventListener("keydown", onGesture);
+    return () => {
+      window.removeEventListener("pointerdown", onGesture);
+      window.removeEventListener("keydown", onGesture);
+    };
+  }, [audioBlocked, resumeRemoteAudio]);
+
   // Sons de entrada/saída (Task 9): tocam para quem JÁ está na sala quando
   // outro entra/sai; nunca para quem está entrando/saindo, e nunca quando
   // ensurdecido. O áudio só toca depois de um gesto do usuário (entrar na
-  // voz), então o autoplay não bloqueia.
-  const playVoiceCue = useCallback((kind: "join" | "leave") => {
-    if (!voiceSoundsRef.current || deafenedRef.current) return;
-    try {
-      const audio = new Audio(kind === "join" ? divineDropUrl : chaosSaidaUrl);
-      audio.volume = 0.6;
-      void audio.play().catch(() => undefined);
-    } catch {
-      /* sem som */
-    }
-  }, []);
+  // voz), então o autoplay não bloqueia. O som usado é o escolhido em
+  // Configurações → Voz e Vídeo (Divine/Chaos por padrão); "Nenhum" silencia.
+  const playVoiceCue = useCallback(
+    (kind: "join" | "leave") => {
+      if (!voiceSoundsRef.current || deafenedRef.current) return;
+      const soundId = kind === "join" ? joinSoundRef.current : leaveSoundRef.current;
+      const url = VOICE_CUE_SOUNDS.find((s) => s.id === soundId)?.url ?? null;
+      if (!url) return;
+      try {
+        const audio = new Audio(url);
+        audio.volume = 0.6;
+        applyOutputSink(audio);
+        void audio.play().catch(() => undefined);
+      } catch {
+        /* sem som */
+      }
+    },
+    [applyOutputSink],
+  );
+
+  // Prévia do som escolhido: toca o som de entrada ou de saída (respeita
+  // o fone escolhido; ignora o toggle de sons, porque é um teste manual).
+  const previewVoiceCue = useCallback(
+    (kind: "join" | "leave") => {
+      if (deafenedRef.current) return;
+      const soundId = kind === "join" ? joinSoundRef.current : leaveSoundRef.current;
+      const url = VOICE_CUE_SOUNDS.find((s) => s.id === soundId)?.url ?? null;
+      if (!url) return;
+      try {
+        const audio = new Audio(url);
+        audio.volume = 0.6;
+        applyOutputSink(audio);
+        void audio.play().catch(() => undefined);
+      } catch {
+        /* sem som */
+      }
+    },
+    [applyOutputSink],
+  );
 
   // Diff da lista de participantes: entrada/saída de outro membro toca o
   // som correspondente. A primeira lista (quando entramos) não toca nada.
@@ -1418,6 +1608,52 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     }
   }, []);
 
+  // Lista os dispositivos de SAÍDA (fones/caixas) que o Chrome vê.
+  // Rótulos só vêm populados com permissão de microfone; sem rótulo,
+  // oferece "Fone 1/2" com o deviceId estável.
+  const refreshOutputDevices = useCallback(async (): Promise<{ deviceId: string; label: string }[]> => {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const seen = new Set<string>();
+      const list: { deviceId: string; label: string }[] = [];
+      let unnamed = 0;
+      for (const d of all) {
+        if (d.kind !== "audiooutput" || !d.deviceId || seen.has(d.deviceId)) continue;
+        seen.add(d.deviceId);
+        if (d.deviceId === "default") {
+          list.unshift({ deviceId: d.deviceId, label: d.label || "Fone padrão do sistema" });
+        } else if (d.label) {
+          list.push({ deviceId: d.deviceId, label: d.label });
+        } else {
+          unnamed += 1;
+          list.push({ deviceId: d.deviceId, label: `Fone ${unnamed}` });
+        }
+      }
+      setOutputDevices(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  // Troca o fone de saída e aplica a TODOS os áudios remotos já abertos
+  // (e aos próximos, via createPeer). "" = padrão do sistema.
+  const selectOutput = useCallback(
+    (deviceId: string) => {
+      selectedOutputRef.current = deviceId;
+      setSelectedOutputId(deviceId);
+      try {
+        if (deviceId) localStorage.setItem("finfo_output_device", deviceId);
+        else localStorage.removeItem("finfo_output_device");
+      } catch {
+        /* storage is best-effort */
+      }
+      for (const entry of pcsRef.current.values()) applyOutputSink(entry.audioEl);
+    },
+    [applyOutputSink],
+  );
+
   useEffect(() => {
     void loadLiveKit()
       .then((m) => m.fetchLiveKitHealth())
@@ -1431,11 +1667,15 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
 
   useEffect(() => {
     void refreshMicDevices();
+    void refreshOutputDevices();
     if (!navigator.mediaDevices?.addEventListener) return;
-    const onChange = () => void refreshMicDevices();
+    const onChange = () => {
+      void refreshMicDevices();
+      void refreshOutputDevices();
+    };
     navigator.mediaDevices.addEventListener("devicechange", onChange);
     return () => navigator.mediaDevices.removeEventListener("devicechange", onChange);
-  }, [refreshMicDevices]);
+  }, [refreshMicDevices, refreshOutputDevices]);
 
   // Applies one ladder tier: caps the capture itself (less CPU to encode)
   // and the sender (bitrate/FPS ceiling, frames win over resolution).
@@ -1554,6 +1794,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       const audioEl = document.createElement("audio");
       audioEl.autoplay = true;
       audioEl.muted = deafenedRef.current;
+      applyOutputSink(audioEl);
       if (audioHostRef.current) audioHostRef.current.appendChild(audioEl);
       const entry: PeerConn = {
         pc,
@@ -1633,6 +1874,9 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         if (track.kind === "audio") {
           audioEl.srcObject = entry.remoteStream;
           attachAnalyser(remoteId, entry.remoteStream);
+          // Não basta confiar no autoplay (ver playRemote): dá o play de
+          // verdade quando a faixa remota chega.
+          playRemote(entry);
         } else if (track.kind === "video") {
           setRemoteScreen({ peerId: remoteId, stream: entry.remoteStream });
           track.onended = () => setRemoteScreen((cur) => (cur && cur.peerId === remoteId ? null : cur));
@@ -1662,7 +1906,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       };
       return entry;
     },
-    [attachAnalyser, peerId],
+    [applyOutputSink, attachAnalyser, peerId, playRemote],
   );
 
   // Sinalização WebRTC (oferta/resposta/ICE) de uma sala. A sala vem por
@@ -2045,6 +2289,59 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     [acquireMic, attachAnalyser, handleParticipantChange, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
   );
 
+  // Troca o microfone no meio da chamada: adquire o novo dispositivo e
+  // substitui a faixa em todas as conexões (replaceTrack), sem sair da
+  // voz. Fora da voz, só grava a escolha para a próxima entrada. Se o
+  // novo microfone falhar, a chamada segue com o microfone antigo e a
+  // seleção volta para ele (o acquireMic já mostra o erro).
+  const switchMic = useCallback(
+    async (deviceId: string) => {
+      const prev = selectedMicRef.current;
+      selectMic(deviceId);
+      if (!roomRef.current || !localStreamRef.current) return;
+      const stream = await acquireMic();
+      if (!stream) {
+        selectMic(prev);
+        return;
+      }
+      const old = localStreamRef.current;
+      const newTrack = stream.getAudioTracks()[0];
+      localStreamRef.current = stream;
+      if (newTrack) {
+        for (const entry of pcsRef.current.values()) {
+          const sender = entry.pc.getSenders().find((s) => s.track?.kind === "audio");
+          if (sender) void sender.replaceTrack(newTrack).catch(() => undefined);
+        }
+        attachAnalyser(peerId, stream);
+      }
+      old.getTracks().forEach((t) => t.stop());
+      notify("🎙️ Microfone trocado.");
+    },
+    [acquireMic, attachAnalyser, notify, peerId, selectMic],
+  );
+
+  // Dispositivo desconectado no meio do uso: se o microfone escolhido
+  // sumiu, volta para o padrão (re-adquire sem quebrar a chamada); se o
+  // fone escolhido sumiu, volta para a saída padrão do sistema.
+  useEffect(() => {
+    if (!navigator.mediaDevices?.addEventListener) return;
+    const onChange = () => {
+      void (async () => {
+        const mics = await refreshMicDevices();
+        const outs = await refreshOutputDevices();
+        const micId = selectedMicRef.current;
+        if (micId && !mics.some((d) => d.deviceId === micId)) {
+          if (roomRef.current && localStreamRef.current) void switchMic("");
+          else selectMic("");
+        }
+        const outId = selectedOutputRef.current;
+        if (outId && !outs.some((d) => d.deviceId === outId)) selectOutput("");
+      })();
+    };
+    navigator.mediaDevices.addEventListener("devicechange", onChange);
+    return () => navigator.mediaDevices.removeEventListener("devicechange", onChange);
+  }, [refreshMicDevices, refreshOutputDevices, selectMic, selectOutput, switchMic]);
+
   // Heartbeat + signaling poll while connected
   useEffect(() => {
     if (!voiceRoomId) return;
@@ -2301,8 +2598,16 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     micDetail,
     micDevices,
     selectedMicId,
-    selectMic,
+    // O selectMic exposto já troca no meio da chamada (replaceTrack);
+    // fora da voz, só grava a escolha para a próxima entrada.
+    selectMic: switchMic,
     refreshMicDevices,
+    outputDevices,
+    selectedOutputId,
+    selectOutput,
+    refreshOutputDevices,
+    supportsOutputSelection:
+      typeof (HTMLAudioElement.prototype as unknown as { setSinkId?: unknown }).setSinkId === "function",
     joining,
     clearMicError: () => {
       setMicError(null);
@@ -2328,6 +2633,13 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     togglePeerMute,
     voiceSounds,
     toggleVoiceSounds,
+    joinSound,
+    leaveSound,
+    setJoinSound,
+    setLeaveSound,
+    previewVoiceCue,
+    audioBlocked,
+    resumeRemoteAudio,
   };
 }
 
@@ -3239,10 +3551,20 @@ export function App() {
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [view, setView] = useState<"arena" | "sanctuary">("arena");
-  const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags" | "trade" | "account">(null);
+  const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags" | "trade">(null);
+  // Configurações do sistema (estilo Discord): janela com categorias na
+  // lateral esquerda (Minha Conta, Voz e Vídeo, Aparência) e o conteúdo à
+  // direita. Aberta pela engrenagem ⚙️ do painel do usuário (e pelo nome
+  // da conta). A aba lembrada na sessão é a que reabre.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"account" | "voice" | "appearance">("account");
+  const openSettings = useCallback((tab: "account" | "voice" | "appearance") => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
   const [devOpen, setDevOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  // (o menu de temas do cabeçalho foi movido para Configurações → Aparência)
   const [invitePrefill, setInvitePrefill] = useState("");
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [pvTarget, setPvTarget] = useState<Member | null>(null);
@@ -3656,7 +3978,7 @@ export function App() {
         setModal(null);
         setPvTarget(null);
         setGroupMenuOpen(false);
-        setThemeMenuOpen(false);
+        setSettingsOpen(false);
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "m" && voice.voiceRoomId) {
         e.preventDefault();
@@ -4435,7 +4757,8 @@ export function App() {
     );
   }
 
-  const themeName = profile.theme === "graphite" ? "Grafite" : profile.theme === "nebula" ? "Nebula" : "Dark";
+  // (o nome do tema vivia no menu de temas do cabeçalho, movido para
+  // Configurações do sistema → Aparência)
   const otherRoomName = groups.flatMap((g) => g.rooms).find((r) => r.id === voice.voiceRoomId)?.name;
 
   // Powers usable in this chat: the ones the user owns — in a Supreme group,
@@ -4519,7 +4842,7 @@ export function App() {
         </div>
         <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           {m.isSelf && (
-            <button type="button" onClick={() => setModal("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
+            <button type="button" onClick={() => openSettings("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
               ✏️
             </button>
           )}
@@ -4660,7 +4983,6 @@ export function App() {
             type="button"
             onClick={() => {
               setGroupMenuOpen((o) => !o);
-              setThemeMenuOpen(false);
             }}
             aria-label="Selecionar grupo privado"
             className={`${btnGhost} flex items-center gap-2 font-medium`}
@@ -4771,7 +5093,7 @@ export function App() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setModal("account")}
+            onClick={() => openSettings("account")}
             aria-label="Minha conta"
             title="Minha conta"
             className="flex items-center gap-2 bg-[var(--surface-2)] border border-[var(--border-strong)] pl-1.5 pr-3 py-1.5 rounded-lg text-xs font-semibold hover:border-[var(--accent)]/50 transition"
@@ -4801,46 +5123,6 @@ export function App() {
             <span className="mono">{profile.coins.toLocaleString("pt-BR")}</span>
             <span className="text-[10px] text-[var(--dim)]">+1k</span>
           </button>
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setThemeMenuOpen((o) => !o);
-                setGroupMenuOpen(false);
-              }}
-              aria-label="Alterar tema visual"
-              className={`${btnGhost} flex items-center gap-1.5 text-xs`}
-            >
-              🎨 {themeName}
-            </button>
-            {themeMenuOpen && (
-              <>
-                <button type="button" aria-label="Fechar menu de temas" className="fixed inset-0 z-10 cursor-default" onClick={() => setThemeMenuOpen(false)} />
-                <div className="absolute right-0 mt-2 w-48 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] shadow-2xl p-1.5 z-20 space-y-1">
-                  {(
-                    [
-                      ["dark", "🌑 Dark (Padrão)"],
-                      ["graphite", "🪨 Grafite"],
-                      ["nebula", "🌌 Nebula Colorido"],
-                    ] as const
-                  ).map(([t, label]) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => {
-                        themeMut.mutate(t);
-                        setThemeMenuOpen(false);
-                      }}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10 flex items-center justify-between"
-                    >
-                      <span>{label}</span>
-                      {profile.theme === t && <span className="text-emerald-400">✓</span>}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
         </div>
       </header>
 
@@ -4986,7 +5268,7 @@ export function App() {
 
             {/* Painel de voz (estilo Discord) — mic, fone e tela embaixo dos canais */}
             <div className="bg-black/40 border-t border-[var(--border)] p-2.5 flex items-center gap-2 shrink-0" aria-label="Painel de voz">
-              <button type="button" onClick={() => setModal("account")} title="Minha Conta — clique para alterar seu nome" aria-label="Minha conta" className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-lg hover:bg-white/5 px-1 py-0.5 -ml-1">
+              <button type="button" onClick={() => openSettings("account")} title="Minha Conta — clique para alterar seu nome" aria-label="Minha conta" className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-lg hover:bg-white/5 px-1 py-0.5 -ml-1">
                 <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-sm font-bold shrink-0">
                   {account.displayName.charAt(0).toUpperCase()}
                 </span>
@@ -5000,26 +5282,8 @@ export function App() {
                   <button type="button" onClick={voice.toggleMute} title="Silenciar microfone (Ctrl+M)" aria-label="Silenciar microfone" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     {voice.muted ? "🔇" : "🎙️"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={voice.toggleNoiseReduction}
-                    title={voice.noiseReduction ? "Redução de ruído ligada — clique para desligar" : "Redução de ruído desligada — clique para ligar (corta barulho de fundo: ventilador, teclado, rua)"}
-                    aria-label="Redução de ruído do microfone"
-                    className={`px-2 py-1.5 rounded-lg border text-xs hover:bg-white/10 ${voice.noiseReduction ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                  >
-                    🎧
-                  </button>
                   <button type="button" onClick={voice.toggleDeafen} title="Ensurdecer (não ouvir ninguém)" aria-label="Ensurdecer" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     {voice.deafened ? "🔕" : "🔊"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={voice.toggleVoiceSounds}
-                    title="Sons de entrada/saída da voz (estilo Divine ao entrar, estilo Chaos ao sair)"
-                    aria-label="Sons de entrada e saída da voz"
-                    className={`shrink-0 px-2 py-1.5 rounded-lg border text-xs hover:bg-white/10 ${voice.voiceSounds ? "bg-violet-500/20 border-violet-500/40 text-violet-300" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                  >
-                    🔔
                   </button>
                   <button type="button" onClick={() => void voice.toggleShare()} title="Transmitir tela (Ctrl+Shift+S)" aria-label="Transmitir tela" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
                     🖥️
@@ -5052,6 +5316,15 @@ export function App() {
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                onClick={() => openSettings("voice")}
+                title="Configurações do sistema — Voz e Vídeo, sons e aparência"
+                aria-label="Configurações do sistema"
+                className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10"
+              >
+                ⚙️
+              </button>
             </div>
 
             {navMode === "group" && (
@@ -5322,30 +5595,6 @@ export function App() {
                   <div className="flex items-center gap-1.5 flex-wrap shrink-0">
                     {!inThisRoomVoice ? (
                       <>
-                        {voice.micDevices.length > 0 && (
-                          <select
-                            aria-label="Selecionar microfone"
-                            title="Microfone usado na voz. Se o padrão do Chrome estiver quebrado (Bluetooth desligado, dispositivo virtual), escolha outro aqui."
-                            value={voice.micDevices.some((d) => d.deviceId === voice.selectedMicId) ? voice.selectedMicId : (voice.micDevices[0]?.deviceId ?? "")}
-                            onChange={(e) => voice.selectMic(e.target.value)}
-                            className="max-w-[210px] px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs text-[var(--text)] outline-none"
-                          >
-                            {voice.micDevices.map((d) => (
-                              <option key={d.deviceId} value={d.deviceId}>
-                                🎙️ {d.label}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        <button
-                          type="button"
-                          onClick={voice.toggleNoiseReduction}
-                          title={`Redução de ruído do microfone: ${voice.noiseReduction ? "ligada" : "desligada"} — corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica.`}
-                          aria-label="Redução de ruído do microfone"
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                        >
-                          🎧
-                        </button>
                         <button
                           type="button"
                           onClick={() => void voice.join(room.id)}
@@ -5369,30 +5618,12 @@ export function App() {
                         </button>
                         <button
                           type="button"
-                          onClick={voice.toggleNoiseReduction}
-                          title={`Redução de ruído do microfone: ${voice.noiseReduction ? "ligada" : "desligada"} — corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica.`}
-                          aria-label="Redução de ruído do microfone"
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.noiseReduction ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                        >
-                          🎧
-                        </button>
-                        <button
-                          type="button"
                           onClick={voice.toggleDeafen}
                           title={voice.deafened ? "Ensurdecido — clique para voltar a ouvir" : "Ensurdecer (não ouvir ninguém)"}
                           aria-label={voice.deafened ? "Voltar a ouvir" : "Ensurdecer"}
                           className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.deafened ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
                           {voice.deafened ? "🔕" : "🔊"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={voice.toggleVoiceSounds}
-                          title={`Sons de entrada/saída da voz: ${voice.voiceSounds ? "ligados" : "desligados"} (estilo Divine ao entrar, estilo Chaos ao sair). Não toca quando ensurdecido.`}
-                          aria-label="Sons de entrada e saída da voz"
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.voiceSounds ? "bg-violet-500/20 text-violet-300 border-violet-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                        >
-                          🔔
                         </button>
                         <button
                           type="button"
@@ -5477,22 +5708,13 @@ export function App() {
                     {voice.micDetail && <p className="mono text-[11px] text-rose-300/80 mt-1.5 break-words">{voice.micDetail}</p>}
                     {voice.micDevices.length > 1 && (
                       <div className="flex items-center gap-2 mt-2 flex-wrap">
-                        <label htmlFor="mic-retry-select" className="text-rose-200 font-medium">
-                          Tentar com outro microfone:
-                        </label>
-                        <select
-                          id="mic-retry-select"
-                          aria-label="Selecionar microfone para tentar de novo"
-                          value={voice.micDevices.some((d) => d.deviceId === voice.selectedMicId) ? voice.selectedMicId : (voice.micDevices[0]?.deviceId ?? "")}
-                          onChange={(e) => voice.selectMic(e.target.value)}
-                          className="max-w-[240px] px-2 py-1.5 rounded bg-[var(--surface-2)] border border-rose-500/30 text-xs text-[var(--text)] outline-none"
+                        <button
+                          type="button"
+                          onClick={() => openSettings("voice")}
+                          className="px-2.5 py-1.5 rounded bg-white/5 hover:bg-white/10 border border-rose-500/30 text-xs font-semibold text-rose-100"
                         >
-                          {voice.micDevices.map((d) => (
-                            <option key={d.deviceId} value={d.deviceId}>
-                              🎙️ {d.label}
-                            </option>
-                          ))}
-                        </select>
+                          ⚙️ Trocar microfone em Configurações → Voz e Vídeo
+                        </button>
                       </div>
                     )}
                   </div>
@@ -5514,6 +5736,21 @@ export function App() {
                       ✕
                     </button>
                   </div>
+                </div>
+              )}
+
+              {allowed && voice.audioBlocked && inThisRoomVoice && (
+                <div role="alert" className="rounded-lg px-3 py-2.5 bg-amber-500/10 border border-amber-500/40 text-xs text-amber-100 flex items-start justify-between gap-3">
+                  <p className="leading-relaxed">
+                    <strong>🔇 O navegador bloqueou o áudio da voz.</strong> Você pode estar sem ouvir os outros. Clique em liberar o som (ou clique em qualquer lugar da tela).
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => voice.resumeRemoteAudio()}
+                    className="px-2.5 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold shrink-0"
+                  >
+                    🔊 Liberar som
+                  </button>
                 </div>
               )}
 
@@ -6747,17 +6984,22 @@ export function App() {
         </Modal>
       )}
 
-      {modal === "account" && (
-        <Modal title="👤 Minha Conta" onClose={() => setModal(null)}>
-          <AccountPanel
-            account={account}
-            token={sessionToken}
-            onLogout={() => logoutMut.mutate()}
-            notify={notify}
-            onSaveName={(name) => updateDisplayNameMut.mutate(name)}
-            savingName={updateDisplayNameMut.isPending}
-          />
-        </Modal>
+      {settingsOpen && (
+        <SystemSettings
+          tab={settingsTab}
+          onTab={setSettingsTab}
+          onClose={() => setSettingsOpen(false)}
+          account={account}
+          token={sessionToken}
+          onLogout={() => logoutMut.mutate()}
+          notify={notify}
+          onSaveName={(name) => updateDisplayNameMut.mutate(name)}
+          savingName={updateDisplayNameMut.isPending}
+          voice={voice}
+          theme={profile.theme}
+          onTheme={(t) => themeMut.mutate(t)}
+          themeSaving={themeMut.isPending}
+        />
       )}
 
       {devOpen && sessionToken && (
@@ -8919,6 +9161,306 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
         <p className="text-center text-[11px] text-[var(--dim)] mt-4">
           Grupos, salas, Coins e Powers ficam salvos na sua conta, no servidor.
         </p>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações do sistema (estilo Discord): janela com categorias na
+// lateral esquerda e o conteúdo à direita. Aberta pela engrenagem ⚙️ do
+// painel do usuário. Categorias: Minha Conta (o antigo modal de conta),
+// Voz e Vídeo (microfone, fone, redução de ruído, sons de entrada/saída)
+// e Aparência (tema). Tudo que era opção espalhada (seletor de microfone
+// da barra de voz, toggles 🎧/🔔, menu de temas do cabeçalho) vive aqui.
+// ---------------------------------------------------------------------------
+type SettingsTab = "account" | "voice" | "appearance";
+
+function SystemSettings({
+  tab,
+  onTab,
+  onClose,
+  account,
+  token,
+  onLogout,
+  notify,
+  onSaveName,
+  savingName,
+  voice,
+  theme,
+  onTheme,
+  themeSaving,
+}: {
+  tab: SettingsTab;
+  onTab: (t: SettingsTab) => void;
+  onClose: () => void;
+  account: AccountInfo;
+  token: string;
+  onLogout: () => void;
+  notify: (msg: string) => void;
+  onSaveName: (name: string) => void;
+  savingName: boolean;
+  voice: VoiceApi;
+  theme: string;
+  onTheme: (t: "dark" | "graphite" | "nebula") => void;
+  themeSaving: boolean;
+}) {
+  const tabs: { id: SettingsTab; label: string }[] = [
+    { id: "account", label: "👤 Minha Conta" },
+    { id: "voice", label: "🎙️ Voz e Vídeo" },
+    { id: "appearance", label: "🎨 Aparência" },
+  ];
+  const micValue = voice.micDevices.some((d) => d.deviceId === voice.selectedMicId)
+    ? voice.selectedMicId
+    : (voice.micDevices[0]?.deviceId ?? "");
+  const outValue = voice.outputDevices.some((d) => d.deviceId === voice.selectedOutputId) ? voice.selectedOutputId : "";
+  const themes: { id: "dark" | "graphite" | "nebula"; label: string; desc: string }[] = [
+    { id: "dark", label: "🌑 Dark (Padrão)", desc: "O tema escuro clássico do FinFo." },
+    { id: "graphite", label: "🪨 Grafite", desc: "Cinza grafite, mais neutro e discreto." },
+    { id: "nebula", label: "🌌 Nebula Colorido", desc: "Cores vibrantes com brilho neon." },
+  ];
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="Configurações do sistema">
+      <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-3xl h-[80vh] flex overflow-hidden shadow-2xl">
+        <aside className="w-56 shrink-0 bg-black/30 border-r border-[var(--border)] p-3 flex flex-col gap-1 overflow-y-auto custom-scroll">
+          <h3 className="font-bold text-sm px-2 pt-1 pb-3">⚙️ Configurações do sistema</h3>
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => onTab(t.id)}
+              aria-current={tab === t.id ? "true" : undefined}
+              className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition ${
+                tab === t.id ? "bg-white/10 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+          <div className="flex-1" />
+          <button type="button" onClick={onClose} className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--dim)] hover:bg-white/5 hover:text-white">
+            ✕ Fechar <span className="text-[11px]">(Esc)</span>
+          </button>
+        </aside>
+        <div className="flex-1 min-w-0 overflow-y-auto custom-scroll p-5">
+          {tab === "account" && (
+            <AccountPanel
+              account={account}
+              token={token}
+              onLogout={onLogout}
+              notify={notify}
+              onSaveName={onSaveName}
+              savingName={savingName}
+            />
+          )}
+          {tab === "voice" && (
+            <div className="space-y-6">
+              <div>
+                <h4 className="font-bold text-base">🎙️ Voz e Vídeo</h4>
+                <p className="text-xs text-[var(--dim)] mt-0.5">Microfone, fone de ouvido e sons da chamada. As escolhas ficam salvas neste navegador.</p>
+              </div>
+
+              <section className="space-y-3">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Dispositivos de voz</h5>
+                <div>
+                  <label htmlFor="settings-mic" className="block text-xs font-semibold mb-1">
+                    🎙️ Microfone
+                  </label>
+                  {voice.micDevices.length > 0 ? (
+                    <select
+                      id="settings-mic"
+                      aria-label="Selecionar microfone"
+                      value={micValue}
+                      onChange={(e) => void voice.selectMic(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none"
+                    >
+                      {voice.micDevices.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p className="text-xs text-[var(--dim)] px-3 py-2 rounded-lg bg-black/30 border border-[var(--border)]">
+                      Nenhum microfone listado ainda — entre na voz uma vez para o navegador liberar a lista de dispositivos.
+                    </p>
+                  )}
+                  <p className="text-[11px] text-[var(--dim)] mt-1">
+                    Vale na próxima entrada e troca no meio da chamada, sem sair da voz. Se o microfone escolhido desconectar, o FinFo volta sozinho para o padrão.
+                  </p>
+                </div>
+                <div>
+                  <label htmlFor="settings-output" className="block text-xs font-semibold mb-1">
+                    🎧 Fone / Saída de áudio
+                  </label>
+                  {voice.supportsOutputSelection ? (
+                    <>
+                      <select
+                        id="settings-output"
+                        aria-label="Selecionar fone de ouvido ou saída de áudio"
+                        value={outValue}
+                        onChange={(e) => voice.selectOutput(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none"
+                      >
+                        <option value="">Padrão do sistema</option>
+                        {voice.outputDevices.map((d) => (
+                          <option key={d.deviceId} value={d.deviceId}>
+                            {d.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-[var(--dim)] mt-1">A voz dos outros e os sons de entrada/saída passam a sair neste dispositivo.</p>
+                    </>
+                  ) : (
+                    <p className="text-xs text-[var(--dim)] px-3 py-2 rounded-lg bg-black/30 border border-[var(--border)]">
+                      Este navegador não permite escolher a saída de áudio — o som sai no dispositivo padrão do sistema. Use o Chrome ou o Edge no desktop para escolher o fone.
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void voice.refreshMicDevices();
+                    void voice.refreshOutputDevices();
+                  }}
+                  className="text-xs px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)]"
+                >
+                  ↻ Atualizar lista de dispositivos
+                </button>
+              </section>
+
+              <section className="space-y-3">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Microfone</h5>
+                <button
+                  type="button"
+                  onClick={voice.toggleNoiseReduction}
+                  aria-pressed={voice.noiseReduction}
+                  className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
+                    voice.noiseReduction ? "bg-emerald-500/10 border-emerald-500/30" : "bg-black/30 border-[var(--border)]"
+                  }`}
+                >
+                  <span>
+                    <span className="block text-sm font-semibold">🎧 Redução de ruído</span>
+                    <span className="block text-[11px] text-[var(--dim)] mt-0.5">Corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica.</span>
+                  </span>
+                  <span className={`text-xs font-bold shrink-0 ${voice.noiseReduction ? "text-emerald-300" : "text-[var(--dim)]"}`}>
+                    {voice.noiseReduction ? "Ligada" : "Desligada"}
+                  </span>
+                </button>
+              </section>
+
+              <section className="space-y-3">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Sons de entrada e saída</h5>
+                <button
+                  type="button"
+                  onClick={voice.toggleVoiceSounds}
+                  aria-pressed={voice.voiceSounds}
+                  className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
+                    voice.voiceSounds ? "bg-violet-500/10 border-violet-500/30" : "bg-black/30 border-[var(--border)]"
+                  }`}
+                >
+                  <span>
+                    <span className="block text-sm font-semibold">🔔 Sons de entrada/saída da voz</span>
+                    <span className="block text-[11px] text-[var(--dim)] mt-0.5">Toca um som quando alguém entra ou sai da voz. Não toca quando você está ensurdecido.</span>
+                  </span>
+                  <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-violet-300" : "text-[var(--dim)]"}`}>
+                    {voice.voiceSounds ? "Ligados" : "Desligados"}
+                  </span>
+                </button>
+                <div className="grid grid-cols-1 gap-3">
+                  <div>
+                    <label htmlFor="settings-join-sound" className="block text-xs font-semibold mb-1">
+                      Som de entrada (alguém entra na voz)
+                    </label>
+                    <div className="flex gap-2">
+                      <select
+                        id="settings-join-sound"
+                        aria-label="Som de entrada da voz"
+                        value={voice.joinSound}
+                        onChange={(e) => voice.setJoinSound(e.target.value)}
+                        disabled={!voice.voiceSounds}
+                        className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+                      >
+                        {VOICE_CUE_SOUNDS.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => voice.previewVoiceCue("join")}
+                        disabled={!voice.voiceSounds || voice.joinSound === "none"}
+                        title="Ouvir o som de entrada escolhido"
+                        className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] text-sm disabled:opacity-40"
+                      >
+                        ▶️ Ouvir
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label htmlFor="settings-leave-sound" className="block text-xs font-semibold mb-1">
+                      Som de saída (alguém sai da voz)
+                    </label>
+                    <div className="flex gap-2">
+                      <select
+                        id="settings-leave-sound"
+                        aria-label="Som de saída da voz"
+                        value={voice.leaveSound}
+                        onChange={(e) => voice.setLeaveSound(e.target.value)}
+                        disabled={!voice.voiceSounds}
+                        className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+                      >
+                        {VOICE_CUE_SOUNDS.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => voice.previewVoiceCue("leave")}
+                        disabled={!voice.voiceSounds || voice.leaveSound === "none"}
+                        title="Ouvir o som de saída escolhido"
+                        className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] text-sm disabled:opacity-40"
+                      >
+                        ▶️ Ouvir
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+          {tab === "appearance" && (
+            <div className="space-y-6">
+              <div>
+                <h4 className="font-bold text-base">🎨 Aparência</h4>
+                <p className="text-xs text-[var(--dim)] mt-0.5">O tema vale para todo o FinFo e fica salvo na sua conta.</p>
+              </div>
+              <div className="space-y-2">
+                {themes.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onTheme(t.id)}
+                    disabled={themeSaving}
+                    aria-pressed={theme === t.id}
+                    className={`w-full flex items-center justify-between gap-3 px-3 py-3 rounded-xl border text-left transition disabled:opacity-50 ${
+                      theme === t.id ? "bg-[var(--accent)]/10 border-[var(--accent)]/40" : "bg-black/30 border-[var(--border)] hover:bg-white/5"
+                    }`}
+                  >
+                    <span>
+                      <span className="block text-sm font-semibold">{t.label}</span>
+                      <span className="block text-[11px] text-[var(--dim)] mt-0.5">{t.desc}</span>
+                    </span>
+                    {theme === t.id && <span className="text-emerald-400 font-bold shrink-0">✓ Ativo</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
