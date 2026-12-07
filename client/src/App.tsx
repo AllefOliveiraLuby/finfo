@@ -4968,12 +4968,10 @@ export function App() {
                 <span className="text-xs px-2 py-0.5 rounded bg-[var(--surface-3)] text-[var(--dim)] border border-[var(--border)] font-medium">🔒 Grupo Privado</span>
                 <span className="text-xs px-2 py-0.5 rounded bg-white/5 text-[var(--dim)]">{group.isSupreme ? "👑 Supremo (Todos os Powers)" : "Privado Padrão"}</span>
               </div>
-              <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-2.5 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[10px] uppercase tracking-wider text-[var(--dim)]">Chave de Convite do Grupo</div>
-                  <div className="mono text-xs font-bold truncate">{group.inviteCode}</div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
+              <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-2.5 space-y-2">
+                <div className="text-[10px] uppercase tracking-wider text-[var(--dim)]">Chave de Convite do Grupo</div>
+                <div className="mono text-xs font-bold break-all">{group.inviteCode}</div>
+                <div className="flex items-center gap-1 flex-wrap">
                   <button type="button" onClick={copyInvite} className="bg-[var(--surface-3)] border border-[var(--border)] px-2 py-1 rounded text-xs hover:bg-white/10" aria-label="Copiar código de convite">
                     Copiar
                   </button>
