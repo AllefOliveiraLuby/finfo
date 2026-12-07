@@ -11,12 +11,14 @@ import {
   checkForUpdates,
   downloadUpdate,
   getAppVersion,
+  getAutoStart,
   isDesktopApp,
   isScreenSourceId,
   listCaptureSources,
   onUpdateEvent,
   openGoogleAuth,
   quitAndInstall,
+  setAutoStart,
   setCaptureSource,
   type CaptureSource,
   type UpdateEvent,
@@ -31,6 +33,7 @@ import divineDropUrl from "./sounds/divine-drop.mp3";
 import chaosSaidaUrl from "./sounds/chaos-saida.wav";
 import sinoUrl from "./sounds/sino.wav";
 import popUrl from "./sounds/pop.wav";
+import { DEFAULT_AVATARS, defaultAvatarLabel, resolveAvatarUrl } from "./avatars";
 
 // Sons de entrada/saída da voz que o usuário pode escolher em
 // Configurações do sistema → Voz e Vídeo. "none" = sem som.
@@ -746,6 +749,8 @@ function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, big }: { pawn: string; n
   const zoom = useContext(ZoomContext);
   const st = parseNickCode(nickCode);
   const size = big ? "w-14 h-14 text-3xl" : "w-8 h-8 text-base";
+  // "default:<id>" vira o SVG empacotado; data URL e link passam direto.
+  const src = resolveAvatarUrl(avatarUrl);
   const hatEmoji = st.hatBase ? (HAT_EMOJI[st.hatBase] ?? "🎩") : null;
   const gemColor = st.everyPrefix ? (EVERY_GEM_COLORS[st.everyPrefix.charAt(1).toLowerCase()] ?? "#22c55e") : null;
   const fx = pawnFx ? PAWN_FX_STYLES[pawnFx] : undefined;
@@ -757,8 +762,8 @@ function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, big }: { pawn: string; n
       title={fx ? `Peão ${fx.label}` : zoomable ? "Zoom: avatar ampliado ao passar o mouse" : undefined}
       tabIndex={zoomable ? 0 : undefined}
     >
-      {avatarUrl ? (
-        <img src={avatarUrl} alt="" className="w-full h-full object-cover rounded-[10px]" />
+      {src ? (
+        <img src={src} alt="" className="w-full h-full object-cover rounded-[10px]" />
       ) : (
         <span className={`leading-none ${fx || hatEmoji || gemColor ? "pw-anim-bob" : ""}`}>{pawn}</span>
       )}
@@ -771,8 +776,8 @@ function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, big }: { pawn: string; n
           className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 z-50 w-28 h-28 rounded-2xl bg-[var(--surface-3)] border border-[var(--border-strong)] shadow-2xl flex items-center justify-center overflow-hidden opacity-0 scale-90 pointer-events-none transition duration-150 group-hover:opacity-100 group-hover:scale-100 group-focus:opacity-100 group-focus:scale-100"
           aria-hidden="true"
         >
-          {avatarUrl ? (
-            <img src={avatarUrl} alt="" className="w-full h-full object-cover" />
+          {src ? (
+            <img src={src} alt="" className="w-full h-full object-cover" />
           ) : (
             <span className="pw-anim-bob text-6xl leading-none">{pawn}</span>
           )}
@@ -781,6 +786,179 @@ function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, big }: { pawn: string; n
         </span>
       )}
     </span>
+  );
+}
+
+function readFileAsDataURL(file: File | Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(typeof r.result === "string" ? r.result : "");
+    r.onerror = () => reject(new Error("read"));
+    r.readAsDataURL(file);
+  });
+}
+
+// Foto parada: reduz para no máximo 512px (JPEG 0,85; PNG mantém a
+// transparência) para o avatar não pesar no banco. GIF NÃO passa por
+// aqui — é lido direto para continuar animado. Se algo falhar, volta a
+// data URL original.
+async function downscalePhoto(file: File): Promise<string> {
+  const src = await readFileAsDataURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error("img"));
+      im.src = src;
+    });
+    const max = 512;
+    const scale = Math.min(1, max / Math.max(img.width, img.height));
+    if (scale >= 1) return src;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return src;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const outType = file.type === "image/png" ? "image/png" : "image/jpeg";
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, outType, 0.85));
+    if (!blob) return src;
+    return await readFileAsDataURL(blob);
+  } catch {
+    return src;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AvatarPicker: foto ou GIF do usuário + avatares padrão do FinFo.
+// Usado em Minha Conta. O valor é "default:<id>", data URL ou link — o
+// servidor valida (setAvatar). Salvar é responsabilidade do pai (onSave).
+// ---------------------------------------------------------------------------
+function AvatarPicker({
+  value,
+  onSave,
+  saving,
+}: {
+  value: string | null;
+  onSave: (avatarUrl: string) => void;
+  saving: boolean;
+}) {
+  const [draft, setDraft] = useState(value ?? "");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    setDraft(value ?? "");
+  }, [value]);
+  const previewSrc = resolveAvatarUrl(draft || null);
+  const chosenDefault = defaultAvatarLabel(draft || null);
+
+  const onAvatarFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setError("Escolha um arquivo de imagem (foto ou GIF).");
+      return;
+    }
+    if (file.size > 350 * 1024) {
+      setError("Imagem muito grande: use uma foto ou GIF de até 350 KB.");
+      return;
+    }
+    try {
+      const data = file.type === "image/gif" ? await readFileAsDataURL(file) : await downscalePhoto(file);
+      if (!data) throw new Error("read");
+      setDraft(data);
+      setError("");
+    } catch {
+      setError("Não consegui ler essa imagem.");
+    }
+  };
+
+  return (
+    <section className="space-y-3" aria-label="Foto de avatar">
+      <div className="flex items-center gap-3">
+        {previewSrc ? (
+          <img src={previewSrc} alt="Prévia do avatar" className="w-14 h-14 rounded-xl object-cover border border-[var(--border)] shrink-0" />
+        ) : (
+          <span className="w-14 h-14 rounded-xl bg-[var(--surface-3)] border border-[var(--border)] flex items-center justify-center text-2xl shrink-0" aria-hidden="true">
+            🖼️
+          </span>
+        )}
+        <div className="min-w-0">
+          <p className="text-sm font-semibold">🖼️ Sua foto de avatar</p>
+          <p className="text-[11px] text-[var(--dim)] mt-0.5 leading-relaxed">
+            Aparece no lugar do peão no chat, na lista de membros e no seu perfil. Foto ou GIF animado — os dois são gratuitos.
+          </p>
+          {chosenDefault && <p className="text-[11px] text-emerald-300 mt-0.5">Avatar padrão escolhido: {chosenDefault}.</p>}
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2 flex-wrap">
+        <label className="px-3 py-2 rounded-xl bg-white/5 border border-[var(--border)] text-xs font-semibold cursor-pointer hover:bg-white/10">
+          📷 Enviar foto ou GIF
+          <input
+            type="file"
+            accept="image/*"
+            className="hidden"
+            aria-label="Enviar foto ou GIF de avatar"
+            onChange={(e) => {
+              void onAvatarFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </label>
+        <input
+          {...FIELDS.setAvatar.avatarUrl}
+          value={draft.startsWith("data:") || draft.startsWith("default:") ? "" : draft}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setError("");
+          }}
+          type="url"
+          placeholder="…ou cole o link da imagem/GIF"
+          aria-label="Link da foto ou GIF de avatar"
+          className={`${inputCls} flex-1 min-w-[180px]`}
+        />
+        {draft && (
+          <button type="button" onClick={() => setDraft("")} className="px-2 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs" aria-label="Remover foto de avatar">
+            Remover
+          </button>
+        )}
+      </div>
+      {error && <p className="text-[11px] text-rose-300">{error}</p>}
+
+      <div>
+        <p className="text-xs font-bold text-[var(--dim)] mb-2">Avatares padrão — toque para escolher:</p>
+        <div className="grid grid-cols-5 gap-2">
+          {DEFAULT_AVATARS.map((a) => {
+            const active = draft === `default:${a.id}`;
+            return (
+              <button
+                key={a.id}
+                type="button"
+                aria-pressed={active}
+                aria-label={`Avatar padrão ${a.label}`}
+                title={a.label}
+                onClick={() => {
+                  setDraft(`default:${a.id}`);
+                  setError("");
+                }}
+                className={`aspect-square rounded-xl overflow-hidden border-2 transition ${active ? "border-emerald-400 ring-2 ring-emerald-400/40" : "border-transparent hover:border-white/40"}`}
+              >
+                <img src={a.url} alt={a.label} className="w-full h-full object-cover" />
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <button
+        type="button"
+        disabled={saving || draft.trim() === (value ?? "")}
+        onClick={() => onSave(draft.trim())}
+        className={`${btnPrimary} disabled:opacity-50 disabled:cursor-not-allowed`}
+        aria-label="Salvar foto de avatar"
+      >
+        {saving ? "Salvando…" : "💾 Salvar avatar"}
+      </button>
+    </section>
   );
 }
 
@@ -3817,8 +3995,8 @@ export function App() {
   // direita. Aberta pela engrenagem ⚙️ do painel do usuário (e pelo nome
   // da conta). A aba lembrada na sessão é a que reabre.
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"account" | "voice" | "appearance" | "updates">("account");
-  const openSettings = useCallback((tab: "account" | "voice" | "appearance" | "updates") => {
+  const [settingsTab, setSettingsTab] = useState<"general" | "account" | "voice" | "appearance" | "updates">("account");
+  const openSettings = useCallback((tab: "general" | "account" | "voice" | "appearance" | "updates") => {
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
@@ -3900,6 +4078,39 @@ export function App() {
   const handleQuitAndInstall = useCallback(async () => {
     await quitAndInstall();
   }, []);
+  // Iniciar com o Windows (só no .exe): o valor é lido do sistema
+  // operacional TODA vez que as configurações abrem — nunca de um flag
+  // guardado — então o toggle mostra o que o Windows vai fazer de
+  // verdade, mesmo que o usuário tenha mudado fora do app.
+  const [autoStart, setAutoStartState] = useState<boolean | null>(null);
+  const [autoStartSaving, setAutoStartSaving] = useState(false);
+  useEffect(() => {
+    if (!settingsOpen || !isDesktopApp()) return;
+    let cancelled = false;
+    void getAutoStart().then((res) => {
+      if (!cancelled) setAutoStartState(res.ok ? res.enabled : null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsOpen]);
+  const handleToggleAutoStart = useCallback(
+    async (next: boolean) => {
+      setAutoStartSaving(true);
+      const res = await setAutoStart(next);
+      setAutoStartSaving(false);
+      if (res.ok) {
+        setAutoStartState(res.enabled);
+      } else {
+        notify("Não foi possível mudar essa configuração no Windows. Tente de novo.");
+        // Releitura para mostrar o valor real do SO, não o pedido.
+        void getAutoStart().then((r) => {
+          if (r.ok) setAutoStartState(r.enabled);
+        });
+      }
+    },
+    [notify],
+  );
   const [devOpen, setDevOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   // (o menu de temas do cabeçalho foi movido para Configurações → Aparência)
@@ -4617,6 +4828,16 @@ export function App() {
     onError: onErr,
   });
 
+  // Troca só o avatar (foto, GIF ou avatar padrão) sem mexer no nick.
+  const setAvatarMut = useMutation({
+    mutationFn: (avatarUrl: string) => api.setAvatar({ avatarUrl, token: sessionToken ?? undefined }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("🖼️ Avatar salvo! Sua foto já aparece no chat, na lista de membros e no perfil.");
+    },
+    onError: onErr,
+  });
+
   const addCoinsMut = useMutation({
     mutationFn: () => api.addCoins({ amount: 1000 }),
     onSuccess: () => {
@@ -5000,6 +5221,27 @@ export function App() {
   }
 
   if (sessionQuery.isPending || !account) {
+    // Erro ao validar a sessão (servidor fora do ar, sem internet,
+    // reinício do servidor): o token NÃO é apagado e a tela de login NÃO
+    // aparece — a sessão continua guardada e o usuário tenta de novo
+    // quando o servidor voltar. Só a resposta definitiva do servidor
+    // ({ account: null }) apaga o token (efeito acima); erro de rede
+    // nunca desloga.
+    if (sessionQuery.isError) {
+      return (
+        <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6">
+          <div className="text-center max-w-sm w-full">
+            <p className="text-base font-semibold">Não foi possível conectar ao FinFo</p>
+            <p className="text-sm text-[var(--dim)] mt-2">
+              Sua sessão continua guardada neste app — não precisa logar de novo. Verifique a internet e tente outra vez.
+            </p>
+            <button type="button" onClick={() => void sessionQuery.refetch()} className={`${btnPrimary} mt-5`}>
+              🔄 Tentar de novo
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center">
         <p className="text-sm text-[var(--dim)]">Verificando sua sessão…</p>
@@ -7391,6 +7633,10 @@ export function App() {
             setProfileMember(null);
             openPv(m);
           }}
+          onEditAvatar={() => {
+            setProfileMember(null);
+            openSettings("account");
+          }}
         />
       )}
 
@@ -7430,6 +7676,12 @@ export function App() {
           onCheckUpdates={handleCheckUpdates}
           onDownloadUpdate={handleDownloadUpdate}
           onQuitAndInstall={handleQuitAndInstall}
+          autoStart={autoStart}
+          autoStartSaving={autoStartSaving}
+          onToggleAutoStart={handleToggleAutoStart}
+          avatarUrl={profile?.avatarUrl ?? null}
+          onSaveAvatar={(url) => setAvatarMut.mutate(url)}
+          savingAvatar={setAvatarMut.isPending}
         />
       )}
 
@@ -7872,8 +8124,8 @@ function NickStudio({
   if (pawnFx === "everypower") collReqs.push("everypower");
   const pawnPowerReq = pawnFx === "purple" ? "purple" : pawnFx === "pink" ? "pink" : pawnFx === "blueman" ? "blueman" : pawnFx === "gold" ? "goldpawn" : null;
   if (pawnPowerReq) reqs.add(pawnPowerReq);
-  const avatarIsGif = /^data:image\/gif/i.test(avatar) || /\.gif(\?.*)?$/i.test(avatar);
-  if (avatarIsGif) reqs.add("animate");
+  // GIF de avatar é gratuito para todos desde a 1.0.2 (o power Animate
+  // não é mais exigido) — por isso não entra nos requisitos.
   const missing = [...reqs].filter((r) => !ownedSet.has(r)).map(powerName);
   for (const c of collReqs) if (!collUnlocked(c)) missing.push(c === "allpowers" ? "AllPowers (conjunto)" : "EveryPower (conjunto)");
   const canSave = missing.length === 0;
@@ -8149,18 +8401,18 @@ function NickStudio({
               <p className="text-[11px] text-[var(--muted)] mt-1.5">Purple deixa o peão roxo; AllPowers põe o foguete 🚀 e o anel dourado no bonequinho da lista da direita — igual ao xat.</p>
             </div>
             <div>
-              <p className="text-xs text-[var(--dim)] mb-1.5">🖼️ Sua foto — aparece no lugar do emoji do peão. {ownedSet.has("animate") ? "Você tem o Animate: GIF animado liberado! 🎞️" : "Foto parada é grátis; GIF animado pede o power Animate 🎞️"}</p>
+              <p className="text-xs text-[var(--dim)] mb-1.5">🖼️ Sua foto — aparece no lugar do emoji do peão. Foto ou GIF animado: grátis para todo mundo! 🎞️</p>
               <div className="flex items-center gap-2 flex-wrap">
                 <label className="px-3 py-2 rounded-xl bg-white/5 border border-[var(--border)] text-xs font-semibold cursor-pointer hover:bg-white/10">
                   📷 Enviar foto ou GIF
                   <input type="file" accept="image/*" className="hidden" aria-label="Enviar foto ou GIF de avatar" onChange={(e) => onAvatarFile(e.target.files?.[0])} />
                 </label>
-                <input {...FIELDS.updateNickStyle.avatarUrl} value={avatar.startsWith("data:") ? "" : avatar} onChange={(e) => { setAvatar(e.target.value); setAvatarError(""); }} type="url" placeholder="…ou cole o link da imagem/GIF" aria-label="Link da foto ou GIF de avatar" className={`${inputCls} flex-1 min-w-[180px]`} />
+                <input {...FIELDS.updateNickStyle.avatarUrl} value={avatar.startsWith("data:") || avatar.startsWith("default:") ? "" : avatar} onChange={(e) => { setAvatar(e.target.value); setAvatarError(""); }} type="url" placeholder="…ou cole o link da imagem/GIF" aria-label="Link da foto ou GIF de avatar" className={`${inputCls} flex-1 min-w-[180px]`} />
                 {avatar && (
                   <button type="button" onClick={() => setAvatar("")} className="px-2 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs" aria-label="Remover foto de avatar">Remover</button>
                 )}
               </div>
-              {avatarIsGif && !ownedSet.has("animate") && <p className="text-[11px] text-rose-300 mt-1.5">🎞️ Isso é um GIF animado: sem o power Animate ele não pode ser salvo. Compre o Animate na loja abaixo ou use uma foto parada.</p>}
+              {avatar.startsWith("default:") && <p className="text-[11px] text-emerald-300 mt-1.5">Avatar padrão escolhido: {defaultAvatarLabel(avatar) ?? "padrão"} — dá para trocar em Minha Conta.</p>}
               {avatarError && <p className="text-[11px] text-rose-300 mt-1.5">{avatarError}</p>}
             </div>
           </div>
@@ -9165,6 +9417,7 @@ function MemberProfileCard({
   onClose,
   onOpenShop,
   onOpenPv,
+  onEditAvatar,
 }: {
   member: Member;
   group: Group;
@@ -9178,6 +9431,8 @@ function MemberProfileCard({
   onClose: () => void;
   onOpenShop: () => void;
   onOpenPv: (m: Member) => void;
+  /** Só para o próprio perfil: abre Minha Conta no seletor de avatar. */
+  onEditAvatar: () => void;
 }) {
   const equipped = catalog.find((p) => p.id === member.magic) ?? null;
   const owned = ownedMagics
@@ -9269,6 +9524,11 @@ function MemberProfileCard({
           {!isSelf && (
             <button type="button" onClick={() => onOpenPv(member)} className={btnPrimary}>
               💬 Conversa privada
+            </button>
+          )}
+          {isSelf && (
+            <button type="button" onClick={onEditAvatar} className={btnGhost}>
+              🖼️ Trocar avatar
             </button>
           )}
           <button type="button" onClick={onOpenShop} className={isSelf ? btnPrimary : btnGhost}>
@@ -9778,7 +10038,7 @@ function CaptureSourceModal({
 // (seletor de microfone da barra de voz, toggles 🎧/🔔, menu de temas do
 // cabeçalho) vive aqui.
 // ---------------------------------------------------------------------------
-type SettingsTab = "account" | "voice" | "appearance" | "updates";
+type SettingsTab = "general" | "account" | "voice" | "appearance" | "updates";
 type UpdateStatus = "idle" | "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
 
 function SystemSettings({
@@ -9804,6 +10064,12 @@ function SystemSettings({
   onCheckUpdates,
   onDownloadUpdate,
   onQuitAndInstall,
+  autoStart,
+  autoStartSaving,
+  onToggleAutoStart,
+  avatarUrl,
+  onSaveAvatar,
+  savingAvatar,
 }: {
   tab: SettingsTab;
   onTab: (t: SettingsTab) => void;
@@ -9832,8 +10098,22 @@ function SystemSettings({
   onCheckUpdates: () => void;
   onDownloadUpdate: () => void;
   onQuitAndInstall: () => void;
+  /** Iniciar com o Windows, lido do SO; null enquanto carrega / no web. */
+  autoStart: boolean | null;
+  /** true enquanto o toggle está gravando no SO. */
+  autoStartSaving: boolean;
+  /** Liga/desliga iniciar com o Windows. */
+  onToggleAutoStart: (next: boolean) => void;
+  /** Foto de avatar atual do perfil (data URL, link ou "default:<id>"). */
+  avatarUrl: string | null;
+  /** Salva só o avatar (setAvatar), sem mexer no nick. */
+  onSaveAvatar: (avatarUrl: string) => void;
+  savingAvatar: boolean;
 }) {
   const tabs: { id: SettingsTab; label: string }[] = [
+    // "Geral" só existe no app instalado — no web não há inicialização
+    // com o Windows nem login persistente do app para configurar aqui.
+    ...(isDesktop ? [{ id: "general" as const, label: "⚙️ Geral" }] : []),
     { id: "account", label: "👤 Minha Conta" },
     { id: "voice", label: "🎙️ Voz e Vídeo" },
     { id: "appearance", label: "🎨 Aparência" },
@@ -9886,6 +10166,58 @@ function SystemSettings({
           </button>
         </aside>
         <div className="flex-1 min-w-0 overflow-y-auto custom-scroll p-5">
+          {tab === "general" && (
+            <div className="space-y-6">
+              <div>
+                <h4 className="font-bold text-base">⚙️ Geral</h4>
+                <p className="text-xs text-[var(--dim)] mt-0.5">
+                  Opções do app instalado no Windows.
+                </p>
+              </div>
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold">Iniciar o FinFo junto com o Windows</p>
+                    <p className="text-xs text-[var(--dim)] mt-0.5">
+                      O app abre sozinho quando você liga o computador, já logado na sua conta.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoStart === true}
+                    aria-label="Iniciar o FinFo junto com o Windows"
+                    disabled={autoStart === null || autoStartSaving}
+                    onClick={() => onToggleAutoStart(autoStart !== true)}
+                    className={`shrink-0 w-11 h-6 rounded-full relative transition disabled:opacity-40 ${
+                      autoStart === true ? "bg-emerald-500" : "bg-white/15"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${
+                        autoStart === true ? "left-[22px]" : "left-0.5"
+                      }`}
+                    />
+                  </button>
+                </div>
+                <p className="text-[11px] text-[var(--dim)] px-1">
+                  {autoStart === null
+                    ? "Lendo a configuração do Windows…"
+                    : autoStart
+                      ? "Ligado — o FinFo vai abrir junto com o Windows, já logado."
+                      : "Desligado — o FinFo só abre quando você abrir o app."}
+                </p>
+              </section>
+              <section className="space-y-3">
+                <div className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+                  <p className="text-sm font-semibold">Ficar logado</p>
+                  <p className="text-xs text-[var(--dim)] mt-0.5">
+                    Sua sessão dura 30 dias contados do último uso — quem abre o app com frequência nunca é deslogado. Você só sai da conta quando clicar em Sair (em Minha Conta).
+                  </p>
+                </div>
+              </section>
+            </div>
+          )}
           {tab === "account" && (
             <AccountPanel
               account={account}
@@ -9894,6 +10226,9 @@ function SystemSettings({
               notify={notify}
               onSaveName={onSaveName}
               savingName={savingName}
+              avatarUrl={avatarUrl}
+              onSaveAvatar={onSaveAvatar}
+              savingAvatar={savingAvatar}
             />
           )}
           {tab === "voice" && (
@@ -10190,6 +10525,9 @@ function AccountPanel({
   notify,
   onSaveName,
   savingName,
+  avatarUrl,
+  onSaveAvatar,
+  savingAvatar,
 }: {
   account: AccountInfo;
   token: string;
@@ -10197,6 +10535,11 @@ function AccountPanel({
   notify: (msg: string) => void;
   onSaveName: (name: string) => void;
   savingName: boolean;
+  /** Foto de avatar atual do perfil (data URL, link ou "default:<id>"). */
+  avatarUrl: string | null;
+  /** Salva só o avatar (setAvatar), sem mexer no nick. */
+  onSaveAvatar: (avatarUrl: string) => void;
+  savingAvatar: boolean;
 }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -10236,14 +10579,20 @@ function AccountPanel({
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-3">
-        <span className="w-12 h-12 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-lg font-bold">
-          {account.displayName.charAt(0).toUpperCase()}
-        </span>
+        {resolveAvatarUrl(avatarUrl) ? (
+          <img src={resolveAvatarUrl(avatarUrl) as string} alt="Sua foto de avatar" className="w-12 h-12 rounded-full object-cover border border-[var(--border)] shrink-0" />
+        ) : (
+          <span className="w-12 h-12 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-lg font-bold">
+            {account.displayName.charAt(0).toUpperCase()}
+          </span>
+        )}
         <div className="min-w-0">
           <p className="font-bold truncate">{account.displayName}</p>
           <p className="text-xs text-[var(--dim)] truncate">@{account.username}</p>
         </div>
       </div>
+
+      <AvatarPicker value={avatarUrl} onSave={onSaveAvatar} saving={savingAvatar} />
 
       <form
         onSubmit={(e) => {
