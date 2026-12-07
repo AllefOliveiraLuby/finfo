@@ -1756,13 +1756,51 @@ export function App() {
   const state = stateQuery.data;
 
   // --- Session (real account login) ---
+  // O servidor redireciona para /?token=<sessão> depois do login no Google
+  // (main.tsx também guarda o token antes do App montar — isto aqui é a
+  // segunda camada, caso a ordem mude). A URL é limpa no efeito abaixo.
   const [sessionToken, setSessionToken] = useState<string | null>(() => {
     try {
+      const fromUrl = new URLSearchParams(window.location.search).get("token");
+      if (fromUrl) {
+        localStorage.setItem(SESSION_KEY, fromUrl);
+        return fromUrl;
+      }
       return localStorage.getItem(SESSION_KEY);
     } catch {
       return null;
     }
   });
+
+  // Erro do login Google (?google=erro&motivo=...) — lido da URL antes de
+  // limpá-la, para a tela de login mostrar o que aconteceu.
+  const [googleError, setGoogleError] = useState<string | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("google") !== "erro") return null;
+      const motivo = params.get("motivo");
+      if (motivo === "state") return "A sessão do login com o Google expirou. Tente entrar de novo.";
+      if (motivo === "conta") return "O Google não confirmou o e-mail desta conta. Use outra conta ou usuário e senha.";
+      return "O login com o Google falhou. Tente de novo ou entre com usuário e senha.";
+    } catch {
+      return null;
+    }
+  });
+
+  // Limpa os parâmetros do OAuth da URL depois de lê-los (token/erro).
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (!params.has("token") && !params.has("google") && !params.has("motivo")) return;
+      params.delete("token");
+      params.delete("google");
+      params.delete("motivo");
+      const qs = params.toString();
+      window.history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash);
+    } catch {
+      /* URL indisponível */
+    }
+  }, []);
   const sessionQuery = useQuery({
     queryKey: ["session", sessionToken],
     queryFn: () => api.getSession({ token: sessionToken ?? "" }),
@@ -2154,7 +2192,7 @@ export function App() {
   };
 
   if (!sessionToken) {
-    return <AuthScreen onAuthed={handleAuthed} />;
+    return <AuthScreen onAuthed={handleAuthed} googleError={googleError} />;
   }
 
   if (sessionQuery.isPending || !account) {
@@ -4919,9 +4957,10 @@ function GoogleMark() {
   );
 }
 
-function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
+function AuthScreen({ onAuthed, googleError }: { onAuthed: (token: string) => void; googleError?: string | null }) {
   const [tab, setTab] = useState<"login" | "register">("login");
   const [googleOpen, setGoogleOpen] = useState(false);
+  const [googleErrorVisible, setGoogleErrorVisible] = useState(Boolean(googleError));
 
   const [identifier, setIdentifier] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -4999,6 +5038,19 @@ function AuthScreen({ onAuthed }: { onAuthed: (token: string) => void }) {
         </div>
 
         <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6 space-y-5 shadow-2xl">
+          {googleErrorVisible && googleError ? (
+            <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-500/50 bg-red-500/10 px-3 py-2 text-sm text-red-200">
+              <span className="flex-1">{googleError}</span>
+              <button
+                type="button"
+                onClick={() => setGoogleErrorVisible(false)}
+                aria-label="Fechar aviso"
+                className="text-red-300 hover:text-white leading-none px-1"
+              >
+                ✕
+              </button>
+            </div>
+          ) : null}
           {googleOpen ? (
             <form
               onSubmit={(e) => {
