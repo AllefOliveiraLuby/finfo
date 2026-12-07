@@ -1164,6 +1164,112 @@ expect_err "p4: apagar atividade já apagada rejeitado" "não encontrada"
 act x listDevAppActivities "{\"appId\":\"$V1APPID\",\"token\":\"$TOKEN\"}"
 expect_eq "p4: listDevAppActivities vazio após apagar" "['data']['activities'].__len__()" "0"
 
+# 29. excluir grupo (só admin) + permissão de editar tags
+# A é fundador/admin do grupo (GID); B, C e D são membros comuns. O bot
+# da §25 também é membro — por isso as checagens usam o nome, não a
+# posição na lista.
+act x getState "{\"token\":\"$TOKEN_A\"}"
+ADMIN_TAG=$(python3 -c "import sys,json; g=[g for g in json.load(sys.stdin)['data']['groups'] if g['id']=='$GID'][0]; print([t['id'] for t in g['tags'] if t['name']=='Admin'][0])" <<<"$OUT")
+VIP_TAG=$(python3 -c "import sys,json; g=[g for g in json.load(sys.stdin)['data']['groups'] if g['id']=='$GID'][0]; print([t['id'] for t in g['tags'] if t['name']=='VIP'][0])" <<<"$OUT")
+MID_C=$(python3 -c "import sys,json; g=[g for g in json.load(sys.stdin)['data']['groups'] if g['id']=='$GID'][0]; print([m['id'] for m in g['members'] if m['name']=='Terceiro Usuário'][0])" <<<"$OUT")
+[ -n "$ADMIN_TAG" ] && [ -n "$VIP_TAG" ] && [ -n "$MID_C" ] && ok "ids p29: admin/vip/C ($ADMIN_TAG / $VIP_TAG / $MID_C)" || bad "ids p29" "$OUT"
+# B, sem permissão: não cria, não atribui, não apaga tag, não concede
+act x createTag "{\"groupId\":\"$GID\",\"name\":\"Sem Permissão\",\"color\":\"sky\",\"token\":\"$TOKEN_B\"}"
+expect_err "B sem permissão não cria tag" "Só o admin ou quem tem permissão"
+act x toggleMemberTag "{\"groupId\":\"$GID\",\"memberId\":\"$SID_B\",\"tagId\":\"$VIP_TAG\",\"token\":\"$TOKEN_B\"}"
+expect_err "B sem permissão não atribui tag" "Só o admin ou quem tem permissão"
+act x deleteTag "{\"groupId\":\"$GID\",\"tagId\":\"$VIP_TAG\",\"token\":\"$TOKEN_B\"}"
+expect_err "B sem permissão não apaga tag" "Só o admin ou quem tem permissão"
+act x setTagPermission "{\"groupId\":\"$GID\",\"memberId\":\"$SID_B\",\"canEditTags\":true,\"token\":\"$TOKEN_B\"}"
+expect_err "B não concede permissão a si mesmo" "Só o admin"
+act x setTagPermission "{\"groupId\":\"$GID\",\"memberId\":\"$SID_B\",\"canEditTags\":true,\"token\":\"$TOKEN_C\"}"
+expect_err "C (membro comum) não concede permissão" "Só o admin"
+# A (admin) concede a permissão a B; o estado passa a mostrar canEditTags
+act x setTagPermission "{\"groupId\":\"$GID\",\"memberId\":\"$SID_B\",\"canEditTags\":true,\"token\":\"$TOKEN_A\"}"
+act x getState "{\"token\":\"$TOKEN_B\"}"
+python3 -c "
+import sys,json
+g=[g for g in json.load(sys.stdin)['data']['groups'] if g['id']=='$GID'][0]
+me=[m for m in g['members'] if m.get('isSelf')]
+assert len(me)==1 and me[0].get('canEditTags') is True, g['members']
+" <<<"$OUT" && ok "getState (B): canEditTags true após concessão" || bad "getState (B) canEditTags" "$OUT"
+# B com permissão: cria tag e atribui a C — mas não mexe na tag Admin
+act x createTag "{\"groupId\":\"$GID\",\"name\":\"Teste B\",\"color\":\"emerald\",\"token\":\"$TOKEN_B\"}"
+TAGB=$(has "['data']['tagId']")
+[ -n "$TAGB" ] && [ "$TAGB" != "None" ] && ok "B com permissão cria tag ($TAGB)" || bad "B com permissão criar tag" "$OUT"
+act x toggleMemberTag "{\"groupId\":\"$GID\",\"memberId\":\"$MID_C\",\"tagId\":\"$TAGB\",\"token\":\"$TOKEN_B\"}"
+act x getState "{\"token\":\"$TOKEN_A\"}"
+python3 -c "
+import sys,json
+g=[g for g in json.load(sys.stdin)['data']['groups'] if g['id']=='$GID'][0]
+c=[m for m in g['members'] if m['id']=='$MID_C'][0]
+assert '$TAGB' in c['tagIds'], c
+" <<<"$OUT" && ok "B com permissão atribui tag a C" || bad "B atribuir tag a C" "$OUT"
+act x toggleMemberTag "{\"groupId\":\"$GID\",\"memberId\":\"$SID_B\",\"tagId\":\"$ADMIN_TAG\",\"token\":\"$TOKEN_B\"}"
+expect_err "B com permissão não mexe na tag Admin" "Só o admin"
+# B com permissão apaga a tag que criou
+act x deleteTag "{\"groupId\":\"$GID\",\"tagId\":\"$TAGB\",\"token\":\"$TOKEN_B\"}"
+act x getState "{\"token\":\"$TOKEN_A\"}"
+python3 -c "
+import sys,json
+g=[g for g in json.load(sys.stdin)['data']['groups'] if g['id']=='$GID'][0]
+assert all(t['id']!='$TAGB' for t in g['tags']), g['tags']
+assert sorted(t['name'] for t in g['tags'])==['Admin','VIP'], g['tags']
+" <<<"$OUT" && ok "B com permissão apaga tag (sobram Admin e VIP)" || bad "B apagar tag" "$OUT"
+# A tag Admin não pode ser apagada nem pelo admin
+act x deleteTag "{\"groupId\":\"$GID\",\"tagId\":\"$ADMIN_TAG\",\"token\":\"$TOKEN_A\"}"
+expect_err "tag Admin não pode ser apagada" "não pode ser apagada"
+# A revoga a permissão de B: B volta a não poder criar tag
+act x setTagPermission "{\"groupId\":\"$GID\",\"memberId\":\"$SID_B\",\"canEditTags\":false,\"token\":\"$TOKEN_A\"}"
+act x getState "{\"token\":\"$TOKEN_B\"}"
+python3 -c "
+import sys,json
+g=[g for g in json.load(sys.stdin)['data']['groups'] if g['id']=='$GID'][0]
+me=[m for m in g['members'] if m.get('isSelf')]
+assert len(me)==1 and me[0].get('canEditTags') is False, g['members']
+" <<<"$OUT" && ok "getState (B): canEditTags false após revogação" || bad "getState (B) revogação" "$OUT"
+act x createTag "{\"groupId\":\"$GID\",\"name\":\"Depois da revogação\",\"color\":\"sky\",\"token\":\"$TOKEN_B\"}"
+expect_err "B sem permissão (revogada) não cria tag" "Só o admin ou quem tem permissão"
+# deleteGroup: sem token, sessão inválida e membro comum são rejeitados
+act x deleteGroup "{\"groupId\":\"$GID\"}"
+expect_err "deleteGroup sem token rejeitado" "token: Invalid input"
+act x deleteGroup "{\"groupId\":\"$GID\",\"token\":\"sessao-invalida\"}"
+expect_err "deleteGroup com sessão inválida rejeitado" "Sessão expirada"
+act x deleteGroup "{\"groupId\":\"$GID\",\"token\":\"$TOKEN_C\"}"
+expect_err "C (membro comum) não exclui o grupo" "Só o admin"
+# A (admin) exclui o grupo: some do estado de todo mundo; convite morre
+act x deleteGroup "{\"groupId\":\"$GID\",\"token\":\"$TOKEN_A\"}"
+expect_eq "A (admin) exclui o grupo (só sobra o da API v1)" "['data']['state']['groups'].__len__()" "1"
+act x getState "{\"token\":\"$TOKEN_A\"}"
+expect_eq "A vê só o grupo da API v1 após excluir" "['data']['groups'][0]['name']" "Grupo via API v1"
+act x getState "{\"token\":\"$TOKEN_B\"}"
+expect_eq "B vê 0 grupos após a exclusão" "['data']['groups'].__len__()" "0"
+act x resolveInvite "{\"code\":\"$CODE\"}"
+expect_err "convite do grupo excluído morre" "Convite inválido"
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200,\"token\":\"$TOKEN_A\"}"
+expect_err "sala do grupo excluído some" "Sala não encontrada"
+# Cascata: nada do grupo pode sobrar no banco (salas, mensagens, membros,
+# tags, atribuições, bots e interações de dev do grupo)
+python3 - <<PYEOF
+import sqlite3
+c = sqlite3.connect("$DB")
+checks = [
+    ("rooms", "group_id", "$GID"),
+    ("members", "group_id", "$GID"),
+    ("tags", "group_id", "$GID"),
+    ("member_tags", "group_id", "$GID"),
+    ("bot_memberships", "group_id", "$GID"),
+    ("dev_interactions", "group_id", "$GID"),
+    ("messages", "room_id", "$RID"),
+    ("room_tags", "room_id", "$RID"),
+]
+for t, col, val in checks:
+    n = c.execute(f"select count(*) from {t} where {col}=?", (val,)).fetchone()[0]
+    assert n == 0, (t, n)
+print("cascata deleteGroup ok")
+PYEOF
+[ "$?" == "0" ] && ok "cascata deleteGroup: nada do grupo sobra no banco" || bad "cascata deleteGroup" ""
+
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
 import sqlite3

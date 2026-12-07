@@ -1,5 +1,32 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-07 13:05 — Perfil com powers (estilo xat), menu de botão direito, excluir grupo e permissão de tags
+
+Pedidos do Allef (13:04): smilies/powers saem da barra e vão para o perfil do usuário; chat com menu de botão direito igual ao Discord; excluir grupo só pelo admin; tags só pelo admin ou quem tem permissão. **Nada commitado, publicado ou implantado — só trabalho local + verificação.**
+
+### Parte 1 — Smilies e Powers no perfil (estilo xat), fora da barra
+- `client/src/App.tsx`: faixa "Smilies:" e botão "⚡ Powers (171)" removidos da barra de mensagem. No lugar, botão compacto 😀 na linha do input que abre o seletor como popup (abas "😄 Smilies" / "⚡ Powers", mesmos smilies e mesma paleta de powers de antes; Esc fecha; digitar `(smile)` continua funcionando).
+- Novo componente `MemberProfileCard`: ao clicar no nome de uma pessoa (lista de membros, autor no chat, lista de voz), abre cartão com avatar grande, nome com os efeitos do nick, status/presença, tags, power equipado em destaque e a grade de powers (ícone + nome), com botão "💬 Conversa privada" e "⚡ Loja de Powers" (a loja continua acessível a partir do perfil e pela navegação normal). Texto da loja atualizado (não referencia mais o botão antigo).
+- Limitação de modelo (anotada, sem mudança de escopo): `ownedMagics` é da conta (loja global), não há inventário por usuário — o perfil mostra a coleção disponível + o power equipado da pessoa. Inventário por usuário exigiria um modelo novo de `owned_magics` por membro.
+
+### Parte 2 — Chat com menu de botão direito (Discord)
+- `client/src/App.tsx`: `onContextMenu` na linha da mensagem abre menu na posição do cursor (preso à janela) com Responder, Reagir, Copiar texto, Fixar/Desafixar, Editar e Excluir — os dois últimos só nas próprias mensagens (regra do servidor, author-only, não mudada). Cada item chama o handler existente; backdrop e Esc fecham; clique normal não mudou. **Não testável via API — declarado aqui; só testável no navegador real.**
+
+### Parte 3 — Excluir grupo, só admin
+- `server/src/actions.ts`: nova ação `deleteGroup` — exige membro + `isGroupAdmin` (senão "Só o admin do grupo pode excluir o grupo."); transmite `GROUP_DELETE` e apaga em cascata salas, mensagens, roomTags, voz/sinais/digitação, memberTags, membros, tags, rooms, botMemberships e devInteractions do grupo.
+- Interface: opção "🗑️ Excluir grupo" no menu do grupo, visível SÓ para admin, com confirmação em dois passos; depois de excluir volta para a tela de grupos vazia.
+
+### Parte 4 — Tags: só admin ou quem tem permissão
+- `drizzle/0015_members_can_edit_tags.sql` (journal atualizado) + `server/src/schema.ts`: `members.canEditTags` (0/1, padrão 0); `loadState` expõe `canEditTags` por membro.
+- `server/src/actions.ts`: `createTag`, `toggleMemberTag` e novo `deleteTag` exigem admin OU `canEditTags` ("Só o admin ou quem tem permissão pode editar tags."); a tag "Admin" não pode ser atribuída/removida por não-admin nem apagada por ninguém; nova ação `setTagPermission` (só admin) liga/desliga a permissão por membro.
+- Interface: `TagManager` com props `canEdit`/`isAdmin` — sem permissão, o formulário some, os botões de atribuir ficam desabilitados e aparece o aviso; lista de tags com apagar (nunca a "Admin", com confirmação); seção só-admin com o interruptor de permissão por membro.
+
+### Verificação local
+- **Typecheck — PASSOU** (`bun run typecheck`, servidor + cliente, 0 erros).
+- **Build — PASSOU** (`bun run build`).
+- **Bateria da API — 403/403 PASSOU, 0 falhas** (`./test-api.sh` contra servidor temporário novo em 127.0.0.1:3123, banco limpo `/tmp/finfo-test.db`): 380 testes anteriores + 23 novos na §29 — tag sem permissão rejeitada (criar/atribuir/apagar/conceder), concessão pelo admin visível no `getState`, tag com permissão ok (cria + atribui a C), tag Admin intocável por não-admin, apagar tag Admin rejeitado, revogação da permissão, deleteGroup rejeitado sem token / sessão inválida / membro comum, admin exclui (grupo some do estado de A e B, convite morre, sala some, cascata zerada no banco).
+- **Sem testar ao vivo (falta navegador real):** menu de botão direito, popup de perfil, exclusão de grupo na interface, permissão de tags na interface.
+
 ## Correção 2026-12-07 12:53 — Painel do grupo com a caixa de convite quebrada
 
 - **Bug:** no painel do grupo (coluna estreita), a caixa "Chave de Convite do Grupo" ficava espremida numa linha horizontal: o rótulo quebrava palavra por palavra numa coluna vertical e o código aparecia cortado ("FN..."). Reportado pelo Allef com print.
