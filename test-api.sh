@@ -29,21 +29,21 @@ expect_eq "estado inicial: 0 coins" "['data']['profile']['coins']" "0"
 expect_eq "estado inicial: 0 powers" "['data']['ownedMagics'].__len__()" "0"
 
 # 3. registro
-act x registerAccount '{"displayName":"Allef Teste","username":"allef_teste","email":"allef@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Usuário Teste","username":"usuario_teste","email":"usuario@teste.com","password":"senha123"}'
 TOKEN=$(has "['data']['token']")
 [ -n "$TOKEN" ] && [ "$TOKEN" != "None" ] && ok "registro cria conta + token" || bad "registro" "$OUT"
-expect_eq "registro: username" "['data']['account']['username']" "allef_teste"
+expect_eq "registro: username" "['data']['account']['username']" "usuario_teste"
 
 # 4. registro duplicado rejeitado
-act x registerAccount '{"displayName":"Outro","username":"allef_teste","email":"outro@teste.com","password":"senha123"}'
+act x registerAccount '{"displayName":"Outro","username":"usuario_teste","email":"outro@teste.com","password":"senha123"}'
 expect_err "registro duplicado rejeitado" "já está em uso"
 
 # 5. sessão válida / login errado / login certo
 act x getSession "{\"token\":\"$TOKEN\"}"
-expect_eq "getSession devolve a conta" "['data']['account']['username']" "allef_teste"
-act x loginAccount '{"identifier":"allef_teste","password":"errada"}'
+expect_eq "getSession devolve a conta" "['data']['account']['username']" "usuario_teste"
+act x loginAccount '{"identifier":"usuario_teste","password":"errada"}'
 expect_err "login com senha errada rejeitado" "Senha incorreta"
-act x loginAccount '{"identifier":"allef@teste.com","password":"senha123"}'
+act x loginAccount '{"identifier":"usuario@teste.com","password":"senha123"}'
 TOKEN2=$(has "['data']['token']")
 [ -n "$TOKEN2" ] && [ "$TOKEN2" != "None" ] && ok "login por e-mail funciona" || bad "login por e-mail" "$OUT"
 
@@ -105,7 +105,7 @@ esac
 # 12. trocar senha + login com a nova
 act x changePassword "{\"token\":\"$TOKEN2\",\"currentPassword\":\"senha123\",\"newPassword\":\"nova456\"}"
 expect_eq "changePassword ok" "['data']['ok']" "True"
-act x loginAccount '{"identifier":"allef_teste","password":"nova456"}'
+act x loginAccount '{"identifier":"usuario_teste","password":"nova456"}'
 TOKEN3=$(has "['data']['token']")
 [ -n "$TOKEN3" ] && [ "$TOKEN3" != "None" ] && ok "login com a nova senha" || bad "login nova senha" "$OUT"
 
@@ -123,7 +123,7 @@ echo "$OUT" | grep -q "404" && ok "action desconhecida = 404" || bad "action des
 #    /livekit/token emite JWT para a sala de tela; sem config, 503.
 LK_CFG=$(curl -s "$BASE/health" | python3 -c "import sys,json; print(json.load(sys.stdin).get('liveKitConfigured'))")
 if [ "$LK_CFG" == "True" ]; then
-  act x loginAccount '{"identifier":"allef_teste","password":"nova456"}'
+  act x loginAccount '{"identifier":"usuario_teste","password":"nova456"}'
   LK_SESS=$(has "['data']['token']")
   OUT=$(curl -s -X POST "$BASE/livekit/token" -H 'content-type: application/json' -d "{\"token\":\"$LK_SESS\",\"roomId\":\"$RID\",\"peerId\":\"peer-lk-1\"}")
   echo "$OUT" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['room']=='finfo-tela-$RID' and d['identity']=='peer-lk-1' and d['token'].count('.')==2, d" \
@@ -134,6 +134,143 @@ else
   OUT=$(curl -s -w "\n%{http_code}" -X POST "$BASE/livekit/token" -H 'content-type: application/json' -d '{"token":"x","roomId":"x","peerId":"peer-1"}')
   echo "$OUT" | grep -q "503" && ok "livekit/token sem config = 503 (cai para P2P)" || bad "livekit/token 503" "$OUT"
 fi
+
+# 16. print no chat (imagem) + alterar nome de exibição
+IMG1="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"Olha esse print\",\"image\":\"$IMG1\"}"
+expect_eq "sendMessage texto+print: image volta" "['data']['message']['image'][:22]" "data:image/png;base64,"
+expect_eq "sendMessage texto+print: texto volta" "['data']['message']['text']" "Olha esse print"
+act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"\",\"image\":\"$IMG1\"}"
+expect_eq "sendMessage só print: image volta" "['data']['message']['image'][:22]" "data:image/png;base64,"
+act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"x\",\"image\":\"data:text/plain;base64,abcd\"}"
+expect_err "sendMessage imagem inválida rejeitada" "Imagem inválida"
+act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"\",\"image\":null}"
+expect_err "sendMessage sem texto nem print rejeitada" "Escreva uma mensagem"
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200}"
+expect_eq "listMessages traz o print" "['data']['messages'][-1]['image'][:22]" "data:image/png;base64,"
+act x updateDisplayName "{\"token\":\"$TOKEN\",\"displayName\":\"Usuário Novo\"}"
+expect_eq "updateDisplayName: nome novo" "['data']['account']['displayName']" "Usuário Novo"
+act x getSession "{\"token\":\"$TOKEN\"}"
+expect_eq "getSession reflete o nome novo" "['data']['account']['displayName']" "Usuário Novo"
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200}"
+expect_eq "mensagem antiga passa a mostrar o nome novo" "['data']['messages'][1]['senderName']" "Usuário Novo (Fundador)"
+act x updateDisplayName "{\"token\":\"$TOKEN\",\"displayName\":\"\"}"
+expect_err "updateDisplayName vazio rejeitado" "Digite um nome"
+act x updateDisplayName "{\"token\":\"$TOKEN\",\"displayName\":\"1234567890123456789012345678901\"}"
+expect_err "updateDisplayName com 31 chars rejeitado" "30 caracteres"
+act x updateDisplayName "{\"token\":\"sessao-invalida\",\"displayName\":\"X\"}"
+expect_err "updateDisplayName sem sessão rejeitado" "Sessão expirada"
+
+# 17. apagar/editar mensagem, só o autor (Task 5)
+act x registerAccount '{"displayName":"Segundo Usuário","username":"usuario_b","email":"b@teste.com","password":"senha123"}'
+TOKEN_B=$(has "['data']['token']")
+[ -n "$TOKEN_B" ] && [ "$TOKEN_B" != "None" ] && ok "segundo usuário registrado" || bad "segundo usuário" "$OUT"
+UID_A=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' -d "{\"action\":\"getSession\",\"args\":{\"token\":\"$TOKEN\"}}" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['account']['id'])")
+UID_B=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' -d "{\"action\":\"getSession\",\"args\":{\"token\":\"$TOKEN_B\"}}" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['account']['id'])")
+act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"Mensagem para editar\",\"token\":\"$TOKEN\"}"
+MID2=$(has "['data']['message']['id']")
+[ "$(has "['data']['message']['authorId']")" != "None" ] && ok "sendMessage com token registra authorId" || bad "authorId" "$OUT"
+act x editMessage "{\"token\":\"$TOKEN_B\",\"messageId\":$MID2,\"text\":\"hack\"}"
+expect_err "outro usuário não edita" "Só quem escreveu"
+act x deleteMessage "{\"token\":\"$TOKEN_B\",\"messageId\":$MID2}"
+expect_err "outro usuário não apaga" "Só quem escreveu"
+act x editMessage "{\"token\":\"$TOKEN\",\"messageId\":$MID2,\"text\":\"Mensagem editada\"}"
+expect_eq "autor edita: texto novo" "['data']['message']['text']" "Mensagem editada"
+expect_eq "autor edita: edited" "['data']['message']['edited']" "True"
+act x editMessage "{\"token\":\"$TOKEN\",\"messageId\":$MID2,\"text\":\"\"}"
+expect_err "editar com texto vazio rejeitado" "Escreva o texto"
+act x deleteMessage "{\"token\":\"$TOKEN\",\"messageId\":$MID2}"
+expect_eq "autor apaga: ok" "['data']['ok']" "True"
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200}"
+python3 -c "import sys,json; d=json.load(sys.stdin); ids=[m['id'] for m in d['data']['messages']]; sys.exit(0 if $MID2 not in ids else 1)" <<<"$OUT" && ok "mensagem apagada some da listagem" || bad "mensagem apagada ainda lista" "$OUT"
+act x deleteMessage "{\"token\":\"$TOKEN\",\"messageId\":$MID}"
+expect_err "mensagem sem autor (sem token) não pode ser apagada" "Só quem escreveu"
+
+# 18. reações, fixadas, digitando, busca e prévia de link (Task 7)
+act x toggleReaction "{\"token\":\"$TOKEN\",\"kind\":\"room\",\"messageId\":$MID,\"emoji\":\"🔥\"}"
+expect_eq "reagir: reacted" "['data']['reacted']" "True"
+expect_eq "reagir: count 1" "['data']['reactions'][0]['count']" "1"
+act x toggleReaction "{\"token\":\"$TOKEN\",\"kind\":\"room\",\"messageId\":$MID,\"emoji\":\"🔥\"}"
+expect_eq "reagir de novo: remove" "['data']['reacted']" "False"
+act x toggleReaction "{\"token\":\"$TOKEN\",\"kind\":\"room\",\"messageId\":$MID,\"emoji\":\"🤡\"}"
+expect_err "emoji fora da lista rejeitado" "inválido"
+act x toggleReaction "{\"token\":\"sessao-invalida\",\"kind\":\"room\",\"messageId\":$MID,\"emoji\":\"🔥\"}"
+expect_err "reagir sem sessão rejeitado" "Sessão expirada"
+act x togglePin "{\"token\":\"$TOKEN\",\"messageId\":$MID}"
+expect_eq "fixar: pinned" "['data']['pinned']" "True"
+act x listPinned "{\"roomId\":\"$RID\"}"
+expect_eq "listPinned traz 1" "['data']['messages'].__len__()" "1"
+act x togglePin "{\"token\":\"$TOKEN\",\"messageId\":$MID}"
+expect_eq "desafixar: pinned false" "['data']['pinned']" "False"
+act x setTyping "{\"token\":\"$TOKEN\",\"roomId\":\"$RID\"}"
+expect_eq "setTyping ok" "['data']['ok']" "True"
+act x listTyping "{\"roomId\":\"$RID\",\"token\":\"$TOKEN_B\"}"
+expect_eq "listTyping mostra quem digita (para o outro usuário)" "['data']['typing'][0]['displayName']" "Usuário Novo"
+act x listTyping "{\"roomId\":\"$RID\",\"token\":\"$TOKEN\"}"
+expect_eq "listTyping não mostra a si mesmo" "['data']['typing'].__len__()" "0"
+act x searchMessages "{\"roomId\":\"$RID\",\"query\":\"Olá FinFo\"}"
+expect_eq "searchMessages acha por palavra" "['data']['messages'].__len__()" "1"
+act x searchMessages "{\"roomId\":\"$RID\",\"query\":\"zzznada\"}"
+expect_eq "searchMessages sem resultado" "['data']['messages'].__len__()" "0"
+act x linkPreview '{"url":"https://example.invalid/pagina"}'
+expect_eq "linkPreview sem leitura: domain" "['data']['domain']" "example.invalid"
+expect_eq "linkPreview sem leitura: title null" "['data']['title']" "None"
+act x linkPreview '{"url":"ftp://example.com/x"}'
+expect_err "linkPreview só http(s)" "Só links http"
+
+# 19. PV entre dois usuários + lista de conversas (Task 6)
+PEER=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' -d '{"action":"getState","args":{}}' | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['groups'][0]['members'][0]['id'])")
+[ -n "$PEER" ] && ok "peer do PV: $PEER" || bad "peer do PV" ""
+act x sendPv "{\"peerId\":\"$PEER\",\"text\":\"Oi, tudo bem?\",\"token\":\"$TOKEN\"}"
+expect_eq "sendPv ok" "['data']['ok']" "True"
+act x listPv "{\"peerId\":\"$PEER\",\"token\":\"$TOKEN\"}"
+expect_eq "listPv: fromSelf para o autor" "['data']['messages'][0]['fromSelf']" "True"
+act x listPv "{\"peerId\":\"$PEER\",\"token\":\"$TOKEN_B\"}"
+expect_eq "listPv: fromSelf false para o outro usuário" "['data']['messages'][0]['fromSelf']" "False"
+act x sendPv "{\"peerId\":\"$PEER\",\"text\":\"Resposta do segundo\",\"token\":\"$TOKEN_B\"}"
+expect_eq "sendPv do segundo ok" "['data']['ok']" "True"
+act x listPv "{\"peerId\":\"$PEER\",\"token\":\"$TOKEN\"}"
+expect_eq "PV tem 2 mensagens" "['data']['messages'].__len__()" "2"
+PVMID=$(has "['data']['messages'][0]['id']")
+act x sendPv "{\"peerId\":\"$PEER\",\"text\":\"Respondendo\",\"replyTo\":$PVMID,\"token\":\"$TOKEN\"}"
+expect_eq "sendPv com resposta ok" "['data']['ok']" "True"
+act x listPv "{\"peerId\":\"$PEER\",\"token\":\"$TOKEN\"}"
+expect_eq "PV: resposta tem prévia" "['data']['messages'][2]['reply']['senderName']" "Você"
+act x sendPv "{\"peerId\":\"$PEER\",\"text\":\"\",\"image\":\"$IMG1\",\"token\":\"$TOKEN\"}"
+expect_eq "sendPv só print ok" "['data']['ok']" "True"
+act x listPvThreads '{}'
+expect_eq "listPvThreads: 1 conversa" "['data']['threads'].__len__()" "1"
+expect_eq "listPvThreads: peer certo" "['data']['threads'][0]['peerId']" "$PEER"
+PVMID2=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' -d "{\"action\":\"listPv\",\"args\":{\"peerId\":\"$PEER\",\"token\":\"$TOKEN\"}}" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['messages'][1]['id'])")
+act x editPvMessage "{\"token\":\"$TOKEN\",\"messageId\":$PVMID2,\"text\":\"editado por outro\"}"
+expect_err "PV: outro usuário não edita" "Só quem escreveu"
+act x deletePvMessage "{\"token\":\"$TOKEN\",\"messageId\":$PVMID2}"
+expect_err "PV: outro usuário não apaga" "Só quem escreveu"
+act x editPvMessage "{\"token\":\"$TOKEN_B\",\"messageId\":$PVMID2,\"text\":\"Resposta editada\"}"
+expect_eq "PV: autor edita no PV" "['data']['message']['edited']" "True"
+act x deletePvMessage "{\"token\":\"$TOKEN_B\",\"messageId\":$PVMID2}"
+expect_eq "PV: autor apaga no PV" "['data']['ok']" "True"
+
+# 20. amigos (Task 10)
+act x sendFriendRequest "{\"token\":\"$TOKEN\",\"username\":\"usuario_b\"}"
+expect_eq "pedido de amizade ok" "['data']['ok']" "True"
+act x sendFriendRequest "{\"token\":\"$TOKEN\",\"username\":\"usuario_b\"}"
+expect_err "pedido duplicado rejeitado" "Já existe um pedido"
+act x sendFriendRequest "{\"token\":\"$TOKEN\",\"username\":\"usuario_teste\"}"
+expect_err "adicionar a si mesmo rejeitado" "si mesmo"
+act x sendFriendRequest "{\"token\":\"$TOKEN\",\"username\":\"ninguem_existe\"}"
+expect_err "usuário inexistente rejeitado" "não encontrado"
+act x listFriendRequests "{\"token\":\"$TOKEN_B\"}"
+expect_eq "pedido aparece para o outro" "['data']['incoming'].__len__()" "1"
+act x respondFriendRequest "{\"token\":\"$TOKEN_B\",\"fromUserId\":\"$UID_A\",\"accept\":true}"
+expect_eq "aceitar pedido ok" "['data']['ok']" "True"
+act x listFriends "{\"token\":\"$TOKEN\"}"
+expect_eq "amigos: 1 amigo" "['data']['friends'].__len__()" "1"
+expect_eq "amigos: outro online" "['data']['friends'][0]['online']" "True"
+act x removeFriend "{\"token\":\"$TOKEN\",\"friendUserId\":\"$UID_B\"}"
+expect_eq "remover amigo ok" "['data']['ok']" "True"
+act x listFriends "{\"token\":\"$TOKEN\"}"
+expect_eq "amigos: lista vazia após remover" "['data']['friends'].__len__()" "0"
 
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
