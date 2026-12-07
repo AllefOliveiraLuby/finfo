@@ -63,6 +63,14 @@ type AccountInfo = NonNullable<ApiResponse<typeof api, "getSession">["account"]>
 
 const SESSION_KEY = "tracfe_session_token";
 
+// Coins pausados: as Coins serão um recurso pago futuramente; por
+// enquanto NENHUM gasto com Coins pode acontecer (loja, Grupo Supremo,
+// trade com Coins). O bloqueio de verdade é no servidor (COINS_PAUSED
+// em server/src/actions.ts); aqui os botões ficam desabilitados com
+// "Em breve". Para liberar, virar os dois para false juntos.
+const COINS_PAUSED = true;
+const COINS_PAUSED_LABEL = "Coins em breve";
+
 // Convite por LINK: o código chega no caminho (/invite/FNF-...) ou na
 // query (?invite=FNF-...) e sobrevive em localStorage até ser aceito ou
 // descartado — o redirect do Google volta para /?token=... sem o código.
@@ -1271,6 +1279,11 @@ type PeerConn = {
   // MediaStream (o slider mudava o ganho, mas o som seguia a 100%).
   gain: GainNode | null;
   volSource: MediaStreamAudioSourceNode | null;
+  // Recuperação de queda de áudio no meio da sessão: quando o ICE cai
+  // para "disconnected", espera 5s (pode ser um soluço transitório) e,
+  // se não voltar, fecha para o syncPeers recriar do zero. Sem isso o
+  // peer ficava mudo para sempre e só sair/entrar na sala resolvia.
+  iceRestartTimer: number | null;
   // Nome de exibição do peer (chave do volume): o ontrack reaplica o
   // volume quando a faixa remota chega (o grafo só existe com a faixa).
   peerName: string;
@@ -1368,7 +1381,7 @@ function describeMicError(e: unknown, permState: string | null): string {
     case "PermissionDeniedError":
     case "SecurityError":
       if (permState === "granted") {
-        return "O Chrome informa que a permissão do microfone JÁ está liberada para este site, mas a captura foi recusada ao abrir o dispositivo. Isso acontece quando o microfone padrão do Chrome está indisponível (fone Bluetooth desligado, microfone virtual ou desconectado) ou quando o sistema bloqueia o Chrome. Faça isto: 1) escolha outro microfone em Configurações do sistema (⚙️ no painel do usuário, embaixo à esquerda) → Voz e Vídeo → Microfone; 2) em chrome://settings/content/microphone, confira qual microfone está marcado como Padrão; 3) no Windows, Configurações → Privacidade e segurança → Microfone → ative 'Permitir que os aplicativos acessem seu microfone' e 'Permitir que os aplicativos de área de trabalho acessem seu microfone'; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone → libere o Chrome. Depois clique em Tentar de novo.";
+        return "O Chrome informa que a permissão do microfone JÁ está liberada para este site, mas a captura foi recusada ao abrir o dispositivo. Isso acontece quando o microfone padrão do Chrome está indisponível (fone Bluetooth desligado, microfone virtual ou desconectado) ou quando o sistema bloqueia o Chrome. Faça isto: 1) escolha outro microfone em Configurações do sistema (⚙️ no trilho esquerdo, embaixo) → Voz e Vídeo → Microfone; 2) em chrome://settings/content/microphone, confira qual microfone está marcado como Padrão; 3) no Windows, Configurações → Privacidade e segurança → Microfone → ative 'Permitir que os aplicativos acessem seu microfone' e 'Permitir que os aplicativos de área de trabalho acessem seu microfone'; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone → libere o Chrome. Depois clique em Tentar de novo.";
       }
       return "A permissão do microfone foi negada ou bloqueada. Para liberar: clique no ícone de cadeado/microfone na barra de endereços do navegador e defina Microfone como Permitir para este site; no Windows, confira Configurações → Privacidade e segurança → Microfone; no macOS, Ajustes do Sistema → Privacidade e Segurança → Microfone (libere o navegador ou o app Muse). Depois clique em Tentar de novo. Se nenhum aviso de permissão aparecer nesta janela, abra o FinFo direto no Chrome ou no Edge.";
     case "NotFoundError":
@@ -2089,6 +2102,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const closePeer = useCallback((remoteId: string) => {
     const entry = pcsRef.current.get(remoteId);
     if (entry) {
+      if (entry.iceRestartTimer) {
+        window.clearTimeout(entry.iceRestartTimer);
+        entry.iceRestartTimer = null;
+      }
       entry.pc.close();
       entry.audioEl.remove();
       // Desliga o grafo de volume (amplificação >100%): sem isso os nós
@@ -2132,16 +2149,33 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         spectator: opts?.recvOnly ?? false,
         gain: null,
         volSource: null,
+        iceRestartTimer: null,
         peerName: "",
       };
       pcsRef.current.set(remoteId, entry);
 
       // Conexão morta (o outro lado fechou ou o ICE falhou de vez): limpa
       // a entrada para o próximo sync recriar do zero, em vez de segurar
-      // uma conexão zumbi. "disconnected" transitório não fecha nada.
+      // uma conexão zumbi. "disconnected" no meio da sessão (troca de
+      // rede/Wi-Fi, NAT) não é transitório para sempre: espera 5s e, se
+      // não voltar sozinho, fecha também — o syncPeers (heartbeat) recria
+      // a conexão e o áudio volta sem precisar sair e entrar na sala.
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === "failed" || pc.connectionState === "closed") {
           if (pcsRef.current.get(remoteId) === entry) closePeer(remoteId);
+        } else if (pc.connectionState === "disconnected") {
+          if (entry.iceRestartTimer) window.clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = window.setTimeout(() => {
+            entry.iceRestartTimer = null;
+            if (pcsRef.current.get(remoteId) === entry && entry.pc.connectionState === "disconnected") {
+              closePeer(remoteId);
+            }
+          }, 5000);
+        } else if (pc.connectionState === "connected") {
+          if (entry.iceRestartTimer) {
+            window.clearTimeout(entry.iceRestartTimer);
+            entry.iceRestartTimer = null;
+          }
         }
       };
 
@@ -4055,7 +4089,7 @@ export function App() {
   const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags" | "trade">(null);
   // Configurações do sistema (estilo Discord): janela com categorias na
   // lateral esquerda (Minha Conta, Voz e Vídeo, Aparência) e o conteúdo à
-  // direita. Aberta pela engrenagem ⚙️ do painel do usuário (e pelo nome
+  // direita. Aberta pela engrenagem ⚙️ do trilho esquerdo (e pelo nome
   // da conta). A aba lembrada na sessão é a que reabre.
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"general" | "account" | "voice" | "appearance" | "updates">("account");
@@ -4187,6 +4221,10 @@ export function App() {
   // palco normal ao trocar de sala.
   const [stageMinimized, setStageMinimized] = useState(false);
   const [stageFullscreen, setStageFullscreen] = useState(false);
+  // Modo teatro: fallback quando o fullscreen de verdade não engaja
+  // (o .exe antigo nega a permissão e a promessa fica pendente para
+  // sempre). O palco/PiP preenche a janela com CSS; Esc ou ⛶ sai.
+  const [theaterMode, setTheaterMode] = useState<"stage" | "pip" | null>(null);
   // Tela fechada só para mim (estilo Discord): { peerId de quem transmite,
   // roomId }. A transmissão continua para os outros; o palco/PiP somem
   // para mim até eu clicar em "Assistir transmissão" — ou até outra
@@ -4296,6 +4334,11 @@ export function App() {
   const [roomsOpen, setRoomsOpen] = useState(() => {
     try { const v = localStorage.getItem("finfo_rooms_open"); return v === null ? true : v === "1"; } catch { return true; }
   });
+  // Canais de voz (modelo Discord): seção própria, recolhível como a de texto.
+  const [voiceRoomsOpen, setVoiceRoomsOpen] = useState(() => {
+    try { const v = localStorage.getItem("finfo_voice_rooms_open"); return v === null ? true : v === "1"; } catch { return true; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_voice_rooms_open", voiceRoomsOpen ? "1" : "0"); } catch { /* ignore */ } }, [voiceRoomsOpen]);
   const [friendsDmOpen, setFriendsDmOpen] = useState(() => {
     try { const v = localStorage.getItem("finfo_friends_dm_open"); return v === null ? true : v === "1"; } catch { return true; }
   });
@@ -4578,16 +4621,47 @@ export function App() {
   }, [voice.remoteScreen]);
 
   // Sair da sala (trocar de sala/grupo ou ir para Amigos) encerra o modo
-  // espectador: a tela assistida pertence àquela sala.
+  // espectador: a tela assistida pertence àquela sala. Mas a volta é
+  // automática: quem estava assistindo e só trocou de aba volta a ver a
+  // transmissão sem precisar clicar em "Assistir à tela" de novo — antes
+  // a tela ficava preta no retorno (o palco mostrava só o placeholder).
+  // O retorno só vale para a MESMA sala; fechar a live para si
+  // (closedScreen) ou entrar na voz cancela o retorno.
+  const spectateReturnRef = useRef<{ roomId: string } | null>(null);
   const prevRoomIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (navMode !== "group") {
+      if (voice.spectating && room?.id) spectateReturnRef.current = { roomId: room.id };
       voice.stopWatching();
       return;
     }
-    if (prevRoomIdRef.current && prevRoomIdRef.current !== room?.id) voice.stopWatching();
+    if (prevRoomIdRef.current && prevRoomIdRef.current !== room?.id) {
+      if (voice.spectating) spectateReturnRef.current = { roomId: prevRoomIdRef.current };
+      voice.stopWatching();
+    }
     prevRoomIdRef.current = room?.id;
-  }, [navMode, room?.id, voice.stopWatching]);
+  }, [navMode, room?.id, voice.stopWatching, voice.spectating]);
+
+  // Voltou para a sala onde assistia: retoma a transmissão sozinho.
+  // remoteSharer é dependência porque a presença demora um pouco para
+  // mostrar quem transmite depois do retorno — sem ele, o efeito não
+  // reage quando o palco volta a existir.
+  useEffect(() => {
+    const target = spectateReturnRef.current;
+    if (!target) return;
+    if (navMode !== "group" || !room || room.id !== target.roomId) return;
+    if (voice.voiceRoomId || voice.spectating) {
+      spectateReturnRef.current = null;
+      return;
+    }
+    if (screenClosedForMe) {
+      spectateReturnRef.current = null;
+      return;
+    }
+    if (!remoteSharer) return;
+    spectateReturnRef.current = null;
+    void voice.watchScreen(room.id);
+  }, [navMode, room?.id, voice.voiceRoomId, voice.spectating, remoteSharer, screenClosedForMe, voice.watchScreen]);
 
   // Quem transmitia parou e não há mais tela: o espectador sai sozinho,
   // sem deixar o palco preso no "Aguardando transmissão…".
@@ -4596,11 +4670,41 @@ export function App() {
   }, [voice.spectating, voice.remoteScreen, voice.stopWatching, remoteSharer]);
 
   // Tela cheia do palco/PiP: acompanha o estado real (Esc sai sozinho).
+  // Entrou em fullscreen de verdade: o modo teatro não é mais preciso.
   useEffect(() => {
-    const onChange = () => setStageFullscreen(Boolean(document.fullscreenElement));
+    const onChange = () => {
+      const fs = Boolean(document.fullscreenElement);
+      setStageFullscreen(fs);
+      if (fs) setTheaterMode(null);
+    };
     document.addEventListener("fullscreenchange", onChange);
     return () => document.removeEventListener("fullscreenchange", onChange);
   }, []);
+
+  // O teatro morre junto com o palco/PiP (minimizou, fechou a live):
+  // sem isso, o estado ficaria preso e o próximo ⛶ só desligaria o
+  // teatro invisível em vez de abrir a tela cheia.
+  useEffect(() => {
+    if (stageMinimized || !stageActive) setTheaterMode(null);
+  }, [stageMinimized, stageActive]);
+
+  // Esc sai da tela cheia de verdade e do modo teatro. O navegador nem
+  // sempre sai sozinho no .exe — o Esc chega à página, mas a saída
+  // nativa do fullscreen do Electron pode não disparar; sair por aqui
+  // garante. Se o navegador já saiu, fullscreenElement é null e vira
+  // no-op (o .catch cobre a promessa).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => undefined);
+      } else if (theaterMode) {
+        setTheaterMode(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [theaterMode]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -4609,12 +4713,18 @@ export function App() {
   useEffect(() => {
     if (localVideoRef.current && voice.localScreenStream) {
       localVideoRef.current.srcObject = voice.localScreenStream;
+      // Não confia só no autoPlay: ao remontar o palco (troca de aba e
+      // volta) o vídeo novo pode ficar pausado — play() explícito.
+      void localVideoRef.current.play().catch(() => undefined);
     }
   }, [voice.localScreenStream, stageActive, stageMinimized]);
 
   useEffect(() => {
     if (remoteVideoRef.current && voice.remoteScreen) {
       remoteVideoRef.current.srcObject = voice.remoteScreen.stream;
+      // Não confia só no autoPlay: ao remontar o palco (troca de aba e
+      // volta) o vídeo novo pode ficar pausado e preto — play() explícito.
+      void remoteVideoRef.current.play().catch(() => undefined);
     }
   }, [voice.remoteScreen, stageActive, stageMinimized]);
 
@@ -4625,6 +4735,7 @@ export function App() {
     if (!el) return;
     const stream = voice.sharing ? voice.localScreenStream : (voice.remoteScreen?.stream ?? null);
     if (el.srcObject !== stream) el.srcObject = stream;
+    if (stream) void el.play().catch(() => undefined);
   }, [voice.localScreenStream, voice.remoteScreen, voice.sharing, stageMinimized]);
 
   // Volume do áudio da transmissão (palco e PiP): o <video> remoto toca
@@ -4641,20 +4752,54 @@ export function App() {
   }, [screenVolume, screenMuted, voice.remoteScreen, voice.applyOutputSink, stageMinimized, stageActive]);
 
   // Tela cheia do palco ou do PiP (⛶): o container inteiro vai para
-  // fullscreen — cabeçalho e botões continuam visíveis. Esc sai nativo.
-  const toggleFullscreen = useCallback((el: HTMLElement | null) => {
+  // fullscreen — cabeçalho e botões continuam visíveis. Esc sai (o
+  // efeito acima garante, mesmo no .exe). Se o navegador/.exe não
+  // deixar entrar em fullscreen de verdade, cai para o modo teatro:
+  // no .exe antigo a permissão é negada e a promessa de
+  // requestFullscreen fica pendente para sempre, sem rejeitar — por
+  // isso o timeout: sem ele o ⛶ não faria nada e sem toast. O teatro
+  // preenche a janela com CSS e funciona em qualquer lugar.
+  const toggleFullscreen = useCallback((el: HTMLElement | null, which: "stage" | "pip") => {
     if (!el) return;
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => undefined);
-    } else if (el.requestFullscreen) {
-      // Antes o erro era engolido em silêncio e o usuário só via que
-      // "não maximizou"; agora avisa quando o navegador recusa.
-      void el.requestFullscreen().catch(() => notify("Não foi possível abrir a tela cheia neste navegador."));
-    } else {
-      const legacy = el as unknown as { webkitRequestFullscreen?: () => void };
-      legacy.webkitRequestFullscreen?.();
+      return;
     }
-  }, [notify]);
+    if (theaterMode) {
+      setTheaterMode(null);
+      return;
+    }
+    if (!el.requestFullscreen) {
+      const legacy = el as unknown as { webkitRequestFullscreen?: () => void };
+      if (legacy.webkitRequestFullscreen) {
+        legacy.webkitRequestFullscreen();
+      } else {
+        setTheaterMode(which);
+      }
+      return;
+    }
+    let settled = false;
+    const p = el.requestFullscreen() as unknown as Promise<void> | undefined;
+    if (p && typeof p.then === "function") {
+      void p.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+          // Recusado (ex.: permissão negada): teatro no lugar.
+          setTheaterMode(which);
+        },
+      );
+    }
+    window.setTimeout(() => {
+      if (!settled && !document.fullscreenElement) {
+        // A promessa não resolveu nem rejeitou (o .exe antigo com a
+        // permissão negada deixa pendente): teatro para o ⛶ fazer algo.
+        setTheaterMode(which);
+      }
+    }, 1500);
+  }, [theaterMode]);
 
   // Desktop keyboard: Esc closes dialogs, Ctrl+M mutes, Ctrl+Shift+S shares.
   useEffect(() => {
@@ -5057,6 +5202,36 @@ export function App() {
     onError: (e) => setFriendsError(e instanceof Error ? e.message : "Algo deu errado. Tente de novo."),
   });
 
+  // Adicionar amigo pelo perfil/lista (por id da conta): mesma regra do
+  // envio por nome de usuário, sem precisar digitar nada.
+  const sendFriendRequestByIdMut = useMutation({
+    mutationFn: (userId: string) => api.sendFriendRequestByUserId({ token: sessionToken ?? "", userId }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["friend-requests"] });
+      void queryClient.invalidateQueries({ queryKey: ["friends"] });
+      notify(`👥 Pedido de amizade enviado para ${res.toDisplayName}!`);
+    },
+    onError: onErr,
+  });
+
+  // Estado da amizade com uma conta (para o botão no perfil e na lista):
+  // eu / já amigos / pedido enviado / pedido recebido / nada ainda.
+  // Sem userId (bot ou linha legada), "unknown" — sem botão.
+  const friendStateFor = useCallback(
+    (userId: string | null | undefined): "self" | "friends" | "outgoing" | "incoming" | "none" | "unknown" => {
+      if (!userId) return "unknown";
+      if (account?.id && userId === account.id) return "self";
+      const friends = friendsQuery.data?.friends ?? [];
+      if (friends.some((f) => f.userId === userId)) return "friends";
+      const outgoing = friendRequestsQuery.data?.outgoing ?? [];
+      if (outgoing.some((r) => r.toUserId === userId)) return "outgoing";
+      const incoming = friendRequestsQuery.data?.incoming ?? [];
+      if (incoming.some((r) => r.fromUserId === userId)) return "incoming";
+      return "none";
+    },
+    [account?.id, friendsQuery.data?.friends, friendRequestsQuery.data?.outgoing, friendRequestsQuery.data?.incoming],
+  );
+
   const respondFriendMut = useMutation({
     mutationFn: (args: { fromUserId: string; accept: boolean }) =>
       api.respondFriendRequest({ token: sessionToken ?? "", ...args }),
@@ -5128,7 +5303,7 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], canEditTags: false, presence: null };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: null, canEditTags: false, powersFree: false, presence: null };
     },
     [group],
   );
@@ -5567,6 +5742,20 @@ export function App() {
           </button>
           {!m.isSelf && (
             <>
+              {friendStateFor(m.userId) === "none" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (m.userId) sendFriendRequestByIdMut.mutate(m.userId);
+                  }}
+                  disabled={sendFriendRequestByIdMut.isPending}
+                  title={`Adicionar ${m.name} como amigo`}
+                  aria-label={`Adicionar ${m.name} como amigo`}
+                  className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10 disabled:opacity-50"
+                >
+                  ➕
+                </button>
+              )}
               <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
                 💬
               </button>
@@ -5687,6 +5876,19 @@ export function App() {
           className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-xs hover:bg-white/10 transition"
         >
           🔑
+        </button>
+        {/* Engrenagem das Configurações do sistema no trilho, embaixo dos
+            ícones — o painel inferior do usuário foi removido; a engrenagem
+            é o único controle que fica (abre as Configurações). */}
+        <div className="flex-1" aria-hidden="true" />
+        <button
+          type="button"
+          onClick={() => openSettings("general")}
+          title="Configurações do sistema"
+          aria-label="Configurações do sistema"
+          className="w-12 h-12 rounded-2xl bg-[var(--surface-2)] flex items-center justify-center text-xl hover:bg-white/10 hover:rounded-xl transition-all"
+        >
+          ⚙️
         </button>
       </nav>
 
@@ -5828,17 +6030,17 @@ export function App() {
           >
             ♾️ Vitalício: {profile.lifetimeActive ? "ATIVO" : "OFF"}
           </button>
-          <button
-            type="button"
-            onClick={() => addCoinsMut.mutate()}
-            aria-label="Adicionar 1000 coins de teste"
-            title="Adicionar +1.000 Coins de teste"
-            className="bg-[var(--surface-2)] border border-[var(--border-strong)] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 hover:border-amber-400/40 transition"
+          {/* Saldo de Coins — só exibição por enquanto: as Coins estão
+              pausadas (serão pagas futuramente) e o botão não clica. */}
+          <span
+            title={COINS_PAUSED ? "Coins em breve — as Coins serão pagas futuramente" : "Seu saldo de Coins"}
+            aria-label={`Saldo: ${profile.coins.toLocaleString("pt-BR")} Coins${COINS_PAUSED ? " — em breve" : ""}`}
+            className="bg-[var(--surface-2)] border border-[var(--border-strong)] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 opacity-70 cursor-not-allowed"
           >
             <span className="text-amber-400">🪙</span>
             <span className="mono">{profile.coins.toLocaleString("pt-BR")}</span>
-            <span className="text-[10px] text-[var(--dim)]">+1k</span>
-          </button>
+            <span className="text-[10px] text-[var(--dim)]">Em breve</span>
+          </span>
         </div>
       </header>
 
@@ -5871,45 +6073,102 @@ export function App() {
               </div>
             )}
             {navMode === "group" && (
-            <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Salas do grupo">
+            <section className="p-2 flex flex-col min-h-0 flex-1 overflow-y-auto custom-scroll" aria-label="Canais do grupo">
+              {/* Canais de texto (modelo Discord): cada sala é um canal de
+                  texto — clicar abre o chat da sala, como antes. */}
               <button
                 type="button"
                 onClick={() => setRoomsOpen((v) => !v)}
                 aria-expanded={roomsOpen}
-                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
+                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
               >
-                <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Salas de texto</span>
+                <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Canais de texto</span>
                 <span>{group.rooms.length}</span>
               </button>
               {roomsOpen && (
-              <>
-              <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
+              <div className="space-y-0.5">
                 {group.rooms.map((r) => {
                   const rAllowed = canAccessRoom(group, r);
                   const isCurrent = r.id === room.id;
-                  const voiceCount = isCurrent ? roomParticipants.length : 0;
                   return (
                     <button
                       key={r.id}
                       type="button"
                       onClick={() => setActiveRoomId(r.id)}
-                      className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+                      className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
                     >
-                      <span>{r.restricted ? (rAllowed ? "🔓" : "🔒") : "💬"}</span>
+                      <span className="text-[var(--dim)]">{r.restricted ? (rAllowed ? "🔓" : "🔒") : "#"}</span>
                       <span className="truncate flex-1">{r.name}</span>
-                      {voiceCount > 0 && (
-                        <span className={`px-1.5 py-0.5 rounded-full text-[10px] ${isCurrent ? "bg-emerald-600 text-white" : "bg-emerald-500/20 text-emerald-300"}`}>
-                          🎙️ {voiceCount}
-                        </span>
-                      )}
                     </button>
                   );
                 })}
               </div>
-              <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-2 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)]">
+              )}
+              <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-1.5 mb-1 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)] shrink-0">
                 ＋ Nova sala
               </button>
-              </>
+              {/* Canais de voz (modelo Discord): a mesma sala aparece como
+                  canal de voz — clicar entra na voz E abre o chat ligado.
+                  Embaixo de cada canal, quem está conectado nele (avatar,
+                  falando, mutado, transmitindo), como no Discord. A sala
+                  atual usa os participantes ao vivo; as outras usam o
+                  retrato do servidor (state.rooms[].voice). */}
+              <button
+                type="button"
+                onClick={() => setVoiceRoomsOpen((v) => !v)}
+                aria-expanded={voiceRoomsOpen}
+                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
+              >
+                <span><span className="text-[9px] mr-1">{voiceRoomsOpen ? "▾" : "▸"}</span>Canais de voz</span>
+                <span>{group.rooms.length}</span>
+              </button>
+              {voiceRoomsOpen && (
+              <div className="space-y-0.5">
+                {group.rooms.map((r) => {
+                  const rAllowed = canAccessRoom(group, r);
+                  const isCurrentVoice = voice.voiceRoomId === r.id;
+                  const isCurrentText = r.id === room.id;
+                  const occupants = isCurrentVoice ? roomParticipants : r.voice;
+                  return (
+                    <div key={r.id}>
+                      <button
+                        type="button"
+                        disabled={!rAllowed}
+                        onClick={() => {
+                          setActiveRoomId(r.id);
+                          if (!isCurrentVoice) void voice.join(r.id);
+                        }}
+                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala — clique para abrir o chat" : "Entrar na voz desta sala e abrir o chat") : "Sala restrita — você não tem a Tag necessária"}
+                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentText ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""} ${isCurrentVoice ? "ring-1 ring-emerald-500/50" : ""}`}
+                      >
+                        <span>{r.restricted && !rAllowed ? "🔒" : "🔊"}</span>
+                        <span className="truncate flex-1">{r.name}</span>
+                        {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" title="Você está aqui" />}
+                        {occupants.length > 0 && (
+                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentText ? "bg-emerald-600 text-white" : "bg-emerald-500/20 text-emerald-300"}`}>
+                            {occupants.length}
+                          </span>
+                        )}
+                      </button>
+                      {occupants.length > 0 && (
+                        <div className="ml-5 mt-0.5 space-y-0.5">
+                          {occupants.map((p) => {
+                            const speakingNow = isCurrentVoice && voice.speaking.has(p.peerId) && !p.muted;
+                            return (
+                              <div key={p.peerId} className="flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-[var(--dim)] hover:bg-white/5">
+                                <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
+                                <span className="truncate flex-1">{p.displayName.split(" ")[0]}</span>
+                                {p.sharing && <span title="Transmitindo tela" className="shrink-0">🖥️</span>}
+                                {p.muted && <span title="Microfone mutado" className="shrink-0">🔇</span>}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
               )}
             </section>
             )}
@@ -5982,66 +6241,11 @@ export function App() {
             </>
             )}
 
-            {/* Painel de voz (estilo Discord) — mic, fone e tela embaixo dos canais */}
-            <div className="bg-black/40 border-t border-[var(--border)] p-2.5 flex items-center gap-2 shrink-0" aria-label="Painel de voz">
-              <button type="button" onClick={() => openSettings("account")} title="Minha Conta — clique para alterar seu nome" aria-label="Minha conta" className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-lg hover:bg-white/5 px-1 py-0.5 -ml-1">
-                <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-sm font-bold shrink-0">
-                  {account.displayName.charAt(0).toUpperCase()}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-xs font-bold truncate">{account.displayName}</span>
-                  <span className="block text-[10px] text-emerald-400 truncate">{inThisRoomVoice ? `Na voz · ${room.name}` : "Fora da voz"}</span>
-                </span>
-              </button>
-              {inThisRoomVoice ? (
-                <>
-                  <button type="button" onClick={voice.toggleMute} title="Silenciar microfone (Ctrl+M)" aria-label="Silenciar microfone" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
-                    {voice.muted ? "🔇" : "🎙️"}
-                  </button>
-                  <button type="button" onClick={voice.toggleDeafen} title="Ensurdecer (não ouvir ninguém)" aria-label="Ensurdecer" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
-                    {voice.deafened ? "🔕" : "🔊"}
-                  </button>
-                  <button type="button" onClick={() => void voice.toggleShare()} title="Transmitir tela (Ctrl+Shift+S)" aria-label="Transmitir tela" className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10">
-                    🖥️
-                  </button>
-                  <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="shrink-0 px-2 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-xs">
-                    🚪
-                  </button>
-                </>
-              ) : (
-                <>
-                  {voice.spectating && (
-                    <button
-                      type="button"
-                      onClick={() => voice.stopWatching()}
-                      title="Você está assistindo à tela desta sala sem entrar na voz — clique para parar"
-                      aria-label="Parar de assistir à tela"
-                      className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 text-xs shrink-0"
-                    >
-                      👁️ Assistindo
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void voice.join(room.id)}
-                    disabled={voice.joining}
-                    title="Entrar na voz desta sala"
-                    className="shrink-0 px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs disabled:opacity-50"
-                  >
-                    🎙️ Entrar
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => openSettings("voice")}
-                title="Configurações do sistema — Voz e Vídeo, sons e aparência"
-                aria-label="Configurações do sistema"
-                className="shrink-0 px-2 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs hover:bg-white/10"
-              >
-                ⚙️
-              </button>
-            </div>
+            {/* O painel inferior do usuário (avatar, mic, fone, tela,
+                sair, engrenagem) foi removido: a engrenagem vive agora no
+                trilho esquerdo; mic/fone/tela/sair estão na barra de voz
+                da sala (cabeçalho do chat) quando se está na voz; entrar
+                na voz e parar de assistir também estão lá / no palco. */}
 
             {navMode === "group" && (
             <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3" aria-label="Grupo privado">
@@ -6070,8 +6274,8 @@ export function App() {
                     <div className="text-xs font-bold text-amber-300">👑 Grupo Supremo</div>
                     <p className="text-[11px] text-[var(--dim)] mt-0.5">Ativa todos os Powers para todos os membros deste grupo.</p>
                   </div>
-                  <button type="button" onClick={() => supremeMut.mutate()} className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold text-xs shrink-0">
-                    2.500 🪙
+                  <button type="button" onClick={() => supremeMut.mutate()} disabled={COINS_PAUSED} title={COINS_PAUSED ? COINS_PAUSED_LABEL : "Ativar Grupo Supremo por 2.500 Coins"} className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold text-xs shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                    {COINS_PAUSED ? "Em breve" : "2.500 🪙"}
                   </button>
                 </div>
               )}
@@ -6101,7 +6305,7 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], canEditTags: false, presence: null })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: f.userId, canEditTags: false, powersFree: false, presence: null })}
             />
           ) : (
           <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
@@ -6359,7 +6563,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => void voice.toggleShare()}
-                          title={voice.sharing ? `Transmitindo tela${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela (Ctrl+Shift+S) — qualidade adaptativa e leve"}
+                          title={voice.sharing ? `Transmitindo tela${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela (Ctrl+Shift+S) — no navegador, escolha a tela inteira ou só a janela do jogo; no app, escolha no seletor"}
                           aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela"}
                           className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-sky-500/20 text-sky-300 border-sky-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
@@ -6499,7 +6703,7 @@ export function App() {
                 continua usável embaixo. Minimizar docka a tela num PiP
                 flutuante; ⛶ abre em tela cheia. */}
             {stageActive && allowed && !stageMinimized && (
-              <div ref={stageBoxRef} className="stage-box border-b border-[var(--border)] bg-zinc-950 shrink-0">
+              <div ref={stageBoxRef} className={`stage-box border-b border-[var(--border)] bg-zinc-950 shrink-0${theaterMode === "stage" ? " stage-theater" : ""}`}>
                 <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--surface-2)]/80">
                   <div className="flex items-center gap-2 text-xs min-w-0">
                     <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
@@ -6521,7 +6725,7 @@ export function App() {
                     <button type="button" onClick={() => setStageMinimized(true)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Minimizar: a tela vira um mini-player flutuante e o chat fica livre" aria-label="Minimizar transmissão">
                       ➖
                     </button>
-                    <button type="button" onClick={() => toggleFullscreen(stageBoxRef.current)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia (o vídeo também abre com duplo clique)"} aria-label="Tela cheia">
+                    <button type="button" onClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia (o vídeo também abre com duplo clique)"} aria-label="Tela cheia">
                       ⛶
                     </button>
                     {/* Volume do áudio da transmissão (só quem assiste;
@@ -6580,9 +6784,9 @@ export function App() {
                 </div>
                 <div className={`stage-video-wrap relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[300px]"}`}>
                   {voice.sharing ? (
-                    <video ref={localVideoRef} autoPlay playsInline muted onDoubleClick={() => toggleFullscreen(stageBoxRef.current)} className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
+                    <video ref={localVideoRef} autoPlay playsInline muted onDoubleClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
                   ) : voice.remoteScreen ? (
-                    <video ref={remoteVideoRef} autoPlay playsInline onDoubleClick={() => toggleFullscreen(stageBoxRef.current)} className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
+                    <video ref={remoteVideoRef} autoPlay playsInline onDoubleClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
                   ) : (
                     <div className="flex flex-col items-center justify-center p-6 text-center">
                       <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-2xl mb-2">🖥️</div>
@@ -6621,7 +6825,7 @@ export function App() {
                 canto do chat — a conversa continua usável enquanto assiste.
                 Fechar para de assistir; ⤢ volta ao palco; ⛶ tela cheia. */}
             {stageActive && allowed && stageMinimized && (
-              <div ref={pipBoxRef} className="pip-box absolute bottom-20 right-4 z-30 w-[320px] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl">
+              <div ref={pipBoxRef} className={`pip-box absolute bottom-20 right-4 z-30 w-[320px] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}>
                 <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs">
                   <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
                   <span className="font-semibold truncate flex-1">
@@ -6632,7 +6836,7 @@ export function App() {
                       ⇄
                     </button>
                   )}
-                  <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
+                  <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current, "pip")} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
                     ⛶
                   </button>
                   {/* No PiP só cabe o mudo (o slider fica no palco): o
@@ -6676,7 +6880,7 @@ export function App() {
                     autoPlay
                     playsInline
                     muted={voice.sharing}
-                    onDoubleClick={() => toggleFullscreen(pipBoxRef.current)}
+                    onDoubleClick={() => toggleFullscreen(pipBoxRef.current, "pip")}
                     className="pip-video w-full aspect-video bg-black object-contain"
                     aria-label="Transmissão de tela minimizada"
                   />
@@ -7398,6 +7602,7 @@ export function App() {
           ownedMagics={state.ownedMagics}
           equippedMagic={profile.equippedMagic}
           coins={profile.coins}
+          powersFree={state.powersFree}
           onBuy={(id) => buyMagicMut.mutate(id)}
           onEquip={(id) => equipMagicMut.mutate(id)}
           onBuyAll={() => buyAllMut.mutate()}
@@ -7759,6 +7964,11 @@ export function App() {
           nickCode={profileMember.isSelf ? (profile?.nickCode ?? null) : null}
           pawnFx={profile?.pawnFx ?? null}
           avatarUrl={profile?.avatarUrl ?? null}
+          friendState={friendStateFor(profileMember.userId)}
+          addFriendPending={sendFriendRequestByIdMut.isPending}
+          onAddFriend={() => {
+            if (profileMember.userId) sendFriendRequestByIdMut.mutate(profileMember.userId);
+          }}
           onClose={() => setProfileMember(null)}
           onOpenShop={() => {
             setProfileMember(null);
@@ -7903,6 +8113,19 @@ export function App() {
                 >
                   📌 {ctxMsg.pinned ? "Desafixar" : "Fixar"}
                 </button>
+                {!ctxIsOwn && ctxMsg.authorId && friendStateFor(ctxMsg.authorId) === "none" && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      sendFriendRequestByIdMut.mutate(ctxMsg.authorId as string);
+                      close();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                  >
+                    ➕ Adicionar {ctxMsg.senderName.split(" ")[0]} como amigo
+                  </button>
+                )}
                 {ctxIsOwn && (
                   <>
                     <button
@@ -8604,6 +8827,7 @@ function PowersStore({
   ownedMagics,
   equippedMagic,
   coins,
+  powersFree,
   onBuy,
   onEquip,
   onBuyAll,
@@ -8618,6 +8842,8 @@ function PowersStore({
   ownedMagics: string[];
   equippedMagic: string | null;
   coins: number;
+  // Conta entre as 100 primeiras: todos os powers liberados de graça.
+  powersFree: boolean;
   onBuy: (id: string) => void;
   onEquip: (id: string) => void;
   onBuyAll: () => void;
@@ -8750,12 +8976,23 @@ function PowersStore({
         <div className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-xl font-bold">Loja de Powers FinFo</h2>
-            <p className="text-sm text-[var(--dim)] mt-1 max-w-2xl">
-              Todos os powers do xat validados na wiki oficial — {powers.length} powers no catálogo, nas mesmas categorias e com as mesmas
-              regras de combinação (Hat, Nameglow/Namecolor/Namegrad/Namewave, smilies, Blast e coleções Super). Compre com{" "}
-              <strong className="text-zinc-100">Coins</strong>; powers são permanentes e o <strong className="text-zinc-100">Status Vitalício</strong> mantém seus efeitos ativos.
-              Depois de comprar, use os códigos direto no chat: abra o botão <strong className="text-zinc-100">😀</strong> na barra de mensagem para inserir smilies, modificadores # e códigos Hat nas suas mensagens.
-            </p>
+            {powersFree ? (
+              <p className="text-sm mt-1 max-w-2xl">
+                <strong className="text-emerald-300">🎉 Liberado — primeiros 100:</strong>{" "}
+                <span className="text-[var(--dim)]">sua conta está entre as 100 primeiras do FinFo — todos os {powers.length} powers são seus, de graça. Use os códigos direto no chat.</span>
+              </p>
+            ) : (
+              <p className="text-sm text-[var(--dim)] mt-1 max-w-2xl">
+                Todos os powers do xat validados na wiki oficial — {powers.length} powers no catálogo, nas mesmas categorias e com as mesmas
+                regras de combinação (Hat, Nameglow/Namecolor/Namegrad/Namewave, smilies, Blast e coleções Super).{" "}
+                {COINS_PAUSED ? (
+                  <><strong className="text-amber-300">Coins em breve:</strong> as compras com Coins ainda não foram liberadas — as Coins serão pagas futuramente.</>
+                ) : (
+                  <>Compre com <strong className="text-zinc-100">Coins</strong>; powers são permanentes e o <strong className="text-zinc-100">Status Vitalício</strong> mantém seus efeitos ativos.</>
+                )}
+                {" "}Depois de comprar, use os códigos direto no chat: abra o botão <strong className="text-zinc-100">😀</strong> na barra de mensagem para inserir smilies, modificadores # e códigos Hat nas suas mensagens.
+              </p>
+            )}
           </div>
           <button type="button" onClick={onCreateSupreme} className={btnPrimary}>
             👑 Criar Grupo Supremo (Todos os Powers Ativos)
@@ -8771,7 +9008,11 @@ function PowersStore({
               <span className="power-icon-anim text-2xl">🎉</span>
               <div>
                 <h3 className="font-bold text-base">Você já possui todos os powers!</h3>
-                <p className="text-sm text-[var(--dim)]">Os {powers.length} powers da loja são seus — inclusive AllPowers e EveryPower completos. Use os códigos direto no chat.</p>
+                <p className="text-sm text-[var(--dim)]">
+                  {powersFree
+                    ? `Liberado — primeiros 100: os ${powers.length} powers da loja são seus, de graça — inclusive AllPowers e EveryPower completos. Use os códigos direto no chat.`
+                    : `Os ${powers.length} powers da loja são seus — inclusive AllPowers e EveryPower completos. Use os códigos direto no chat.`}
+                </p>
               </div>
             </div>
           ) : confirmBuyAll ? (
@@ -8809,21 +9050,27 @@ function PowersStore({
                   Faltam <strong className="text-zinc-100">{missingPowers.length} de {powers.length} powers</strong> · Total do pacote:{" "}
                   <strong className="text-amber-300">{buyAllTotal.toLocaleString("pt-BR")} Coins</strong> · Seu saldo:{" "}
                   <strong className="text-zinc-100">{coins.toLocaleString("pt-BR")} Coins</strong>
-                  {buyAllMissingCoins > 0 && (
+                  {buyAllMissingCoins > 0 && !COINS_PAUSED && (
                     <>
-                      {" "}· <span className="text-rose-300">Faltam {buyAllMissingCoins.toLocaleString("pt-BR")} Coins (use o botão +1.000 no topo para completar o saldo de teste).</span>
+                      {" "}· <span className="text-rose-300">Faltam {buyAllMissingCoins.toLocaleString("pt-BR")} Coins para o pacote.</span>
+                    </>
+                  )}
+                  {COINS_PAUSED && (
+                    <>
+                      {" "}· <span className="text-amber-300">Coins em breve — a compra com Coins ainda não foi liberada.</span>
                     </>
                   )}
                 </p>
               </div>
               <button
                 type="button"
-                disabled={buyAllMissingCoins > 0}
+                disabled={COINS_PAUSED || buyAllMissingCoins > 0}
                 onClick={() => setConfirmBuyAll(true)}
                 className={`${btnPrimary} shrink-0 disabled:opacity-50 disabled:cursor-not-allowed`}
-                aria-label={`Comprar todos os ${missingPowers.length} powers restantes por ${buyAllTotal} Coins`}
+                aria-label={COINS_PAUSED ? "Comprar todos os powers — Coins em breve" : `Comprar todos os ${missingPowers.length} powers restantes por ${buyAllTotal} Coins`}
+                title={COINS_PAUSED ? COINS_PAUSED_LABEL : undefined}
               >
-                🛒 Comprar todos ({buyAllTotal.toLocaleString("pt-BR")} Coins)
+                {COINS_PAUSED ? "🛒 Comprar todos — Em breve" : `🛒 Comprar todos (${buyAllTotal.toLocaleString("pt-BR")} Coins)`}
               </button>
             </div>
           )}
@@ -9153,8 +9400,14 @@ function PowersStore({
                         {equipped ? "✓ Power Equipado" : "Equipar Power"}
                       </button>
                     ) : (
-                      <button type="button" onClick={() => onBuy(m.id)} className={`${btnPrimary} w-full`}>
-                        Comprar por {m.price} Coins
+                      <button
+                        type="button"
+                        onClick={() => onBuy(m.id)}
+                        disabled={COINS_PAUSED}
+                        title={COINS_PAUSED ? COINS_PAUSED_LABEL : undefined}
+                        className={`${btnPrimary} w-full disabled:opacity-50 disabled:cursor-not-allowed`}
+                      >
+                        {COINS_PAUSED ? "Em breve — Coins" : `Comprar por ${m.price} Coins`}
                       </button>
                     )}
                   </div>
@@ -9230,11 +9483,13 @@ function CreateGroupForm({
             <span className="block text-[11px] text-[var(--dim)]">Convite exclusivo, salas ilimitadas de texto + voz e controle de Tags.</span>
           </span>
         </label>
-        <label className="flex items-start gap-2.5 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 cursor-pointer">
-          <input type="radio" name="groupTier" checked={tier === "supreme"} onChange={() => setTier("supreme")} className="mt-0.5" />
+        <label className={`flex items-start gap-2.5 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 ${COINS_PAUSED ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}>
+          <input type="radio" name="groupTier" checked={tier === "supreme"} disabled={COINS_PAUSED} onChange={() => setTier("supreme")} className="mt-0.5" />
           <span>
             <span className="block text-xs font-bold text-amber-300">👑 Grupo Supremo — Todos os Powers Ativos (2.500 Coins)</span>
-            <span className="block text-[11px] text-zinc-300">Libera todos os Powers do catálogo automaticamente dentro do grupo.</span>
+            <span className="block text-[11px] text-zinc-300">
+              {COINS_PAUSED ? "Em breve — as Coins ainda não foram liberadas." : "Libera todos os Powers do catálogo automaticamente dentro do grupo."}
+            </span>
           </span>
         </label>
       </div>
@@ -9549,6 +9804,9 @@ function MemberProfileCard({
   nickCode,
   pawnFx,
   avatarUrl,
+  friendState,
+  addFriendPending,
+  onAddFriend,
   onClose,
   onOpenShop,
   onOpenPv,
@@ -9563,6 +9821,10 @@ function MemberProfileCard({
   nickCode: string | null;
   pawnFx: string | null;
   avatarUrl: string | null;
+  /** Estado da amizade com esta pessoa ("unknown" = sem conta: bot/legado). */
+  friendState: "self" | "friends" | "outgoing" | "incoming" | "none" | "unknown";
+  addFriendPending: boolean;
+  onAddFriend: () => void;
   onClose: () => void;
   onOpenShop: () => void;
   onOpenPv: (m: Member) => void;
@@ -9611,6 +9873,16 @@ function MemberProfileCard({
           </button>
         </div>
 
+        {/* Selo dos 100 primeiros: só aparece quando ESTA pessoa tem o
+            grant (users.powers_free) — todos os powers liberados, de
+            graça. Sem o grant, nada extra aparece no card. */}
+        {member.powersFree && (
+          <p className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs">
+            <strong className="text-emerald-300">🎉 Liberado — primeiros 100:</strong>{" "}
+            <span className="text-[var(--dim)]">todos os {catalog.length} powers liberados, de graça.</span>
+          </p>
+        )}
+
         {member.tagIds.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {member.tagIds.map((tid) => {
@@ -9655,6 +9927,32 @@ function MemberProfileCard({
           )}
         </div>
 
+        {/* Adicionar amigo: não aparece para si mesmo nem para bot/linha
+            sem conta; pedido enviado/recebido e amizade mostram o estado
+            em vez de mandar duplicado. */}
+        {!isSelf && friendState !== "unknown" && (
+          <div>
+            {friendState === "none" ? (
+              <button
+                type="button"
+                onClick={onAddFriend}
+                disabled={addFriendPending}
+                title={`Enviar pedido de amizade para ${member.name}`}
+                aria-label={`Adicionar ${member.name} como amigo`}
+                className={`${btnPrimary} w-full disabled:opacity-50`}
+              >
+                {addFriendPending ? "Enviando…" : "➕ Adicionar amigo"}
+              </button>
+            ) : friendState === "friends" ? (
+              <p className="text-xs text-center text-emerald-300 font-semibold py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30">✓ Vocês já são amigos</p>
+            ) : friendState === "outgoing" ? (
+              <p className="text-xs text-center text-[var(--dim)] py-2 rounded-lg bg-white/5 border border-[var(--border)]">✓ Pedido de amizade enviado — aguardando resposta</p>
+            ) : (
+              <p className="text-xs text-center text-[var(--dim)] py-2 rounded-lg bg-white/5 border border-[var(--border)]">📩 {member.name.split(" ")[0]} te enviou um pedido — responda em Amigos → Pedidos</p>
+            )}
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-2">
           {!isSelf && (
             <button type="button" onClick={() => onOpenPv(member)} className={btnPrimary}>
@@ -9686,7 +9984,9 @@ function TradeForm({
   onCancel: () => void;
   onConfirm: (coinsOffered: number, itemLabel: string) => void;
 }) {
-  const [offer, setOffer] = useState(250);
+  // Coins pausados: o trade continua só com item — o campo de Coins fica
+  // travado em 0 ("Em breve") e o servidor rejeita qualquer valor > 0.
+  const [offer, setOffer] = useState(COINS_PAUSED ? 0 : 250);
   const [itemLabel, setItemLabel] = useState("Power Prisma");
   const [error, setError] = useState("");
   return (
@@ -9714,9 +10014,12 @@ function TradeForm({
             {...FIELDS.createTrade.coinsOffered}
             type="number"
             value={offer}
+            disabled={COINS_PAUSED}
+            title={COINS_PAUSED ? COINS_PAUSED_LABEL : undefined}
             onChange={(e) => setOffer(Number(e.target.value) || 0)}
-            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs mono outline-none"
+            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs mono outline-none disabled:opacity-50"
           />
+          {COINS_PAUSED && <p className="text-[11px] text-amber-300">Coins em breve — o trade continua só com item.</p>}
           {error && <p className="text-xs text-rose-300">{error}</p>}
         </div>
         <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
@@ -10056,11 +10359,28 @@ function CaptureSourceModal({
 }) {
   const screens = picker.sources.filter((s) => isScreenSourceId(s.id));
   const windows = picker.sources.filter((s) => !isScreenSourceId(s.id));
+  // "Somente o jogo": escolha de primeira classe entre tela inteira e só
+  // a janela do game — quem assiste vê só o jogo, nada do resto da tela.
+  // Detecção automática do jogo pelo processo não é possível aqui: o
+  // desktopCapturer só entrega id/nome/miniatura — a lista mostra as
+  // janelas pelo título e quem transmite escolhe a do jogo.
+  const [shareMode, setShareMode] = useState<"screen" | "game">("screen");
   const [selectedId, setSelectedId] = useState(
     () => screens[0]?.id ?? picker.sources[0]?.id ?? "",
   );
   const [includeAudio, setIncludeAudio] = useState(true);
   const selectedIsScreen = isScreenSourceId(selectedId);
+
+  // Trocar o modo já deixa uma fonte válida selecionada (primeira tela ou
+  // primeira janela) para o confirmar não ficar sem nada.
+  const pickMode = (mode: "screen" | "game") => {
+    setShareMode(mode);
+    if (mode === "game") {
+      if (!windows.some((w) => w.id === selectedId)) setSelectedId(windows[0]?.id ?? "");
+    } else if (!screens.some((s) => s.id === selectedId)) {
+      setSelectedId(screens[0]?.id ?? "");
+    }
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -10110,22 +10430,49 @@ function CaptureSourceModal({
           </h3>
           <p className="text-xs text-[var(--dim)] mt-0.5">
             {picker.mode === "switch"
-              ? "A transmissão atual continua até você confirmar a nova fonte."
-              : "Tela inteira ou uma janela — só o app de desktop vê esta lista."}
+              ? "A transmissão atual continua até você confirmar a nova fonte — dá para trocar para só o jogo também."
+              : "Tela inteira ou só a janela do jogo — só o app de desktop vê esta lista."}
           </p>
         </div>
         <div className="flex-1 min-w-0 overflow-y-auto custom-scroll p-5 space-y-5">
-          {screens.length > 0 && (
+          {/* O que transmitir: tela inteira ou só a janela do jogo. */}
+          <div className="grid grid-cols-2 gap-2" role="group" aria-label="O que transmitir">
+            <button
+              type="button"
+              onClick={() => pickMode("screen")}
+              aria-pressed={shareMode === "screen"}
+              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "screen" ? "border-sky-500 bg-sky-500/15 ring-1 ring-sky-500/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+            >
+              <span className="block text-sm font-bold">🖥️ Tela inteira</span>
+              <span className="block text-[11px] text-[var(--dim)] mt-0.5">Tudo o que está no seu monitor</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => pickMode("game")}
+              aria-pressed={shareMode === "game"}
+              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "game" ? "border-sky-500 bg-sky-500/15 ring-1 ring-sky-500/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+            >
+              <span className="block text-sm font-bold">🎮 Somente o jogo</span>
+              <span className="block text-[11px] text-[var(--dim)] mt-0.5">Só a janela do game — o resto fica escondido</span>
+            </button>
+          </div>
+          {shareMode === "screen" ? (
+            screens.length > 0 ? (
+              <section>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Telas</h4>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{screens.map(renderSource)}</div>
+              </section>
+            ) : (
+              <p className="text-sm text-[var(--dim)]">Nenhuma tela encontrada para transmitir.</p>
+            )
+          ) : windows.length > 0 ? (
             <section>
-              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Telas</h4>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{screens.map(renderSource)}</div>
-            </section>
-          )}
-          {windows.length > 0 && (
-            <section>
-              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Janelas</h4>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Janelas — escolha a do jogo</h4>
+              <p className="text-xs text-[var(--dim)] mb-2">Só a janela escolhida aparece para quem assiste. Procure o jogo pelo título e pela miniatura.</p>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{windows.map(renderSource)}</div>
             </section>
+          ) : (
+            <p className="text-sm text-[var(--dim)]">Nenhuma janela aberta para transmitir — abra o jogo e tente de novo.</p>
           )}
           {picker.sources.length === 0 && (
             <p className="text-sm text-[var(--dim)]">Nenhuma tela ou janela encontrada para transmitir.</p>
@@ -10165,7 +10512,7 @@ function CaptureSourceModal({
 // ---------------------------------------------------------------------------
 // Configurações do sistema (estilo Discord): janela com categorias na
 // lateral esquerda e o conteúdo à direita. Aberta pela engrenagem ⚙️ do
-// painel do usuário. Categorias: Minha Conta (o antigo modal de conta),
+// trilho esquerdo. Categorias: Minha Conta (o antigo modal de conta),
 // Voz e Vídeo (microfone, fone, redução de ruído, sons de entrada/saída),
 // Aparência (tema) e Atualizações (só no app de desktop: verificação,
 // download e instalação de versões novas — no web a aba mostra só o
