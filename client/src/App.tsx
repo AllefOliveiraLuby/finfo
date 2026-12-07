@@ -4092,8 +4092,8 @@ export function App() {
   // direita. Aberta pela engrenagem ⚙️ do trilho esquerdo (e pelo nome
   // da conta). A aba lembrada na sessão é a que reabre.
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"general" | "account" | "voice" | "appearance" | "updates">("account");
-  const openSettings = useCallback((tab: "general" | "account" | "voice" | "appearance" | "updates") => {
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
+  const openSettings = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
@@ -5530,6 +5530,22 @@ export function App() {
     );
   }
 
+  // LGPD: conta logada sem data de nascimento/consentimento (primeiro
+  // login via Google ou conta legada) — bloqueia a entrada no app até
+  // confirmar idade + aceite. A conta nunca é apagada por isso; depois
+  // de confirmar, o estado é invalidado e o app abre normalmente.
+  if (state?.needsLgpdConsent && sessionToken) {
+    return (
+      <LgpdGateScreen
+        token={sessionToken}
+        onConfirmed={() => {
+          void queryClient.invalidateQueries({ queryKey: ["state"] });
+        }}
+        onLogout={() => logoutMut.mutate()}
+      />
+    );
+  }
+
   // Convite por LINK com sessão: a prévia do grupo e o botão de entrar.
   // Quem já é membro vê "Abrir grupo" em vez de entrar de novo. O link
   // sozinho não dá acesso: sem aceitar, o grupo não aparece na lista.
@@ -6108,7 +6124,9 @@ export function App() {
                 ＋ Nova sala
               </button>
               {/* Canais de voz (modelo Discord): a mesma sala aparece como
-                  canal de voz — clicar entra na voz E abre o chat ligado.
+                  canal de voz — clicar entra SÓ na voz, sem trocar o chat
+                  de texto. Texto e voz são independentes: o chat continua
+                  na sala de texto atual, e a voz vai para a sala clicada.
                   Embaixo de cada canal, quem está conectado nele (avatar,
                   falando, mutado, transmitindo), como no Discord. A sala
                   atual usa os participantes ao vivo; as outras usam o
@@ -6127,7 +6145,6 @@ export function App() {
                 {group.rooms.map((r) => {
                   const rAllowed = canAccessRoom(group, r);
                   const isCurrentVoice = voice.voiceRoomId === r.id;
-                  const isCurrentText = r.id === room.id;
                   const occupants = isCurrentVoice ? roomParticipants : r.voice;
                   return (
                     <div key={r.id}>
@@ -6135,17 +6152,16 @@ export function App() {
                         type="button"
                         disabled={!rAllowed}
                         onClick={() => {
-                          setActiveRoomId(r.id);
                           if (!isCurrentVoice) void voice.join(r.id);
                         }}
-                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala — clique para abrir o chat" : "Entrar na voz desta sala e abrir o chat") : "Sala restrita — você não tem a Tag necessária"}
-                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentText ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""} ${isCurrentVoice ? "ring-1 ring-emerald-500/50" : ""}`}
+                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
+                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""} ${isCurrentVoice ? "ring-1 ring-emerald-500/50" : ""}`}
                       >
                         <span>{r.restricted && !rAllowed ? "🔒" : "🔊"}</span>
                         <span className="truncate flex-1">{r.name}</span>
                         {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" title="Você está aqui" />}
                         {occupants.length > 0 && (
-                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentText ? "bg-emerald-600 text-white" : "bg-emerald-500/20 text-emerald-300"}`}>
+                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentVoice ? "bg-emerald-600 text-white" : "bg-emerald-500/20 text-emerald-300"}`}>
                             {occupants.length}
                           </span>
                         )}
@@ -8027,6 +8043,7 @@ export function App() {
           avatarUrl={profile?.avatarUrl ?? null}
           onSaveAvatar={(url) => setAvatarMut.mutate(url)}
           savingAvatar={setAvatarMut.isPending}
+          lgpd={state?.lgpd ?? null}
         />
       )}
 
@@ -10074,6 +10091,180 @@ function GoogleMark() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// LGPD — idade mínima 18 anos + aceite da Política de Privacidade e dos
+// Termos de Uso. A validação de 18+ no cliente é só espelho: o servidor
+// recalcula a idade a partir da data de nascimento e rejeita menor de 18
+// (server/src/lgpd.ts) — nunca confie no que o cliente diz.
+// ---------------------------------------------------------------------------
+const LGPD_MIN_AGE = 18;
+
+/** Idade em anos completos para um input type=date ("AAAA-MM-DD"). null quando a data é inválida ou futura. */
+function ageFromBirthDateInput(value: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const birth = new Date(`${value}T00:00:00`);
+  if (Number.isNaN(birth.getTime()) || birth.getTime() > Date.now()) return null;
+  const now = new Date();
+  let age = now.getFullYear() - birth.getFullYear();
+  const m = now.getMonth() - birth.getMonth();
+  if (m < 0 || (m === 0 && now.getDate() < birth.getDate())) age -= 1;
+  return age;
+}
+
+/** Campos de idade + aceite usados no cadastro e na tela de aceite (gate). */
+function LgpdConsentFields({
+  idPrefix,
+  dob,
+  onDob,
+  acceptedPrivacy,
+  onAcceptedPrivacy,
+  acceptedTerms,
+  onAcceptedTerms,
+}: {
+  idPrefix: string;
+  dob: string;
+  onDob: (v: string) => void;
+  acceptedPrivacy: boolean;
+  onAcceptedPrivacy: (v: boolean) => void;
+  acceptedTerms: boolean;
+  onAcceptedTerms: (v: boolean) => void;
+}) {
+  return (
+    <>
+      <div>
+        <label htmlFor={`${idPrefix}-dob`} className="block text-xs text-[var(--dim)] mb-1">
+          Data de nascimento
+        </label>
+        <input
+          id={`${idPrefix}-dob`}
+          {...FIELDS.confirmLgpdConsent.dateOfBirth}
+          value={dob}
+          onChange={(e) => onDob(e.target.value)}
+          type="date"
+          className={inputCls}
+          autoComplete="bday"
+        />
+        <p className="text-[11px] text-[var(--dim)] mt-1">Você precisa ter 18 anos ou mais para usar o FinFo.</p>
+      </div>
+      <label className="flex items-start gap-2 text-xs cursor-pointer rounded-xl px-3 py-2 bg-black/30 border border-[var(--border)]">
+        <input
+          type="checkbox"
+          checked={acceptedPrivacy}
+          onChange={(e) => onAcceptedPrivacy(e.target.checked)}
+          className="mt-0.5 accent-violet-500"
+        />
+        <span>
+          Li e aceito a{" "}
+          <a href="/privacidade" target="_blank" rel="noreferrer" className="text-[var(--accent)] font-semibold hover:underline">
+            Política de Privacidade
+          </a>
+        </span>
+      </label>
+      <label className="flex items-start gap-2 text-xs cursor-pointer rounded-xl px-3 py-2 bg-black/30 border border-[var(--border)]">
+        <input
+          type="checkbox"
+          checked={acceptedTerms}
+          onChange={(e) => onAcceptedTerms(e.target.checked)}
+          className="mt-0.5 accent-violet-500"
+        />
+        <span>
+          Li e aceito os{" "}
+          <a href="/termos" target="_blank" rel="noreferrer" className="text-[var(--accent)] font-semibold hover:underline">
+            Termos de Uso
+          </a>
+        </span>
+      </label>
+    </>
+  );
+}
+
+// Tela de aceite LGPD (gate): quando o servidor responde
+// needsLgpdConsent, o app mostra esta tela em vez da tela principal —
+// primeiro login via Google (o Google não fornece data de nascimento) e
+// contas legadas (sem consentimento registrado). A conta nunca é apagada
+// por estar sem consentimento: basta confirmar aqui para entrar.
+function LgpdGateScreen({
+  token,
+  onConfirmed,
+  onLogout,
+}: {
+  token: string;
+  onConfirmed: () => void;
+  onLogout: () => void;
+}) {
+  const [dob, setDob] = useState("");
+  const [acceptedPrivacy, setAcceptedPrivacy] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [error, setError] = useState("");
+
+  const errText = (e: unknown) => (e instanceof Error ? e.message : "Algo deu errado. Tente de novo.");
+  const confirmMut = useMutation({
+    mutationFn: async () =>
+      api.confirmLgpdConsent({
+        token,
+        dateOfBirth: dob ? new Date(`${dob}T00:00:00`).getTime() : undefined,
+        acceptedPrivacy,
+        acceptedTerms,
+      }),
+    onSuccess: () => onConfirmed(),
+    onError: (e) => setError(errText(e)),
+  });
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    const age = ageFromBirthDateInput(dob);
+    if (age === null) {
+      setError("Informe sua data de nascimento.");
+      return;
+    }
+    if (age < LGPD_MIN_AGE) {
+      setError("Você precisa ter 18 anos ou mais para criar uma conta no FinFo.");
+      return;
+    }
+    if (!acceptedPrivacy || !acceptedTerms) {
+      setError("Você precisa aceitar a Política de Privacidade e os Termos de Uso para criar a conta.");
+      return;
+    }
+    confirmMut.mutate();
+  };
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-4 overflow-y-auto">
+      <div className="w-full max-w-md py-8">
+        <div className="text-center mb-6">
+          <div className="text-4xl mb-2 finfo-logo-icon-glow" aria-hidden="true">🎮</div>
+          <h1 className="text-3xl finfo-logo-glow">FinFo</h1>
+          <p className="text-sm text-[var(--dim)] mt-1">Só falta confirmar sua idade e o aceite para entrar.</p>
+        </div>
+        <form onSubmit={submit} className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6 space-y-4 shadow-2xl">
+          <p className="text-sm text-[var(--dim)]">
+            O FinFo é para maiores de 18 anos. O login com o Google não informa sua data de nascimento — e contas
+            criadas antes desta regra ainda não registraram o aceite. Confirme os dados abaixo para continuar;
+            sua conta e seus grupos continuam exatamente como estavam.
+          </p>
+          <LgpdConsentFields
+            idPrefix="gate"
+            dob={dob}
+            onDob={setDob}
+            acceptedPrivacy={acceptedPrivacy}
+            onAcceptedPrivacy={setAcceptedPrivacy}
+            acceptedTerms={acceptedTerms}
+            onAcceptedTerms={setAcceptedTerms}
+          />
+          {error && <p className="text-xs text-rose-300">{error}</p>}
+          <button type="submit" className={`${btnPrimary} w-full`} disabled={confirmMut.isPending || !acceptedPrivacy || !acceptedTerms}>
+            {confirmMut.isPending ? "Confirmando…" : "Confirmar e entrar"}
+          </button>
+          <button type="button" onClick={onLogout} className="w-full text-xs text-[var(--dim)] hover:text-white transition py-1">
+            Sair desta conta
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: string) => void; googleError?: string | null; notice?: string | null }) {
   const [tab, setTab] = useState<"login" | "register">("login");
   const [googleOpen, setGoogleOpen] = useState(false);
@@ -10100,6 +10291,10 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [registerError, setRegisterError] = useState("");
+  // LGPD: data de nascimento (18+) + os dois aceites obrigatórios.
+  const [dob, setDob] = useState("");
+  const [acceptedPrivacy, setAcceptedPrivacy] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
 
 
   const errText = (e: unknown) => (e instanceof Error ? e.message : "Algo deu errado. Tente de novo.");
@@ -10110,7 +10305,16 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
     onError: (e) => setLoginError(errText(e)),
   });
   const registerMut = useMutation({
-    mutationFn: async () => api.registerAccount({ displayName, username, email, password }),
+    mutationFn: async () =>
+      api.registerAccount({
+        displayName,
+        username,
+        email,
+        password,
+        dateOfBirth: dob ? new Date(`${dob}T00:00:00`).getTime() : undefined,
+        acceptedPrivacy,
+        acceptedTerms,
+      }),
     onSuccess: (res) => onAuthed(res.token),
     onError: (e) => setRegisterError(errText(e)),
   });
@@ -10150,6 +10354,19 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
     }
     if (password !== confirm) {
       setRegisterError("As senhas não coincidem.");
+      return;
+    }
+    const age = ageFromBirthDateInput(dob);
+    if (age === null) {
+      setRegisterError("Informe sua data de nascimento.");
+      return;
+    }
+    if (age < LGPD_MIN_AGE) {
+      setRegisterError("Você precisa ter 18 anos ou mais para criar uma conta no FinFo.");
+      return;
+    }
+    if (!acceptedPrivacy || !acceptedTerms) {
+      setRegisterError("Você precisa aceitar a Política de Privacidade e os Termos de Uso para criar a conta.");
       return;
     }
     registerMut.mutate();
@@ -10320,8 +10537,17 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
                       <input id="reg-confirm" value={confirm} onChange={(e) => setConfirm(e.target.value)} type="password" placeholder="Repita a senha" className={inputCls} autoComplete="new-password" />
                     </div>
                   </div>
+                  <LgpdConsentFields
+                    idPrefix="reg"
+                    dob={dob}
+                    onDob={setDob}
+                    acceptedPrivacy={acceptedPrivacy}
+                    onAcceptedPrivacy={setAcceptedPrivacy}
+                    acceptedTerms={acceptedTerms}
+                    onAcceptedTerms={setAcceptedTerms}
+                  />
                   {registerError && <p className="text-xs text-rose-300">{registerError}</p>}
-                  <button type="submit" className={`${btnPrimary} w-full`} disabled={registerMut.isPending}>
+                  <button type="submit" className={`${btnPrimary} w-full`} disabled={registerMut.isPending || !acceptedPrivacy || !acceptedTerms}>
                     {registerMut.isPending ? "Criando conta…" : "Criar minha conta"}
                   </button>
                   <p className="text-[11px] text-[var(--dim)] text-center">
@@ -10335,6 +10561,13 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
 
         <p className="text-center text-[11px] text-[var(--dim)] mt-4">
           Grupos, salas, Coins e Powers ficam salvos na sua conta, no servidor.
+        </p>
+        <p className="text-center text-[11px] text-[var(--dim)] mt-2">
+          Seus dados ficam no FinFo — sem venda de dados e sem rastreamento de terceiros. Leia a{" "}
+          <a href="/privacidade" target="_blank" rel="noreferrer" className="text-[var(--accent)] font-semibold hover:underline">
+            Política de Privacidade
+          </a>
+          .
         </p>
       </div>
     </div>
@@ -10520,7 +10753,7 @@ function CaptureSourceModal({
 // (seletor de microfone da barra de voz, toggles 🎧/🔔, menu de temas do
 // cabeçalho) vive aqui.
 // ---------------------------------------------------------------------------
-type SettingsTab = "general" | "account" | "voice" | "appearance" | "updates";
+type SettingsTab = "general" | "account" | "voice" | "appearance" | "privacy" | "updates";
 type UpdateStatus = "idle" | "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
 
 function SystemSettings({
@@ -10552,6 +10785,7 @@ function SystemSettings({
   avatarUrl,
   onSaveAvatar,
   savingAvatar,
+  lgpd,
 }: {
   tab: SettingsTab;
   onTab: (t: SettingsTab) => void;
@@ -10591,6 +10825,9 @@ function SystemSettings({
   /** Salva só o avatar (setAvatar), sem mexer no nick. */
   onSaveAvatar: (avatarUrl: string) => void;
   savingAvatar: boolean;
+  /** Bloco LGPD do estado (versão da política, DPO e registro de
+   * consentimento da conta); null enquanto o estado carrega. */
+  lgpd: State["lgpd"] | null;
 }) {
   const tabs: { id: SettingsTab; label: string }[] = [
     // "Geral" só existe no app instalado — no web não há inicialização
@@ -10599,6 +10836,7 @@ function SystemSettings({
     { id: "account", label: "👤 Minha Conta" },
     { id: "voice", label: "🎙️ Voz e Vídeo" },
     { id: "appearance", label: "🎨 Aparência" },
+    { id: "privacy", label: "🔒 Privacidade" },
     { id: "updates", label: "🔄 Atualizações" },
   ];
   const updateStatusText =
@@ -10925,6 +11163,15 @@ function SystemSettings({
               </div>
             </div>
           )}
+          {tab === "privacy" && (
+            <PrivacyPanel
+              lgpd={lgpd}
+              token={token}
+              onLogout={onLogout}
+              notify={notify}
+              onOpenAccount={() => onTab("account")}
+            />
+          )}
           {tab === "updates" && (
             <div className="space-y-6">
               <div>
@@ -10996,6 +11243,197 @@ function SystemSettings({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Privacidade (LGPD): registro de consentimento, links
+// para a política/termos, exportação dos próprios dados e exclusão da
+// conta. O texto do que será excluído lista SÓ o que de fato é apagado
+// ou anonimizado: avatar, nick, tema, Coins e powers NÃO são apagados
+// aqui — nesta versão eles vivem em tabelas globais compartilhadas por
+// todas as contas (profile é uma linha única; owned_magics não tem dono)
+// e apagá-los afetaria outros usuários. Separá-los por usuário exige
+// migração futura.
+// ---------------------------------------------------------------------------
+function PrivacyPanel({
+  lgpd,
+  token,
+  onLogout,
+  notify,
+  onOpenAccount,
+}: {
+  lgpd: State["lgpd"] | null;
+  token: string;
+  onLogout: () => void;
+  notify: (msg: string) => void;
+  /** Vai para Minha Conta (corrigir nome/avatar). */
+  onOpenAccount: () => void;
+}) {
+  const [exportError, setExportError] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const exportMut = useMutation({
+    mutationFn: async () => api.exportMyData({ token }),
+    onSuccess: (data) => {
+      setExportError("");
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `finfo-meus-dados-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify("📥 Seus dados foram exportados.");
+    },
+    onError: (e) => setExportError(e instanceof Error ? e.message : "Não foi possível exportar seus dados. Tente de novo."),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: async () => api.deleteMyAccount({ token, confirm: true }),
+    onSuccess: () => {
+      // A sessão já foi invalidada no servidor; o logout só limpa o
+      // token guardado neste app e volta à tela de login.
+      onLogout();
+    },
+    onError: (e) => setDeleteError(e instanceof Error ? e.message : "Não foi possível excluir sua conta. Tente de novo."),
+  });
+
+  const consent = lgpd?.consent ?? null;
+  const fmtDate = (iso: string | null) =>
+    iso ? new Date(iso).toLocaleString("pt-BR") : "—";
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">🔒 Privacidade</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">
+          Seus dados no FinFo, o que você aceitou e o que pode fazer com eles (LGPD).
+        </p>
+      </div>
+
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Seu consentimento</h5>
+        <div className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-1.5 text-xs">
+          {consent ? (
+            <>
+              <p>
+                <span className="text-[var(--dim)]">Política de Privacidade aceita em: </span>
+                <span className="font-semibold">{fmtDate(consent.privacyAt)}</span>
+              </p>
+              <p>
+                <span className="text-[var(--dim)]">Termos de Uso aceitos em: </span>
+                <span className="font-semibold">{fmtDate(consent.termsAt)}</span>
+              </p>
+              <p>
+                <span className="text-[var(--dim)]">Versão da política: </span>
+                <span className="font-semibold">{consent.version ?? lgpd?.policyVersion ?? "—"}</span>
+              </p>
+            </>
+          ) : (
+            <p className="text-[var(--dim)]">Nenhum aceite registrado para esta conta ainda.</p>
+          )}
+          <p>
+            <span className="text-[var(--dim)]">Encarregado de dados (DPO): </span>
+            <span className="font-semibold">{lgpd?.dpoName ?? "Allef Oliveira"}</span>{" — "}
+            <a href={`mailto:${lgpd?.dpoEmail ?? "allef.oliveira.silva@gmail.com"}`} className="text-[var(--accent)] font-semibold hover:underline">
+              {lgpd?.dpoEmail ?? "allef.oliveira.silva@gmail.com"}
+            </a>
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <a href="/privacidade" target="_blank" rel="noreferrer" className="text-xs font-semibold px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)]">
+            📄 Ler a Política de Privacidade
+          </a>
+          <a href="/termos" target="_blank" rel="noreferrer" className="text-xs font-semibold px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)]">
+            📜 Ler os Termos de Uso
+          </a>
+        </div>
+      </section>
+
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Seus dados</h5>
+        <div className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+          <p className="text-sm font-semibold">Exportar meus dados</p>
+          <p className="text-xs text-[var(--dim)] mt-0.5">
+            Baixa um arquivo .json com os seus dados: conta, grupos em que você está, mensagens que você enviou,
+            conversas privadas, amigos e trades. Ninguém mais aparece além do necessário (só o nome do outro
+            participante do privado). Avatar, nick, tema, Coins e powers não entram na exportação: nesta versão
+            eles são compartilhados entre todas as contas.
+          </p>
+        </div>
+        {exportError && <p className="text-xs text-rose-300">{exportError}</p>}
+        <button
+          type="button"
+          onClick={() => exportMut.mutate()}
+          disabled={exportMut.isPending}
+          className="text-sm font-semibold px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] disabled:opacity-50"
+        >
+          {exportMut.isPending ? "Exportando…" : "📥 Exportar meus dados"}
+        </button>
+        <div className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+          <p className="text-sm font-semibold">Corrigir seus dados</p>
+          <p className="text-xs text-[var(--dim)] mt-0.5">
+            Para corrigir seu nome de exibição ou trocar seu avatar, vá em Minha Conta.
+          </p>
+        </div>
+        <button type="button" onClick={onOpenAccount} className="text-xs font-semibold px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)]">
+          👤 Abrir Minha Conta
+        </button>
+      </section>
+
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Excluir minha conta</h5>
+        {!confirmDelete ? (
+          <>
+            <p className="text-xs text-[var(--dim)] px-1">
+              Excluir a conta é permanente e não pode ser desfeito. Você sai de todos os grupos e perde o acesso ao FinFo com esta conta.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteError("");
+                setConfirmDelete(true);
+              }}
+              className="text-sm font-semibold px-4 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-200"
+            >
+              🗑️ Excluir minha conta
+            </button>
+          </>
+        ) : (
+          <div className="px-3 py-3 rounded-xl bg-red-500/10 border border-red-500/40 space-y-2">
+            <p className="text-sm font-bold text-red-200">Tem certeza? Esta ação não pode ser desfeita.</p>
+            <p className="text-xs text-[var(--dim)]">O que acontece ao excluir:</p>
+            <ul className="text-xs text-[var(--dim)] list-disc pl-5 space-y-1">
+              <li>Apagados: sua conta, suas sessões, suas amizades, seus trades pendentes, suas mensagens no privado, suas reações e suas linhas de membro nos grupos.</li>
+              <li>Anonimizados: suas mensagens nos grupos passam a mostrar “Usuário excluído” — o conteúdo fica como histórico do grupo, sem identificar você.</li>
+              <li>Os grupos que você criou continuam com os outros membros (ou vazios, se você era o único membro).</li>
+              <li>Não apagados: avatar, nick, tema, Coins e powers — nesta versão eles são compartilhados entre todas as contas e não pertencem só a você.</li>
+            </ul>
+            {deleteError && <p className="text-xs text-rose-300">{deleteError}</p>}
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => deleteMut.mutate()}
+                disabled={deleteMut.isPending}
+                className="text-sm font-semibold px-4 py-2 rounded-xl bg-red-500 hover:bg-red-600 text-white disabled:opacity-50"
+              >
+                {deleteMut.isPending ? "Excluindo…" : "Sim, excluir minha conta para sempre"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                disabled={deleteMut.isPending}
+                className="text-sm font-semibold px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

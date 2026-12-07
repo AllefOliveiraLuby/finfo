@@ -41,6 +41,11 @@ export const FIELDS = {
     username: { name: "username", minLength: 3, maxLength: 20, required: true },
     email: { name: "email", type: "email", maxLength: 120, required: true },
     password: { name: "password", minLength: 6, maxLength: 72, required: true },
+    // LGPD: data de nascimento (input type=date) + os dois aceites.
+    dateOfBirth: { name: "dateOfBirth", type: "date", required: true },
+  },
+  confirmLgpdConsent: {
+    dateOfBirth: { name: "dateOfBirth", type: "date", required: true },
   },
   changePassword: {
     currentPassword: { name: "currentPassword", minLength: 1, maxLength: 72, required: true },
