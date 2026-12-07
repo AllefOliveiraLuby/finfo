@@ -39,12 +39,56 @@ export type FinfoDesktopApi = {
   openGoogleAuth: () => Promise<boolean>;
   /** Registra cb para o token do login Google que voltou pelo deep link. */
   onAuthToken: (cb: (payload: DesktopAuthPayload) => void) => () => void;
+  /**
+   * Pede uma verificação de atualização (electron-updater, provedor
+   * GitHub). O resultado chega por onUpdateEvent; o retorno só diz se a
+   * verificação foi disparada. Em dev, { ok: false, error: "dev" }.
+   */
+  checkForUpdates: () => Promise<UpdateActionResult>;
+  /**
+   * Baixa a atualização disponível (só depois de um evento "available").
+   * Sem atualização disponível, { ok: false, error: "no-update" }.
+   */
+  downloadUpdate: () => Promise<UpdateActionResult>;
+  /**
+   * Fecha o app e instala a atualização já baixada. false se não há nada
+   * baixado (ou em dev — não faz nada).
+   */
+  quitAndInstall: () => Promise<boolean>;
+  /** Registra cb para os eventos do atualizador; retorna unsubscribe. */
+  onUpdateEvent: (cb: (event: UpdateEvent) => void) => () => void;
 };
 
 /** Token (ou erro) do login Google que voltou pelo deep link finfo://auth. */
 export type DesktopAuthPayload = {
   token?: string;
   error?: string;
+};
+
+/**
+ * Evento do atualizador do app (Electron), emitido pelo main e entregue
+ * pelo preload via onUpdateEvent. A versão é a da release mais recente
+ * (ex.: "1.0.1"); "error" traz a mensagem já em pt-BR, pronta para a tela.
+ */
+export type UpdateEvent =
+  | { type: "checking" }
+  | { type: "available"; version: string | null }
+  | { type: "not-available" }
+  | { type: "progress"; percent: number; transferred: number; total: number }
+  | { type: "downloaded"; version: string | null }
+  | { type: "error"; message: string };
+
+/** Resposta dos IPCs de atualização: ok quando a ação foi disparada. */
+export type UpdateActionResult = {
+  ok: boolean;
+  /**
+   * "dev" = app não empacotado (modo de desenvolvimento);
+   * "no-update" = não há atualização disponível para baixar;
+   * "unknown" = a ponte não respondeu.
+   */
+  error?: string;
+  /** "checking" quando já há uma verificação em andamento. */
+  status?: string;
 };
 
 declare global {
@@ -95,5 +139,59 @@ export async function setCaptureSource(id: string, opts?: { audio?: boolean }): 
     return (await window.finfo?.setCaptureSource?.(id, opts)) === true;
   } catch {
     return false;
+  }
+}
+
+/** Versão do app instalado (package.json); null no web ou se falhar. */
+export async function getAppVersion(): Promise<string | null> {
+  try {
+    const v = await window.finfo?.getVersion?.();
+    return typeof v === "string" && v ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pede uma verificação de atualização; o resultado chega por
+ * onUpdateEvent. No web, { ok: false, error: "unknown" }.
+ */
+export async function checkForUpdates(): Promise<UpdateActionResult> {
+  try {
+    const res = await window.finfo?.checkForUpdates?.();
+    return res && typeof res === "object" ? res : { ok: false, error: "unknown" };
+  } catch {
+    return { ok: false, error: "unknown" };
+  }
+}
+
+/** Baixa a atualização disponível; o progresso chega por onUpdateEvent. */
+export async function downloadUpdate(): Promise<UpdateActionResult> {
+  try {
+    const res = await window.finfo?.downloadUpdate?.();
+    return res && typeof res === "object" ? res : { ok: false, error: "unknown" };
+  } catch {
+    return { ok: false, error: "unknown" };
+  }
+}
+
+/** Fecha o app e instala a atualização baixada; false no web/falha. */
+export async function quitAndInstall(): Promise<boolean> {
+  try {
+    return (await window.finfo?.quitAndInstall?.()) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Assina os eventos do atualizador; retorna unsubscribe. No web, devolve
+ * um unsubscribe vazio (nenhum evento chega).
+ */
+export function onUpdateEvent(cb: (event: UpdateEvent) => void): () => void {
+  try {
+    return window.finfo?.onUpdateEvent?.(cb) ?? (() => {});
+  } catch {
+    return () => {};
   }
 }
