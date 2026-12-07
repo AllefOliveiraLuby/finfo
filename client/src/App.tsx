@@ -1068,6 +1068,12 @@ type PeerConn = {
   makingOffer: boolean;
   polite: boolean;
   videoSender: RTCRtpSender | null;
+  // Áudio do sistema da tela (quando quem transmite inclui): enviado
+  // junto com o vídeo e tocado no <video> da tela, não no áudio da voz.
+  screenAudioSender: RTCRtpSender | null;
+  // Stream só da tela (vídeo + áudio do sistema): o <video> remoto toca
+  // o áudio daqui; o áudio do microfone fica no remoteStream (voz).
+  screenStream: MediaStream;
   analyser: AnalyserNode | null;
   remoteStream: MediaStream;
   // Espectador de tela (sem voz): conexão só de vídeo, criada por quem
@@ -1105,6 +1111,9 @@ type VoiceApi = {
   selectOutput: (deviceId: string) => void;
   refreshOutputDevices: () => Promise<{ deviceId: string; label: string }[]>;
   supportsOutputSelection: boolean;
+  // Direciona um elemento de mídia (<audio> da voz ou <video> da tela)
+  // para o fone escolhido (setSinkId); sem suporte, não faz nada.
+  applyOutputSink: (el: HTMLMediaElement) => void;
   // App de desktop (Electron): true quando roda no .exe. No desktop a
   // captura de tela usa o seletor próprio (desktopCapturer) e a voz usa o
   // caminho nativo (enumeração/permissão pela sessão); no web, tudo segue
@@ -1512,12 +1521,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     }
   }, []);
 
-  // Direciona um elemento de áudio para o fone escolhido (setSinkId).
+  // Direciona um elemento de mídia para o fone escolhido (setSinkId).
   // Navegadores sem suporte (Safari, Firefox) ignoram: a saída segue a
-  // do sistema. "" = dispositivo padrão do sistema.
-  const applyOutputSink = useCallback((el: HTMLAudioElement) => {
+  // do sistema. "" = dispositivo padrão do sistema. Vale para áudio da
+  // voz e para o <video> da tela (o áudio do sistema da transmissão
+  // também respeita o fone escolhido).
+  const applyOutputSink = useCallback((el: HTMLMediaElement) => {
     const sink = selectedOutputRef.current;
-    const withSink = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+    const withSink = el as HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> };
     if (typeof withSink.setSinkId !== "function") return;
     void withSink.setSinkId(sink).catch(() => undefined);
   }, []);
@@ -1895,6 +1906,8 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         makingOffer: false,
         polite: peerId > remoteId,
         videoSender: null,
+        screenAudioSender: null,
+        screenStream: new MediaStream(),
         analyser: null,
         remoteStream: new MediaStream(),
         spectator: opts?.recvOnly ?? false,
@@ -1937,6 +1950,11 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
               }
             });
           }
+          // Áudio do sistema da tela (quando a captura inclui): vai no
+          // mesmo stream do vídeo, para o outro lado saber que é áudio
+          // de tela — e não microfone.
+          const at = screenStreamRef.current.getAudioTracks()[0];
+          if (at) entry.screenAudioSender = pc.addTrack(at, screenStreamRef.current);
         }
       }
 
@@ -1963,15 +1981,32 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         } catch {
           /* hint unsupported */
         }
-        entry.remoteStream.addTrack(track);
+        // Áudio do microfone e áudio da tela chegam na mesma conexão:
+        // quem transmite agrupa o áudio da tela no mesmo stream do
+        // vídeo (addTrack com o stream da tela); o microfone vem no
+        // stream só dele. O stream que acompanha a faixa denuncia qual
+        // é: com faixa de vídeo junto, é áudio do sistema da tela — vai
+        // para o <video> da tela, não para o áudio da voz (senão tocava
+        // duas vezes: no <video> e no <audio> da voz, e ainda passava
+        // pelo ganho do volume individual da pessoa).
         if (track.kind === "audio") {
-          audioEl.srcObject = entry.remoteStream;
-          attachAnalyser(remoteId, entry.remoteStream);
-          // Não basta confiar no autoplay (ver playRemote): dá o play de
-          // verdade quando a faixa remota chega.
-          playRemote(entry);
+          const isScreenAudio = (ev.streams[0]?.getVideoTracks().length ?? 0) > 0;
+          if (isScreenAudio) {
+            entry.screenStream.addTrack(track);
+            track.onended = () => {
+              try { entry.screenStream.removeTrack(track); } catch { /* ignore */ }
+            };
+          } else {
+            entry.remoteStream.addTrack(track);
+            audioEl.srcObject = entry.remoteStream;
+            attachAnalyser(remoteId, entry.remoteStream);
+            // Não basta confiar no autoplay (ver playRemote): dá o play de
+            // verdade quando a faixa remota chega.
+            playRemote(entry);
+          }
         } else if (track.kind === "video") {
-          setRemoteScreen({ peerId: remoteId, stream: entry.remoteStream });
+          entry.screenStream.addTrack(track);
+          setRemoteScreen({ peerId: remoteId, stream: entry.screenStream });
           track.onended = () => setRemoteScreen((cur) => (cur && cur.peerId === remoteId ? null : cur));
         }
       };
@@ -2598,7 +2633,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
           height: { max: startTier.height },
           frameRate: { max: startTier.fps },
         },
-        audio: false,
+        // Áudio do sistema junto (o navegador pergunta junto com a
+        // escolha da tela; no desktop o seletor próprio tem o checkbox).
+        // Sem faixa de áudio, quem assiste não ouve nada da tela.
+        audio: true,
       });
       const vt = stream.getVideoTracks()[0];
       if (!vt) throw new Error("no video track");
@@ -2610,6 +2648,8 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       shareGoodStreakRef.current = 0;
       pcsRef.current.forEach((entry) => {
         entry.videoSender = entry.pc.addTrack(vt, stream);
+        const at = stream.getAudioTracks()[0];
+        if (at) entry.screenAudioSender = entry.pc.addTrack(at, stream);
       });
       vt.onended = () => stopShareInternal();
       sharingRef.current = true;
@@ -2658,7 +2698,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
           height: { max: tier.height },
           frameRate: { max: tier.fps },
         },
-        audio: false,
+        audio: true,
       });
       const vt = stream.getVideoTracks()[0];
       if (!vt) throw new Error("no video track");
@@ -2669,6 +2709,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
         const sender = entry.pc.getSenders().find((s) => s.track?.kind === "video");
         if (sender) void sender.replaceTrack(vt).catch(() => undefined);
         else entry.videoSender = entry.pc.addTrack(vt, stream);
+        // Áudio do sistema da nova fonte: troca a faixa no sender que
+        // já existe, ou adiciona; sem faixa nova, para o envio de áudio.
+        const at = stream.getAudioTracks()[0] ?? null;
+        if (entry.screenAudioSender) {
+          void entry.screenAudioSender.replaceTrack(at).catch(() => undefined);
+        } else if (at) {
+          entry.screenAudioSender = entry.pc.addTrack(at, stream);
+        }
       }
       vt.onended = () => stopShareInternal();
       oldStream.getTracks().forEach((t) => t.stop());
@@ -2766,6 +2814,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     selectedOutputId,
     selectOutput,
     refreshOutputDevices,
+    applyOutputSink,
     supportsOutputSelection:
       typeof (HTMLAudioElement.prototype as unknown as { setSinkId?: unknown }).setSinkId === "function",
     joining,
@@ -3780,6 +3829,21 @@ export function App() {
   // palco normal ao trocar de sala.
   const [stageMinimized, setStageMinimized] = useState(false);
   const [stageFullscreen, setStageFullscreen] = useState(false);
+  // Volume do áudio da transmissão de tela (só para quem assiste):
+  // 0–100%, lembrado; independente do volume da voz (por pessoa) e dos
+  // sons de entrada/saída. O mudo é separado do 0% para o slider não
+  // perder o volume escolhido.
+  const [screenVolume, setScreenVolume] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem("finfo_screen_volume"));
+      return Number.isFinite(v) ? Math.min(100, Math.max(0, Math.round(v))) : 100;
+    } catch { return 100; }
+  });
+  const [screenMuted, setScreenMuted] = useState(() => {
+    try { return localStorage.getItem("finfo_screen_muted") === "1"; } catch { return false; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_screen_volume", String(screenVolume)); } catch { /* ignore */ } }, [screenVolume]);
+  useEffect(() => { try { localStorage.setItem("finfo_screen_muted", screenMuted ? "1" : "0"); } catch { /* ignore */ } }, [screenMuted]);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const pipBoxRef = useRef<HTMLDivElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -4162,6 +4226,19 @@ export function App() {
     if (el.srcObject !== stream) el.srcObject = stream;
   }, [voice.localScreenStream, voice.remoteScreen, voice.sharing, stageMinimized]);
 
+  // Volume do áudio da transmissão (palco e PiP): o <video> remoto toca
+  // o áudio do sistema de quem transmite; o volume/mudo daqui mexe SÓ
+  // nele (a voz e os sons de entrada/saída têm os próprios controles).
+  // O fone escolhido em Configurações também vale para ele.
+  useEffect(() => {
+    const vol = screenMuted ? 0 : screenVolume / 100;
+    for (const el of [remoteVideoRef.current, pipVideoRef.current]) {
+      if (!el) continue;
+      el.volume = vol;
+      voice.applyOutputSink(el);
+    }
+  }, [screenVolume, screenMuted, voice.remoteScreen, voice.applyOutputSink, stageMinimized, stageActive]);
+
   // Tela cheia do palco ou do PiP (⛶): o container inteiro vai para
   // fullscreen — cabeçalho e botões continuam visíveis. Esc sai nativo.
   const toggleFullscreen = useCallback((el: HTMLElement | null) => {
@@ -4169,12 +4246,14 @@ export function App() {
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => undefined);
     } else if (el.requestFullscreen) {
-      void el.requestFullscreen().catch(() => undefined);
+      // Antes o erro era engolido em silêncio e o usuário só via que
+      // "não maximizou"; agora avisa quando o navegador recusa.
+      void el.requestFullscreen().catch(() => notify("Não foi possível abrir a tela cheia neste navegador."));
     } else {
       const legacy = el as unknown as { webkitRequestFullscreen?: () => void };
       legacy.webkitRequestFullscreen?.();
     }
-  }, []);
+  }, [notify]);
 
   // Desktop keyboard: Esc closes dialogs, Ctrl+M mutes, Ctrl+Shift+S shares.
   useEffect(() => {
@@ -5973,7 +6052,7 @@ export function App() {
                 continua usável embaixo. Minimizar docka a tela num PiP
                 flutuante; ⛶ abre em tela cheia. */}
             {stageActive && allowed && !stageMinimized && (
-              <div ref={stageBoxRef} className="border-b border-[var(--border)] bg-zinc-950 shrink-0">
+              <div ref={stageBoxRef} className="stage-box border-b border-[var(--border)] bg-zinc-950 shrink-0">
                 <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--surface-2)]/80">
                   <div className="flex items-center gap-2 text-xs min-w-0">
                     <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
@@ -5998,6 +6077,37 @@ export function App() {
                     <button type="button" onClick={() => toggleFullscreen(stageBoxRef.current)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia (o vídeo também abre com duplo clique)"} aria-label="Tela cheia">
                       ⛶
                     </button>
+                    {/* Volume do áudio da transmissão (só quem assiste;
+                        transmitindo, a prévia local é muda). Slider 0–100%
+                        + mudo; lembrado; não mexe na voz nem nos sons. */}
+                    {!voice.sharing && voice.remoteScreen && (
+                      <span className="flex items-center gap-1.5 pl-1" title="Volume do áudio da transmissão">
+                        <button
+                          type="button"
+                          onClick={() => setScreenMuted((m) => !m)}
+                          className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                          title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                          aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                        >
+                          {screenMuted || screenVolume === 0 ? "🔇" : "🔊"}
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={screenVolume}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            setScreenVolume(v);
+                            if (v > 0) setScreenMuted(false);
+                          }}
+                          aria-label="Volume do áudio da transmissão"
+                          className="w-20 accent-emerald-400"
+                        />
+                        <span className="text-[11px] text-[var(--dim)] w-9 text-right">{screenMuted ? "Mudo" : `${screenVolume}%`}</span>
+                      </span>
+                    )}
                     <button type="button" onClick={() => setStageExpanded((v) => !v)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageExpanded ? "Reduzir o palco" : "Ampliar o palco"} aria-label="Ampliar ou reduzir o palco">
                       {stageExpanded ? "⤡" : "⤢"}
                     </button>
@@ -6013,7 +6123,7 @@ export function App() {
                     )}
                   </div>
                 </div>
-                <div className={`relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[300px]"}`}>
+                <div className={`stage-video-wrap relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[300px]"}`}>
                   {voice.sharing ? (
                     <video ref={localVideoRef} autoPlay playsInline muted onDoubleClick={() => toggleFullscreen(stageBoxRef.current)} className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
                   ) : voice.remoteScreen ? (
@@ -6056,7 +6166,7 @@ export function App() {
                 canto do chat — a conversa continua usável enquanto assiste.
                 Fechar para de assistir; ⤢ volta ao palco; ⛶ tela cheia. */}
             {stageActive && allowed && stageMinimized && (
-              <div ref={pipBoxRef} className="absolute bottom-20 right-4 z-30 w-[320px] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl">
+              <div ref={pipBoxRef} className="pip-box absolute bottom-20 right-4 z-30 w-[320px] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl">
                 <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs">
                   <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
                   <span className="font-semibold truncate flex-1">
@@ -6070,6 +6180,19 @@ export function App() {
                   <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
                     ⛶
                   </button>
+                  {/* No PiP só cabe o mudo (o slider fica no palco): o
+                      volume em si é o mesmo, lembrado. */}
+                  {!voice.sharing && voice.remoteScreen && (
+                    <button
+                      type="button"
+                      onClick={() => setScreenMuted((m) => !m)}
+                      className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                      title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                      aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                    >
+                      {screenMuted || screenVolume === 0 ? "🔇" : "🔊"}
+                    </button>
+                  )}
                   <button type="button" onClick={() => setStageMinimized(false)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Voltar ao palco" aria-label="Voltar ao palco">
                     ⤢
                   </button>
@@ -6093,7 +6216,7 @@ export function App() {
                     playsInline
                     muted={voice.sharing}
                     onDoubleClick={() => toggleFullscreen(pipBoxRef.current)}
-                    className="w-full aspect-video bg-black object-contain"
+                    className="pip-video w-full aspect-video bg-black object-contain"
                     aria-label="Transmissão de tela minimizada"
                   />
                 ) : (
