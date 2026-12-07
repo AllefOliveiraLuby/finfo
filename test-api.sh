@@ -122,6 +122,50 @@ expect_eq "logout ok" "['data']['ok']" "True"
 act x getSession "{\"token\":\"$TOKEN3\"}"
 expect_eq "getSession após logout = null" "['data']['account']" "None"
 
+# 13b. sessão deslizante: 30 dias contados da ÚLTIMA ATIVIDADE, não do login.
+# Quem usa o app não é deslogado por expiração; quem some 30 dias expira.
+act x loginAccount '{"identifier":"usuario_teste","password":"nova456"}'
+TOKEN_R=$(has "['data']['token']")
+[ -n "$TOKEN_R" ] && [ "$TOKEN_R" != "None" ] && ok "login para teste de renovação" || bad "login renovação" "$OUT"
+# Simula uma sessão quase vencendo (falta 1 dia): o próximo uso renova.
+python3 - <<PYEOF
+import sqlite3, time
+c = sqlite3.connect("$DB")
+c.execute("update sessions set expires_at=? where token=?", (int(time.time()*1000) + 24*3600*1000, "$TOKEN_R"))
+c.commit()
+print("expires_at antes:", c.execute("select expires_at from sessions where token=?", ("$TOKEN_R",)).fetchone()[0])
+PYEOF
+act x getSession "{\"token\":\"$TOKEN_R\"}"
+expect_eq "getSession com 1 dia restante ainda devolve a conta" "['data']['account']['username']" "usuario_teste"
+python3 - <<PYEOF
+import sqlite3, time, sys
+c = sqlite3.connect("$DB")
+row = c.execute("select expires_at from sessions where token=?", ("$TOKEN_R",)).fetchone()
+now = int(time.time()*1000)
+if row and row[0] - now > 20*24*3600*1000:
+    print("PASS: expires_at renovado para ~30 dias:", row[0] - now, "ms restantes")
+    sys.exit(0)
+print("FAIL: expires_at não renovou:", row)
+sys.exit(1)
+PYEOF
+[ "$?" == "0" ] && ok "sessão renovada para ~30 dias ao usar com pouco tempo restante" || bad "renovação da sessão" ""
+# Sessão já vencida: getSession devolve null e a linha é apagada.
+python3 - <<PYEOF
+import sqlite3
+c = sqlite3.connect("$DB")
+c.execute("update sessions set expires_at=1 where token=?", ("$TOKEN_R",))
+c.commit()
+PYEOF
+act x getSession "{\"token\":\"$TOKEN_R\"}"
+expect_eq "getSession com sessão vencida = null" "['data']['account']" "None"
+python3 - <<PYEOF
+import sqlite3, sys
+c = sqlite3.connect("$DB")
+n = c.execute("select count(*) from sessions where token=?", ("$TOKEN_R",)).fetchone()[0]
+sys.exit(0 if n == 0 else 1)
+PYEOF
+[ "$?" == "0" ] && ok "sessão vencida é apagada do banco" || bad "sessão vencida apagada" ""
+
 # 14. action desconhecida -> 404
 OUT=$(curl -s -w "\n%{http_code}" -X POST "$BASE/actions" -H 'content-type: application/json' -d '{"action":"naoExiste","args":{}}')
 echo "$OUT" | grep -q "404" && ok "action desconhecida = 404" || bad "action desconhecida" "$OUT"
@@ -1269,6 +1313,36 @@ for t, col, val in checks:
 print("cascata deleteGroup ok")
 PYEOF
 [ "$?" == "0" ] && ok "cascata deleteGroup: nada do grupo sobra no banco" || bad "cascata deleteGroup" ""
+
+# 30. avatar: foto, GIF e avatares padrão (setAvatar)
+# GIF animado é gratuito para todos desde a 1.0.2 — a conta de teste NÃO
+# tem o power Animate (nunca comprado na bateria), e mesmo assim o GIF
+# passa. "default:<id>" só aceita os ids empacotados no cliente.
+PNG1="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+GIF1="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+act x setAvatar "{\"avatarUrl\":\"$PNG1\",\"token\":\"$TOKEN\"}"
+expect_eq "setAvatar foto PNG" "['data']['state']['profile']['avatarUrl']" "$PNG1"
+act x setAvatar "{\"avatarUrl\":\"$GIF1\",\"token\":\"$TOKEN\"}"
+expect_eq "setAvatar GIF sem Animate (gratuito na 1.0.2)" "['data']['state']['profile']['avatarUrl']" "$GIF1"
+act x setAvatar "{\"avatarUrl\":\"default:gamepad\",\"token\":\"$TOKEN\"}"
+expect_eq "setAvatar avatar padrão gamepad" "['data']['state']['profile']['avatarUrl']" "default:gamepad"
+act x setAvatar "{\"avatarUrl\":\"default:banana\",\"token\":\"$TOKEN\"}"
+expect_err "setAvatar avatar padrão desconhecido rejeitado" "Avatar padrão desconhecido"
+act x setAvatar "{\"avatarUrl\":\"data:text/plain;base64,aGk=\",\"token\":\"$TOKEN\"}"
+expect_err "setAvatar não-imagem rejeitado" "Foto inválida"
+BIG_AVATAR_LEN=450000
+# O payload de 450 KB não cabe na linha de comando do curl (ARG_MAX) —
+# vai por arquivo, como o servidor receberia de um cliente real.
+python3 -c "import json; json.dump({'action':'setAvatar','args':{'avatarUrl':'data:image/png;base64,'+'A'*$BIG_AVATAR_LEN,'token':'$TOKEN'}}, open('/tmp/big-avatar.json','w'))"
+OUT=$(curl -s -X POST "$BASE/actions" -H 'content-type: application/json' --data @/tmp/big-avatar.json)
+expect_err "setAvatar gigante rejeitado" "450000"
+rm -f /tmp/big-avatar.json
+act x setAvatar "{\"avatarUrl\":\"\",\"token\":\"$TOKEN\"}"
+expect_eq "setAvatar vazio limpa o avatar" "['data']['state']['profile']['avatarUrl']" "None"
+act x updateNickStyle "{\"nickCode\":\"\",\"statusText\":\"\",\"pawnFx\":\"none\",\"avatarUrl\":\"$GIF1\",\"token\":\"$TOKEN\"}"
+expect_eq "updateNickStyle com GIF sem Animate (porta antiga liberada)" "['data']['state']['profile']['avatarUrl']" "$GIF1"
+act x setAvatar "{\"avatarUrl\":\"\",\"token\":\"$TOKEN\"}"
+expect_eq "limpeza final do avatar" "['data']['state']['profile']['avatarUrl']" "None"
 
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
