@@ -276,17 +276,37 @@ const memberShape = z.object({
   magic: z.string().nullable(),
   isSelf: z.boolean(),
   tagIds: z.array(z.string()),
+  // Conta dona da linha (null em linhas de bot/legadas sem dono). O
+  // cliente usa para o botão "Adicionar amigo" no perfil e na lista.
+  userId: z.string().nullable(),
   // Permissão de editar tags concedida pelo admin (migração 0015).
   canEditTags: z.boolean(),
+  // Powers liberados para os 100 primeiros (migração 0016): true quando
+  // a conta dona da linha está entre as 100 primeiras criadas. O card
+  // de perfil mostra o selo "Liberado — primeiros 100" para qualquer
+  // pessoa com o grant, não só para si mesmo.
+  powersFree: z.boolean(),
   // Rich Presence (Fase 4): null quando a conta não definiu presença.
   // Linhas de bot (userId null) nunca têm presença na v1.
   presence: presenceShape.nullable(),
+});
+const voiceOccupantShape = z.object({
+  peerId: z.string(),
+  displayName: z.string(),
+  pawn: z.string(),
+  muted: z.boolean(),
+  sharing: z.boolean(),
 });
 const roomShape = z.object({
   id: z.string(),
   name: z.string(),
   restricted: z.boolean(),
   allowedTagIds: z.array(z.string()),
+  // Quem está na voz DESTA sala agora (foto do servidor, lastSeen
+  // fresco): o Discord mostra os ocupantes embaixo do canal de voz. A
+  // sala atual usa os participantes ao vivo do useVoice (com fala); as
+  // outras usam este retrato, atualizado a cada refetch do estado.
+  voice: z.array(voiceOccupantShape),
 });
 const groupShape = z.object({
   id: z.string(),
@@ -325,8 +345,47 @@ const stateResponse = z.object({
   groups: z.array(groupShape),
   ownedMagics: z.array(z.string()),
   collections: z.array(collectionShape),
+  // Powers liberados para os 100 primeiros: true quando a conta que pede
+  // o estado está entre as 100 primeiras criadas (flag users.powers_free).
+  // O cliente mostra "Liberado — primeiros 100" na loja e no perfil.
+  powersFree: z.boolean(),
 });
 type StateResponse = z.infer<typeof stateResponse>;
+
+// Coins pausados: as Coins serão um recurso pago futuramente; por
+// enquanto nenhum gasto com Coins pode acontecer (loja, Grupo Supremo,
+// trade com Coins). O bloqueio é no servidor — o cliente só desabilita
+// os botões. Para liberar, trocar para false quando as Coins lançarem.
+// O top-up de teste (addCoins) continua funcionando no servidor para os
+// testes automatizados; o botão "+1k" no cliente está desabilitado.
+export const COINS_PAUSED = true;
+export const COINS_PAUSED_MESSAGE =
+  "Coins em breve: a compra com Coins ainda não foi liberada.";
+function assertCoinsAvailable(): void {
+  if (COINS_PAUSED) throw new Error(COINS_PAUSED_MESSAGE);
+}
+
+// Powers efetivos de uma conta: os comprados na loja (tabela global
+// owned_magics) + todos os 171 do catálogo quando a conta tem o grant
+// dos 100 primeiros (users.powers_free). É por aqui que o grant vale no
+// chat, no Nick Studio, em equipar e em comprar (já possui tudo).
+export async function effectiveOwnedMagics(currentUserId?: string | null): Promise<Set<string>> {
+  const ownedRows = await db.select().from(schema.ownedMagics);
+  const set = new Set(ownedRows.map((o) => o.magicId));
+  if (currentUserId) {
+    const rows = await db.select().from(schema.users).where(eq(schema.users.id, currentUserId));
+    if (rows[0]?.powersFree === 1) {
+      for (const p of POWERS_CATALOG) set.add(p.id);
+    }
+  }
+  return set;
+}
+
+export async function userHasPowersFree(userId: string | null | undefined): Promise<boolean> {
+  if (!userId) return false;
+  const rows = await db.select().from(schema.users).where(eq(schema.users.id, userId));
+  return rows[0]?.powersFree === 1;
+}
 
 // Uma reação agrupada: emoji + quantos reagiram + nomes + se eu reagi.
 const reactionShape = z.object({
@@ -606,7 +665,7 @@ function roomMessageFields(r: typeof schema.messages.$inferSelect) {
 // grupos, zero powers) — ninguém vê os grupos de ninguém sem entrar neles.
 // ---------------------------------------------------------------------------
 async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<StateResponse> {
-    const [profileRows, groupRows, tagRows, memberRows, memberTagRows, roomRows, roomTagRows, ownedRows] =
+    const [profileRows, groupRows, tagRows, memberRows, memberTagRows, roomRows, roomTagRows, voiceRows, userGrantRows] =
     await Promise.all([
       db.select().from(schema.profile),
       db.select().from(schema.groups).orderBy(asc(schema.groups.sort), asc(schema.groups.createdAt)),
@@ -615,8 +674,19 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       db.select().from(schema.memberTags),
       db.select().from(schema.rooms).orderBy(asc(schema.rooms.sort)),
       db.select().from(schema.roomTags),
-      db.select().from(schema.ownedMagics),
+      db.select().from(schema.voiceParticipants),
+      db.select({ id: schema.users.id, powersFree: schema.users.powersFree }).from(schema.users),
     ]);
+  // Ocupantes da voz por sala (só os frescos — lastSeen dentro da janela
+  // de 25s; o heartbeat do useVoice mantém o lastSeen atualizado).
+  const voiceCutoff = Date.now() - VOICE_STALE_MS;
+  const voiceByRoom = new Map<string, { peerId: string; displayName: string; pawn: string; muted: boolean; sharing: boolean }[]>();
+  for (const v of voiceRows) {
+    if (v.lastSeen < voiceCutoff) continue;
+    const list = voiceByRoom.get(v.roomId) ?? [];
+    list.push({ peerId: v.peerId, displayName: v.displayName, pawn: v.pawn, muted: v.muted === 1, sharing: v.sharing === 1 });
+    voiceByRoom.set(v.roomId, list);
+  }
 
   // Só os grupos em que a conta tem linha de membro são visíveis. Sem
   // conta, nenhum grupo é visível (nem o perfil/powers globais).
@@ -624,6 +694,10 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     ? new Set(memberRows.filter((m) => m.userId === currentUserId).map((m) => m.groupId))
     : new Set<string>();
   const visibleGroups = groupRows.filter((g) => visibleGroupIds.has(g.id));
+
+  // Contas com o grant dos 100 primeiros (para o selo no card de perfil
+  // de qualquer membro, não só de quem pede o estado).
+  const grantedUserIds = new Set(userGrantRows.filter((u) => u.powersFree === 1).map((u) => u.id));
 
   const prof = profileRows[0];
   const profile: StateResponse["profile"] = !currentUserId
@@ -660,10 +734,12 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
         // linhas dos outros usuários nunca aparecem como isSelf, mesmo
         // que o isSelf gravado seja 1 (linha legada "me" de outro dono).
         isSelf: currentUserId ? m.userId === currentUserId : m.isSelf === 1,
+        userId: m.userId ?? null,
         tagIds: memberTagRows
           .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
           .map((mt) => mt.tagId),
         canEditTags: m.canEditTags === 1,
+        powersFree: m.userId ? grantedUserIds.has(m.userId) : false,
         // Rich Presence (Fase 4, em memória): a linha de bot (userId
         // null) nunca tem presença na v1.
         presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
@@ -675,11 +751,13 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
         name: r.name,
         restricted: r.restricted === 1,
         allowedTagIds: roomTagRows.filter((rt) => rt.roomId === r.id).map((rt) => rt.tagId),
+        voice: voiceByRoom.get(r.id) ?? [],
       })),
   }));
 
-  const ownedIds = currentUserId ? ownedRows.map((o) => o.magicId) : [];
+  const ownedIds = currentUserId ? [...(await effectiveOwnedMagics(currentUserId))] : [];
   const ownedSet = new Set(ownedIds);
+  const powersFree = await userHasPowersFree(currentUserId);
   const collections = COLLECTIONS.map((c) => {
     const ownedCount = c.requiredIds.filter((id) => ownedSet.has(id)).length;
     return {
@@ -695,12 +773,34 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     };
   });
 
-  return { profile, groups, ownedMagics: ownedIds, collections };
+  return { profile, groups, ownedMagics: ownedIds, collections, powersFree };
 }
 
 async function getProfileRow(ctx: Ctx) {
     const rows = await db.select().from(schema.profile);
   return rows[0] ?? null;
+}
+
+// Pedido de amizade (regra única, usada pelo envio por nome de usuário
+// e pelo botão "Adicionar amigo" do perfil/lista, que envia por id):
+// recusa a si mesmo, pedido duplicado (qualquer direção) e quem já é
+// amigo. O erro é o mesmo nos dois caminhos.
+async function createFriendRequest(
+  me: typeof schema.users.$inferSelect,
+  target: typeof schema.users.$inferSelect,
+): Promise<{ ok: true; toDisplayName: string }> {
+  if (target.id === me.id) throw new Error("Você não pode adicionar a si mesmo como amigo.");
+  const existing = await db.select().from(schema.friendships).where(
+    or(
+      and(eq(schema.friendships.requesterId, me.id), eq(schema.friendships.addresseeId, target.id)),
+      and(eq(schema.friendships.requesterId, target.id), eq(schema.friendships.addresseeId, me.id)),
+    ),
+  );
+  const row = existing[0];
+  if (row?.status === "accepted") throw new Error("Vocês já são amigos.");
+  if (row) throw new Error("Já existe um pedido de amizade entre vocês.");
+  await db.insert(schema.friendships).values({ requesterId: me.id, addresseeId: target.id, status: "pending", createdAt: Date.now() });
+  return { ok: true as const, toDisplayName: target.displayName };
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1194,10 @@ export const Actions = {
         provider: "password",
         passwordHash: await hashPassword(args.password),
         createdAt: Date.now(),
+        // Powers liberados para os 100 primeiros: quem chega enquanto
+        // ainda há menos de 100 contas ganha o grant (é a conta nº
+        // all.length + 1, por ordem de criação).
+        powersFree: all.length < 100 ? 1 : 0,
       };
       await db.insert(schema.users).values(user);
       return startAuthSession(user);
@@ -1716,6 +1820,7 @@ export const Actions = {
       const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
       const isSupreme = args.tier === "supreme";
+      if (isSupreme) assertCoinsAvailable();
       if (isSupreme && prof.coins < SUPREME_PRICE) throw new Error("Coins insuficientes para Grupo Supremo (2.500 Coins).");
       const stamp = Date.now();
       const groupId = `grp-${stamp}`;
@@ -1842,6 +1947,7 @@ export const Actions = {
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
       await requireGroupMember(user.id, args.groupId);
+      assertCoinsAvailable();
       const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
       if (prof.coins < SUPREME_PRICE) throw new Error("Você precisa de 2.500 Coins para o Grupo Supremo.");
@@ -2077,10 +2183,12 @@ export const Actions = {
     request: z.object({ magicId: z.string().min(1), token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-            const magic = MAGICS_CATALOG.find((m) => m.id === args.magicId);
+      assertCoinsAvailable();
+      const magic = MAGICS_CATALOG.find((m) => m.id === args.magicId);
       if (!magic) throw new Error("Power não encontrado na loja.");
-      const owned = await db.select().from(schema.ownedMagics);
-      if (owned.some((o) => o.magicId === magic.id)) throw new Error("Você já possui este Power.");
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+      const owned = await effectiveOwnedMagics(me?.id ?? null);
+      if (owned.has(magic.id)) throw new Error("Você já possui este Power.");
       const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
       if (prof.coins < magic.price) throw new Error("Coins insuficientes!");
@@ -2089,8 +2197,7 @@ export const Actions = {
         .update(schema.profile)
         .set({ coins: prof.coins - magic.price, equippedMagic: magic.id })
         .where(eq(schema.profile.id, 1));
-      const me = args.token ? await userForToken(ctx, args.token) : null;
-            return { state: await loadState(ctx, me?.id ?? null) };
+      return { state: await loadState(ctx, me?.id ?? null) };
     },
   }),
 
@@ -2099,8 +2206,9 @@ export const Actions = {
     request: z.object({ token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse, boughtCount: z.number(), totalSpent: z.number() }),
     async handler(ctx, args) {
-            const owned = await db.select().from(schema.ownedMagics);
-      const ownedSet = new Set(owned.map((o) => o.magicId));
+      assertCoinsAvailable();
+      const meAll = args.token ? await userForToken(ctx, args.token) : null;
+      const ownedSet = await effectiveOwnedMagics(meAll?.id ?? null);
       const missing = POWERS_CATALOG.filter((p) => !ownedSet.has(p.id));
       if (missing.length === 0) throw new Error("Você já possui todos os powers da loja.");
       const total = missing.reduce((sum, p) => sum + p.price, 0);
@@ -2118,8 +2226,7 @@ export const Actions = {
         await db.insert(schema.ownedMagics).values({ magicId: p.id });
       }
       await db.update(schema.profile).set({ coins: prof.coins - total }).where(eq(schema.profile.id, 1));
-      const meAll = args.token ? await userForToken(ctx, args.token) : null;
-            return { state: await loadState(ctx, meAll?.id ?? null), boughtCount: missing.length, totalSpent: total };
+      return { state: await loadState(ctx, meAll?.id ?? null), boughtCount: missing.length, totalSpent: total };
     },
   }),
 
@@ -2128,11 +2235,11 @@ export const Actions = {
     request: z.object({ magicId: z.string().min(1), token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-            const owned = await db.select().from(schema.ownedMagics);
-      if (!owned.some((o) => o.magicId === args.magicId)) throw new Error("Você não possui este Power.");
-      await db.update(schema.profile).set({ equippedMagic: args.magicId }).where(eq(schema.profile.id, 1));
       const me = args.token ? await userForToken(ctx, args.token) : null;
-            return { state: await loadState(ctx, me?.id ?? null) };
+      const owned = await effectiveOwnedMagics(me?.id ?? null);
+      if (!owned.has(args.magicId)) throw new Error("Você não possui este Power.");
+      await db.update(schema.profile).set({ equippedMagic: args.magicId }).where(eq(schema.profile.id, 1));
+      return { state: await loadState(ctx, me?.id ?? null) };
     },
   }),
 
@@ -2147,11 +2254,11 @@ export const Actions = {
     }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-            await seedIfEmpty(ctx);
+      await seedIfEmpty(ctx);
       const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
-      const ownedRows = await db.select().from(schema.ownedMagics);
-      const owned = new Set(ownedRows.map((o) => o.magicId));
+      const meNick = args.token ? await userForToken(ctx, args.token) : null;
+      const owned = await effectiveOwnedMagics(meNick?.id ?? null);
       const nameOf = (id: string) => POWERS_CATALOG.find((p) => p.id === id)?.name ?? id;
       if (args.nickCode) {
         const reqs = nickRequirements(args.nickCode);
@@ -2474,18 +2581,21 @@ export const Actions = {
       if (!me) throw new Error("Sessão expirada. Faça login de novo.");
       const target = (await db.select().from(schema.users)).find((u) => u.username === args.username.toLowerCase());
       if (!target) throw new Error("Usuário não encontrado. Confira o nome de usuário.");
-      if (target.id === me.id) throw new Error("Você não pode adicionar a si mesmo como amigo.");
-      const existing = await db.select().from(schema.friendships).where(
-        or(
-          and(eq(schema.friendships.requesterId, me.id), eq(schema.friendships.addresseeId, target.id)),
-          and(eq(schema.friendships.requesterId, target.id), eq(schema.friendships.addresseeId, me.id)),
-        ),
-      );
-      const row = existing[0];
-      if (row?.status === "accepted") throw new Error("Vocês já são amigos.");
-      if (row) throw new Error("Já existe um pedido de amizade entre vocês.");
-      await db.insert(schema.friendships).values({ requesterId: me.id, addresseeId: target.id, status: "pending", createdAt: Date.now() });
-      return { ok: true as const, toDisplayName: target.displayName };
+      return createFriendRequest(me, target);
+    },
+  }),
+
+  sendFriendRequestByUserId: defineAction({
+    description: "Sends a friend request by account id — o botão \"Adicionar amigo\" do perfil e da lista de membros. Mesmas regras do envio por nome de usuário.",
+    request: z.object({ token: z.string().min(1).max(200), userId: z.string().min(1).max(100) }),
+    response: z.object({ ok: z.literal(true), toDisplayName: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; toDisplayName: string }> {
+      const me = await userForToken(ctx, args.token);
+      if (!me) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db.select().from(schema.users).where(eq(schema.users.id, args.userId));
+      const target = rows[0];
+      if (!target) throw new Error("Usuário não encontrado.");
+      return createFriendRequest(me, target);
     },
   }),
 
@@ -2639,7 +2749,10 @@ export const Actions = {
     }),
     response: z.object({ tradeId: z.number(), coins: z.number() }),
     async handler(ctx, args) {
-            const prof = await getProfileRow(ctx);
+      // Trade com Coins gasta Coins: pausado junto com a loja. Trade só
+      // com item (coinsOffered 0) continua funcionando.
+      if (args.coinsOffered > 0) assertCoinsAvailable();
+      const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
       if (args.coinsOffered > prof.coins) throw new Error("Coins insuficientes para o Trade.");
       const coins = prof.coins - args.coinsOffered;

@@ -12,6 +12,10 @@ export const users = sqliteTable("users", {
   provider: text("provider", { enum: ["password", "google"] }).notNull().default("password"),
   passwordHash: text("password_hash"),
   createdAt: integer("created_at").notNull(),
+  // Powers liberados para os 100 primeiros: 1 = a conta está entre as
+  // 100 primeiras criadas e tem todos os 171 powers liberados de graça
+  // (migração 0016). A ordem é a de criação da conta, não a do login.
+  powersFree: integer("powers_free").notNull().default(0),
 });
 
 export const sessions = sqliteTable("sessions", {
