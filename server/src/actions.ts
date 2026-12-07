@@ -205,6 +205,28 @@ function requirementMet(req: string, owned: Set<string>): boolean {
 
 const FREE_FACE_BASES = new Set(["smile", "d", "yum", "angel", "six", "wink", "cool", "cry", "inlove", "sleepy", "stick", "hehe", "look", "beat", "confused", "moon", "star", "l"]);
 
+// Avatares padrão do FinFo (client/src/avatars.ts): o valor salvo no
+// perfil é "default:<id>". Esta lista é a única fonte aceita no servidor
+// — se um avatar novo for criado no cliente, ele precisa entrar aqui.
+const DEFAULT_AVATAR_IDS = new Set(["gamepad", "crown", "robot", "skull", "dragon", "cat", "ninja", "star", "rocket", "ghost"]);
+
+/** Valida um valor de avatar. Aceita: vazio (limpa o avatar),
+ *  "default:<id>" (avatar padrão), data URL de imagem (foto ou GIF) ou
+ *  link http(s) de imagem. GIF animado é gratuito para todos desde a
+ *  1.0.2 — o power Animate NÃO é mais exigido para avatar. Devolve a
+ *  mensagem de erro em pt-BR, ou null quando o valor é válido. */
+function validateAvatarUrl(value: string): string | null {
+  if (!value) return null;
+  if (value.startsWith("default:")) {
+    return DEFAULT_AVATAR_IDS.has(value.slice("default:".length))
+      ? null
+      : "Avatar padrão desconhecido — escolha um dos avatares da lista.";
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) return null;
+  if (/^https?:\/\/.+/i.test(value)) return null;
+  return "Foto inválida: envie uma imagem, escolha um avatar padrão ou cole o link de uma imagem.";
+}
+
 export function resolveUsedPowers(text: string, owned: Set<string>): string[] {
   const used = new Set<string>();
   const authorize = (inner: string) => {
@@ -685,7 +707,14 @@ async function getProfileRow(ctx: Ctx) {
 // Accounts & sessions (real auth: salted SHA-256 password hashes, opaque
 // session tokens stored server-side, 30-day expiry)
 // ---------------------------------------------------------------------------
+// A sessão dura 30 dias contados da ÚLTIMA ATIVIDADE, não do login: quem
+// usa o app com frequência nunca é deslogado por expiração. A renovação
+// só acontece quando faltam menos de 15 dias (metade do TTL), então um uso
+// normal gera no máximo um UPDATE por 15 dias por sessão — nada a cada
+// requisição. A regra continua sendo 30 dias: uma conta parada por 30
+// dias seguidos expira de verdade e precisa logar de novo.
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_RENEW_MS = SESSION_TTL_MS / 2;
 
 const accountShape = z.object({
   id: z.string(),
@@ -736,6 +765,17 @@ async function userForToken(ctx: Ctx, token: string): Promise<typeof schema.user
   if (session.expiresAt < Date.now()) {
     await db.delete(schema.sessions).where(eq(schema.sessions.token, token));
     return null;
+  }
+  // Renovação deslizante (ver SESSION_TTL_MS acima): a sessão só é
+  // estendida quando já está na segunda metade da vida, então o custo é
+  // de no máximo um UPDATE por 15 dias por sessão ativa. Toda ação
+  // autenticada passa por aqui (getSession e requireUser), então tanto o
+  // app aberto há semanas quanto o relançamento renovam.
+  if (session.expiresAt - Date.now() < SESSION_RENEW_MS) {
+    await db
+      .update(schema.sessions)
+      .set({ expiresAt: Date.now() + SESSION_TTL_MS })
+      .where(eq(schema.sessions.token, token));
   }
   const users = await db.select().from(schema.users).where(eq(schema.users.id, session.userId));
   return users[0] ?? null;
@@ -2097,7 +2137,7 @@ export const Actions = {
   }),
 
   updateNickStyle: defineAction({
-    description: "Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + hat codes), status text, pawn effect (Purple/Pink/Blueman/Gold/AllPowers/EveryPower) and avatar photo on the profile, after validating every effect against the powers the user owns. Animated GIF avatars require the Animate power, like on xat.",
+    description: "Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + hat codes), status text, pawn effect (Purple/Pink/Blueman/Gold/AllPowers/EveryPower) and avatar photo on the profile, after validating every effect against the powers the user owns. Avatar (foto, GIF animado ou avatar padrão) é gratuito para todos.",
     request: z.object({
       nickCode: z.string().trim().max(240),
       statusText: z.string().trim().max(110),
@@ -2161,15 +2201,11 @@ export const Actions = {
               : `o power ${nameOf(pawnReq)}`;
         throw new Error(`Para usar esse efeito no seu peão você precisa de ${label}.`);
       }
-      // Avatar photo: static images are free; animated GIF needs Animate.
+      // Avatar: foto, GIF animado ou avatar padrão — tudo gratuito para
+      // todos desde a 1.0.2 (a exigência do power Animate para GIF caiu).
       if (args.avatarUrl) {
-        const isData = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(args.avatarUrl);
-        const isHttp = /^https?:\/\/.+/i.test(args.avatarUrl);
-        if (!isData && !isHttp) throw new Error("Foto inválida: envie uma imagem ou cole o link de uma imagem.");
-        const isGif = /^data:image\/gif/i.test(args.avatarUrl) || /\.gif(\?.*)?$/i.test(args.avatarUrl);
-        if (isGif && !owned.has("animate")) {
-          throw new Error("Avatar animado (GIF) precisa do power Animate, igual ao xat. Compre na Loja de Powers ou use uma foto parada.");
-        }
+        const err = validateAvatarUrl(args.avatarUrl);
+        if (err) throw new Error(err);
       }
       await db
         .update(schema.profile)
@@ -2179,6 +2215,28 @@ export const Actions = {
           pawnFx: args.pawnFx === "none" ? null : args.pawnFx,
           avatarUrl: args.avatarUrl || null,
         })
+        .where(eq(schema.profile.id, 1));
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+            return { state: await loadState(ctx, me?.id ?? null) };
+    },
+  }),
+
+  setAvatar: defineAction({
+    description: "Troca só a foto de avatar do perfil, sem mexer no nick: foto, GIF animado ou um avatar padrão (\"default:<id>\"). GIF animado é gratuito para todos — não precisa do power Animate. Valor vazio limpa o avatar.",
+    request: z.object({
+      avatarUrl: z.string().trim().max(450000),
+      token: z.string().max(200).optional(),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            await seedIfEmpty(ctx);
+      const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      const err = validateAvatarUrl(args.avatarUrl);
+      if (err) throw new Error(err);
+      await db
+        .update(schema.profile)
+        .set({ avatarUrl: args.avatarUrl || null })
         .where(eq(schema.profile.id, 1));
       const me = args.token ? await userForToken(ctx, args.token) : null;
             return { state: await loadState(ctx, me?.id ?? null) };

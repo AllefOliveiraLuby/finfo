@@ -94,7 +94,10 @@ const RAW: Raw[] = [
   ["gkpanda", "Gkpanda", 600, "🐼", "Smilies kaoani de panda para o seu grupo (power de grupo).", "Grupo", false, [], "Atribua ao grupo para liberar os smilies a todos.", ""],
 
   // ---- Avatar e Privacidade ----
-  ["animate", "Animate", 400, "🎞️", "Seu avatar vira uma tira de imagens quadradas exibida como animação.", "Avatar e Privacidade", false, [], "Monte a tira de imagens do avatar animado no seu perfil.", ""],
+  // Animate: desde a 1.0.2 o GIF animado de avatar é gratuito para todos e
+  // a "tira de imagens" descrita antes nunca foi implementada — o power
+  // fica na loja como item de coleção, sem efeito funcional.
+  ["animate", "Animate", 400, "🎞️", "Item de coleção: o GIF animado de avatar agora é gratuito para todos, sem precisar deste power.", "Avatar e Privacidade", false, [], "Sem efeito funcional — o avatar com GIF já é liberado para todo mundo.", ""],
   ["shuffle", "Shuffle", 350, "🔀", "Cria uma tira de imagens para o avatar; uma aparece aleatoriamente a cada mensagem.", "Avatar e Privacidade", false, [], "Monte a tira de imagens; a cada mensagem uma é sorteada.", ""],
   ["zoom", "Zoom", 200, "🔍", "Amplia o avatar ao passar o mouse, para você e para os outros.", "Avatar e Privacidade", false, [], "Com o Zoom ativo, passe o mouse (ou toque) sobre qualquer peão/avatar no chat, na lista de membros ou no PV para ver a versão ampliada em um cartão flutuante.", ""],
   ["nofollow", "Nofollow", 250, "🚫", "Impede amigos de localizarem você e te seguirem de chat em chat.", "Avatar e Privacidade", false, [], "Efeito automático de privacidade ao possuir o power.", ""],
