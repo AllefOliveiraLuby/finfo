@@ -1,0 +1,1 @@
+{"targets":[{"cflags!":["-fno-exceptions"],"cflags_cc!":["-fno-exceptions"],"conditions":[["OS=='win'",{"msvs_settings":{"VCCLCompilerTool":{"ExceptionHandling":0}}}]],"defines":["NAPI_DISABLE_CPP_EXCEPTIONS"],"sources":["rnnoise.cc"],"target_name":"rnnoise"}]}
