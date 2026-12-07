@@ -4,7 +4,7 @@
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./space-sdk-shim";
 import { db } from "./db";
-import { and, asc, eq, gt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, like, lt, ne, or } from "drizzle-orm";
 import * as schema from "./schema";
 
 // ---------------------------------------------------------------------------
@@ -271,6 +271,22 @@ const stateResponse = z.object({
 });
 type StateResponse = z.infer<typeof stateResponse>;
 
+// Uma reação agrupada: emoji + quantos reagiram + nomes + se eu reagi.
+const reactionShape = z.object({
+  emoji: z.string(),
+  count: z.number(),
+  users: z.array(z.string()),
+  reactedByMe: z.boolean(),
+});
+
+// Prévia da mensagem respondida (citação): texto curto + quem escreveu.
+const replyPreviewShape = z.object({
+  id: z.number(),
+  senderName: z.string(),
+  text: z.string(),
+  image: z.string().nullable(),
+});
+
 const messageShape = z.object({
   id: z.number(),
   roomId: z.string(),
@@ -279,13 +295,140 @@ const messageShape = z.object({
   pawn: z.string(),
   magic: z.string().nullable(),
   text: z.string(),
+  image: z.string().nullable(),
+  authorId: z.string().nullable(),
+  edited: z.boolean(),
+  replyTo: z.number().nullable(),
+  reply: replyPreviewShape.nullable(),
+  pinned: z.boolean(),
+  reactions: z.array(reactionShape),
   usedPowers: z.array(z.string()),
   nickCode: z.string().nullable(),
   time: z.string(),
   createdAt: z.string(),
 });
 
+// Mensagem do PV: mesmo conteúdo do chat da sala (print, edição,
+// resposta, reações), com fromSelf no lugar do remetente.
+const pvMessageShape = z.object({
+  id: z.number(),
+  fromSelf: z.boolean(),
+  text: z.string(),
+  image: z.string().nullable(),
+  authorId: z.string().nullable(),
+  edited: z.boolean(),
+  replyTo: z.number().nullable(),
+  reply: replyPreviewShape.nullable(),
+  reactions: z.array(reactionShape),
+  usedPowers: z.array(z.string()),
+  time: z.string(),
+  createdAt: z.string(),
+});
+
 const okResponse = z.object({ ok: z.literal(true) });
+
+// "Digitando..." expira sozinho depois de ~6 s sem heartbeat.
+const TYPING_TTL_MS = 6000;
+
+// Emojis permitidos nas reações (qualquer membro pode reagir).
+const REACTION_EMOJIS = ["❤️", "😂", "🔥", "👍", "😮", "😢", "🎉", "😍", "👏", "🤔", "💯", "😎"] as const;
+
+type ReactionGroup = z.infer<typeof reactionShape>;
+type ReplyPreview = z.infer<typeof replyPreviewShape>;
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, n) => String.fromCodePoint(parseInt(n, 16)));
+}
+
+// Reações agrupadas por mensagem (emoji + contagem + nomes + se eu reagi).
+async function reactionsFor(kind: "room" | "pv", messageIds: number[], meId: string | null): Promise<Map<number, ReactionGroup[]>> {
+  const out = new Map<number, ReactionGroup[]>();
+  const uniq = [...new Set(messageIds)];
+  if (uniq.length === 0) return out;
+  const rows = await db
+    .select()
+    .from(schema.messageReactions)
+    .where(and(eq(schema.messageReactions.kind, kind), inArray(schema.messageReactions.messageId, uniq)));
+  const byMsg = new Map<number, Map<string, { count: number; users: string[]; reactedByMe: boolean }>>();
+  for (const r of rows) {
+    let emojis = byMsg.get(r.messageId);
+    if (!emojis) {
+      emojis = new Map();
+      byMsg.set(r.messageId, emojis);
+    }
+    let g = emojis.get(r.emoji);
+    if (!g) {
+      g = { count: 0, users: [], reactedByMe: false };
+      emojis.set(r.emoji, g);
+    }
+    g.count += 1;
+    g.users.push(r.userName);
+    if (meId !== null && r.userId === meId) g.reactedByMe = true;
+  }
+  for (const [id, emojis] of byMsg) {
+    out.set(
+      id,
+      [...emojis.entries()].map(([emoji, g]) => ({ emoji, ...g })),
+    );
+  }
+  return out;
+}
+
+// Prévia das mensagens respondidas no chat da sala.
+async function roomReplyPreviews(ids: number[]): Promise<Map<number, ReplyPreview>> {
+  const out = new Map<number, ReplyPreview>();
+  const uniq = [...new Set(ids.filter((n) => Number.isFinite(n)))];
+  if (uniq.length === 0) return out;
+  const rows = await db.select().from(schema.messages).where(inArray(schema.messages.id, uniq));
+  for (const r of rows) {
+    out.set(r.id, { id: r.id, senderName: r.senderName, text: r.text, image: r.image ?? null });
+  }
+  return out;
+}
+
+// Prévia das mensagens respondidas no PV (mesma conversa).
+async function pvReplyPreviews(peerId: string, ids: number[]): Promise<Map<number, ReplyPreview>> {
+  const out = new Map<number, ReplyPreview>();
+  const uniq = [...new Set(ids.filter((n) => Number.isFinite(n)))];
+  if (uniq.length === 0) return out;
+  const [rows, memberRows] = await Promise.all([
+    db.select().from(schema.pvMessages).where(inArray(schema.pvMessages.id, uniq)),
+    db.select().from(schema.members).where(eq(schema.members.id, peerId)),
+  ]);
+  const peerName = memberRows[0]?.name ?? peerId;
+  for (const r of rows) {
+    if (r.peerId !== peerId) continue;
+    out.set(r.id, { id: r.id, senderName: r.fromSelf === 1 ? "Você" : peerName, text: r.text, image: r.image ?? null });
+  }
+  return out;
+}
+
+// Campos comuns de uma mensagem da sala (a lista e as fixadas usam igual).
+function roomMessageFields(r: typeof schema.messages.$inferSelect) {
+  return {
+    id: r.id,
+    roomId: r.roomId,
+    senderId: r.senderId,
+    senderName: r.senderName,
+    pawn: r.pawn,
+    magic: r.magic,
+    text: r.text,
+    image: r.image ?? null,
+    authorId: r.authorId ?? null,
+    edited: r.edited === 1,
+    usedPowers: parseUsedPowers(r.usedPowers),
+    nickCode: r.nickCode,
+    time: timeLabel(r.createdAt),
+    createdAt: new Date(r.createdAt).toISOString(),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // State loading
@@ -511,6 +654,17 @@ async function seedIfEmpty(ctx: Ctx): Promise<boolean> {
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
+
+// Prints no chat: a imagem viaja como data URL (PNG/JPEG/GIF/WebP) dentro
+// da mensagem. O cliente reduz a imagem antes de enviar (máx. ~2 MB); o
+// servidor só aceita o formato esperado e o teto de tamanho — nunca confia
+// no que o cliente diz que enviou.
+const MAX_IMAGE_DATA_URL = 2_800_000; // ~2 MB de imagem em base64
+const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
+function validChatImage(image: string | null | undefined): image is string {
+  return typeof image === "string" && image.length <= MAX_IMAGE_DATA_URL && IMAGE_DATA_URL_RE.test(image);
+}
+
 export const Actions = {
   // -------------------------------------------------------------------------
   // Accounts: cadastro e login (usuário e senha, ou conta Google/Gmail)
@@ -636,6 +790,46 @@ export const Actions = {
     },
   }),
 
+  updateDisplayName: defineAction({
+    description: "Changes the signed-in account's display name (1–30 chars) and reflects it everywhere: the self member in every group (keeping the role suffix) and the sender name of the messages already sent.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      displayName: z.string().trim().min(1, "Digite um nome de exibição.").max(30, "O nome de exibição tem no máximo 30 caracteres."),
+    }),
+    response: z.object({ account: accountShape }),
+    async handler(ctx, args): Promise<{ account: Account }> {
+            const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      const displayName = args.displayName;
+      await db.update(schema.users).set({ displayName }).where(eq(schema.users.id, user.id));
+      // O nome do membro "eu" em cada grupo acompanha a conta (mantém o
+      // sufixo de cargo, ex.: "Você (Fundador)").
+      await applyAccountIdentity(ctx, displayName);
+      // Mensagens já enviadas passam a mostrar o nome novo, com o mesmo
+      // sufixo de cargo das mensagens novas ("Você (Fundador)"). As
+      // mensagens do sistema ("Sistema FinFo") não são do usuário e ficam
+      // como estão.
+      const selfMembers = await db.select().from(schema.members).where(eq(schema.members.isSelf, 1));
+      const nameByGroup = new Map(selfMembers.map((m) => [m.groupId, m.name]));
+      const allRooms = await db.select().from(schema.rooms);
+      const groupByRoom = new Map(allRooms.map((r) => [r.id, r.groupId]));
+      const oldMessages = await db
+        .select({ id: schema.messages.id, roomId: schema.messages.roomId })
+        .from(schema.messages)
+        .where(and(eq(schema.messages.senderId, "me"), ne(schema.messages.senderName, "Sistema FinFo")));
+      for (const m of oldMessages) {
+        const name = nameByGroup.get(groupByRoom.get(m.roomId) ?? "");
+        if (name) {
+          await db.update(schema.messages).set({ senderName: name }).where(eq(schema.messages.id, m.id));
+        }
+      }
+      const updated = await db.select().from(schema.users).where(eq(schema.users.id, user.id));
+      const row = updated[0];
+      if (!row) throw new Error("Conta não encontrada.");
+      return { account: toAccount(row) };
+    },
+  }),
+
   bootstrap: defineAction({
     description: "Imports the FinFo prototype's initial data into the database exactly once and returns the full app state.",
     request: z.object({}),
@@ -658,44 +852,70 @@ export const Actions = {
   }),
 
   listMessages: defineAction({
-    description: "Lists the persisted chat messages of one room, oldest first.",
-    request: z.object({ roomId: z.string().min(1), limit: z.number().int().positive().max(300).default(200) }),
+    description: "Lists the persisted chat messages of one room, oldest first (with reply quotes, pins and grouped reactions).",
+    request: z.object({ roomId: z.string().min(1), limit: z.number().int().positive().max(300).default(200), token: z.string().max(200).optional() }),
     response: z.object({ messages: z.array(messageShape) }),
     async handler(ctx, args) {
-            const rows = await db
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+      const rows = await db
         .select()
         .from(schema.messages)
         .where(eq(schema.messages.roomId, args.roomId))
         .orderBy(asc(schema.messages.id))
         .limit(args.limit);
+      const ids = rows.map((r) => r.id);
+      const reactions = await reactionsFor("room", ids, me?.id ?? null);
+      const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
+      const replies = await roomReplyPreviews(replyIds);
       return {
         messages: rows.map((r) => ({
-          id: r.id,
-          roomId: r.roomId,
-          senderId: r.senderId,
-          senderName: r.senderName,
-          pawn: r.pawn,
-          magic: r.magic,
-          text: r.text,
-          usedPowers: parseUsedPowers(r.usedPowers),
-          nickCode: r.nickCode,
-          time: timeLabel(r.createdAt),
-          createdAt: new Date(r.createdAt).toISOString(),
+          ...roomMessageFields(r),
+          replyTo: r.replyTo ?? null,
+          reply: r.replyTo ? (replies.get(r.replyTo) ?? null) : null,
+          pinned: r.pinned === 1,
+          reactions: reactions.get(r.id) ?? [],
         })),
       };
     },
   }),
 
   sendMessage: defineAction({
-    description: "Sends a chat message to a room as the current user and persists it for everyone.",
-    request: z.object({ groupId: z.string().min(1), roomId: z.string().min(1), text: z.string().trim().min(1).max(2000) }),
+    description: "Sends a chat message to a room as the current user and persists it for everyone. Accepts text, an image (print), or both.",
+    request: z.object({
+      groupId: z.string().min(1),
+      roomId: z.string().min(1),
+      text: z.string().trim().max(2000).default(""),
+      image: z.string().max(MAX_IMAGE_DATA_URL).nullable().optional(),
+      // Sessão de quem envia: registra o autor da mensagem (Task 5 — só o
+      // autor apaga/edita). Opcional para não quebrar chamadas antigas; sem
+      // token a mensagem fica sem autor e não pode ser apagada/editada.
+      token: z.string().max(200).optional(),
+      // Resposta a outra mensagem da mesma sala (citação).
+      replyTo: z.number().int().positive().optional(),
+    }),
     response: z.object({ message: messageShape }),
     async handler(ctx, args) {
-            const state = await loadState(ctx);
+      const state = await loadState(ctx);
       const group = state.groups.find((g) => g.id === args.groupId);
       if (!group) throw new Error("Grupo não encontrado.");
       const room = group.rooms.find((r) => r.id === args.roomId);
       if (!room) throw new Error("Sala não encontrada.");
+      const image = args.image ?? null;
+      if (image !== null && !validChatImage(image)) {
+        throw new Error("Imagem inválida: envie um print em PNG, JPEG, GIF ou WebP com no máximo 2 MB.");
+      }
+      if (!args.text && !image) {
+        throw new Error("Escreva uma mensagem ou anexe um print.");
+      }
+      let replyTarget: typeof schema.messages.$inferSelect | null = null;
+      if (args.replyTo !== undefined) {
+        const target = await db.select().from(schema.messages).where(eq(schema.messages.id, args.replyTo));
+        const t = target[0];
+        if (!t || t.roomId !== args.roomId) throw new Error("Mensagem respondida não encontrada nesta sala.");
+        replyTarget = t;
+      }
+      const author = args.token ? await userForToken(ctx, args.token) : null;
+      const authorId = author?.id ?? null;
       const self = group.members.find((m) => m.isSelf) ?? group.members[0];
       if (!self) throw new Error("Membro não encontrado.");
       if (room.restricted && room.allowedTagIds.length > 0 && !room.allowedTagIds.some((t) => self.tagIds.includes(t))) {
@@ -722,6 +942,10 @@ export const Actions = {
           pawn: self.pawn,
           magic,
           text: args.text,
+          image,
+          authorId,
+          edited: 0,
+          replyTo: replyTarget?.id ?? null,
           usedPowers: JSON.stringify(usedPowers),
           nickCode,
           createdAt: now,
@@ -729,7 +953,7 @@ export const Actions = {
         .returning({ id: schema.messages.id });
       const row = inserted[0];
       if (!row) throw new Error("Falha ao salvar a mensagem.");
-            return {
+      return {
         message: {
           id: row.id,
           roomId: args.roomId,
@@ -738,12 +962,275 @@ export const Actions = {
           pawn: self.pawn,
           magic,
           text: args.text,
+          image,
+          authorId,
+          edited: false,
+          replyTo: replyTarget?.id ?? null,
+          reply: replyTarget ? { id: replyTarget.id, senderName: replyTarget.senderName, text: replyTarget.text, image: replyTarget.image ?? null } : null,
+          pinned: false,
+          reactions: [],
           usedPowers,
           nickCode,
           time: timeLabel(now),
           createdAt: new Date(now).toISOString(),
         },
       };
+    },
+  }),
+
+  deleteMessage: defineAction({
+    description: "Deletes a room message, author only: the session token must belong to the account that sent the message. The message is removed from the database for everyone.",
+    request: z.object({ token: z.string().min(1).max(200), messageId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+            const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
+      const msg = rows[0];
+      if (!msg) throw new Error("Mensagem não encontrada.");
+      if (msg.authorId === null || msg.authorId !== user.id) {
+        throw new Error("Só quem escreveu a mensagem pode apagá-la.");
+      }
+      await db.delete(schema.messages).where(eq(schema.messages.id, args.messageId));
+      return { ok: true as const };
+    },
+  }),
+
+  editMessage: defineAction({
+    description: "Edits the text of a room message, author only: the session token must belong to the account that sent the message. An attached print is kept; the message is marked as edited and its time becomes the edit time.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      messageId: z.number().int().positive(),
+      text: z.string().trim().min(1, "Escreva o texto da mensagem.").max(2000),
+    }),
+    response: z.object({ message: messageShape }),
+    async handler(ctx, args): Promise<{ message: z.infer<typeof messageShape> }> {
+            const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
+      const msg = rows[0];
+      if (!msg) throw new Error("Mensagem não encontrada.");
+      if (msg.authorId === null || msg.authorId !== user.id) {
+        throw new Error("Só quem escreveu a mensagem pode editá-la.");
+      }
+      const now = Date.now();
+      await db
+        .update(schema.messages)
+        .set({ text: args.text, edited: 1, createdAt: now })
+        .where(eq(schema.messages.id, args.messageId));
+      const updated = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
+      const row = updated[0];
+      if (!row) throw new Error("Mensagem não encontrada.");
+      const reactionMap = await reactionsFor("room", [row.id], user.id);
+      const replyMap = row.replyTo ? await roomReplyPreviews([row.replyTo]) : new Map<number, ReplyPreview>();
+      return {
+        message: {
+          ...roomMessageFields(row),
+          edited: true,
+          replyTo: row.replyTo ?? null,
+          reply: row.replyTo ? (replyMap.get(row.replyTo) ?? null) : null,
+          pinned: row.pinned === 1,
+          reactions: reactionMap.get(row.id) ?? [],
+          time: timeLabel(now),
+          createdAt: new Date(now).toISOString(),
+        },
+      };
+    },
+  }),
+
+  toggleReaction: defineAction({
+    description: "Toggles an emoji reaction on a room or PV message: any signed-in member can react; clicking again removes your own reaction.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      kind: z.enum(["room", "pv"]),
+      messageId: z.number().int().positive(),
+      emoji: z.string().min(1).max(8),
+    }),
+    response: z.object({ ok: z.literal(true), reacted: z.boolean(), reactions: z.array(reactionShape) }),
+    async handler(ctx, args): Promise<{ ok: true; reacted: boolean; reactions: ReactionGroup[] }> {
+      const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      if (!(REACTION_EMOJIS as readonly string[]).includes(args.emoji)) throw new Error("Emoji de reação inválido.");
+      const table = args.kind === "room" ? schema.messages : schema.pvMessages;
+      const target = await db.select().from(table).where(eq(table.id, args.messageId));
+      if (!target[0]) throw new Error("Mensagem não encontrada.");
+      const key = and(
+        eq(schema.messageReactions.messageId, args.messageId),
+        eq(schema.messageReactions.kind, args.kind),
+        eq(schema.messageReactions.emoji, args.emoji),
+        eq(schema.messageReactions.userId, user.id),
+      );
+      const existing = await db.select().from(schema.messageReactions).where(key);
+      let reacted: boolean;
+      if (existing[0]) {
+        await db.delete(schema.messageReactions).where(key);
+        reacted = false;
+      } else {
+        await db.insert(schema.messageReactions).values({
+          messageId: args.messageId,
+          kind: args.kind,
+          emoji: args.emoji,
+          userId: user.id,
+          userName: user.displayName,
+          createdAt: Date.now(),
+        });
+        reacted = true;
+      }
+      const map = await reactionsFor(args.kind, [args.messageId], user.id);
+      return { ok: true as const, reacted, reactions: map.get(args.messageId) ?? [] };
+    },
+  }),
+
+  togglePin: defineAction({
+    description: "Pins or unpins a room message. The author or any signed-in member can pin: the schema has no group-owner id, so owner-only pinning is not enforceable yet.",
+    request: z.object({ token: z.string().min(1).max(200), messageId: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true), pinned: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; pinned: boolean }> {
+      const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
+      const msg = rows[0];
+      if (!msg) throw new Error("Mensagem não encontrada.");
+      const pinned = msg.pinned !== 1;
+      await db.update(schema.messages).set({ pinned: pinned ? 1 : 0 }).where(eq(schema.messages.id, args.messageId));
+      return { ok: true as const, pinned };
+    },
+  }),
+
+  listPinned: defineAction({
+    description: "Lists the pinned messages of a room, newest first.",
+    request: z.object({ roomId: z.string().min(1), token: z.string().max(200).optional() }),
+    response: z.object({ messages: z.array(messageShape) }),
+    async handler(ctx, args) {
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+      const rows = await db
+        .select()
+        .from(schema.messages)
+        .where(and(eq(schema.messages.roomId, args.roomId), eq(schema.messages.pinned, 1)))
+        .orderBy(desc(schema.messages.id));
+      const ids = rows.map((r) => r.id);
+      const reactions = await reactionsFor("room", ids, me?.id ?? null);
+      const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
+      const replies = await roomReplyPreviews(replyIds);
+      return {
+        messages: rows.map((r) => ({
+          ...roomMessageFields(r),
+          replyTo: r.replyTo ?? null,
+          reply: r.replyTo ? (replies.get(r.replyTo) ?? null) : null,
+          pinned: true,
+          reactions: reactions.get(r.id) ?? [],
+        })),
+      };
+    },
+  }),
+
+  setTyping: defineAction({
+    description: "Typing heartbeat: marks that the signed-in user is typing in this room. The mark expires on its own after ~6 s without a new heartbeat.",
+    request: z.object({ token: z.string().min(1).max(200), roomId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      const now = Date.now();
+      await db.delete(schema.typingIndicators).where(lt(schema.typingIndicators.updatedAt, now - TYPING_TTL_MS));
+      await db
+        .insert(schema.typingIndicators)
+        .values({ roomId: args.roomId, userId: user.id, displayName: user.displayName, updatedAt: now })
+        .onConflictDoUpdate({
+          target: [schema.typingIndicators.roomId, schema.typingIndicators.userId],
+          set: { displayName: user.displayName, updatedAt: now },
+        });
+      return { ok: true as const };
+    },
+  }),
+
+  listTyping: defineAction({
+    description: "Lists who is typing in a room right now (marks older than ~6 s are gone).",
+    request: z.object({ roomId: z.string().min(1), token: z.string().max(200).optional() }),
+    response: z.object({ typing: z.array(z.object({ displayName: z.string() })) }),
+    async handler(ctx, args) {
+      const now = Date.now();
+      await db.delete(schema.typingIndicators).where(lt(schema.typingIndicators.updatedAt, now - TYPING_TTL_MS));
+      const rows = await db.select().from(schema.typingIndicators).where(eq(schema.typingIndicators.roomId, args.roomId));
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+      return { typing: rows.filter((r) => r.userId !== me?.id).map((r) => ({ displayName: r.displayName })) };
+    },
+  }),
+
+  searchMessages: defineAction({
+    description: "Searches room messages by word, newest first (max 50).",
+    request: z.object({ roomId: z.string().min(1), query: z.string().trim().min(1).max(100) }),
+    response: z.object({
+      messages: z.array(
+        z.object({ id: z.number(), senderName: z.string(), text: z.string(), image: z.string().nullable(), time: z.string(), createdAt: z.string() }),
+      ),
+    }),
+    async handler(ctx, args) {
+      // % e _ são curingas do LIKE: removidos da busca em vez de escapados.
+      const q = args.query.replace(/[%_]/g, "").trim();
+      if (!q) throw new Error("Digite uma palavra para buscar.");
+      const rows = await db
+        .select()
+        .from(schema.messages)
+        .where(and(eq(schema.messages.roomId, args.roomId), like(schema.messages.text, `%${q}%`)))
+        .orderBy(desc(schema.messages.id))
+        .limit(50);
+      return {
+        messages: rows.map((r) => ({
+          id: r.id,
+          senderName: r.senderName,
+          text: r.text,
+          image: r.image ?? null,
+          time: timeLabel(r.createdAt),
+          createdAt: new Date(r.createdAt).toISOString(),
+        })),
+      };
+    },
+  }),
+
+  linkPreview: defineAction({
+    description: "Fetches a link's page title (and og:image when present) for the chat link card. Returns only the domain + URL when the page cannot be read — never invents a title.",
+    request: z.object({ url: z.string().trim().min(1).max(2000).url() }),
+    response: z.object({ url: z.string(), domain: z.string(), title: z.string().nullable(), image: z.string().nullable() }),
+    async handler(ctx, args) {
+      void ctx;
+      const u = new URL(args.url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("Só links http(s) têm pré-visualização.");
+      const host = u.hostname.toLowerCase();
+      if (
+        host === "localhost" ||
+        host.endsWith(".local") ||
+        host === "0.0.0.0" ||
+        host === "::1" ||
+        /^127\./.test(host) ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        throw new Error("Link interno não tem pré-visualização.");
+      }
+      const domain = u.hostname;
+      try {
+        const res = await fetch(args.url, {
+          signal: AbortSignal.timeout(5000),
+          headers: { "user-agent": "FinFo-link-preview/1.0", accept: "text/html,*/*" },
+          redirect: "follow",
+        });
+        if (!res.ok) return { url: args.url, domain, title: null, image: null };
+        const len = Number(res.headers.get("content-length") ?? "0");
+        if (len > 512_000) return { url: args.url, domain, title: null, image: null };
+        const html = await res.text();
+        const head = html.slice(0, 200_000);
+        const titleMatch = /<title[^>]*>([^<]{1,200})<\/title>/i.exec(head);
+        const ogMatch =
+          /<meta[^>]+property=["']og:image["'][^>]*content=["']([^"']{1,2000})["']/i.exec(head) ??
+          /<meta[^>]+content=["']([^"']{1,2000})["'][^>]*property=["']og:image["']/i.exec(head);
+        const title = titleMatch ? decodeHtmlEntities((titleMatch[1] ?? "").trim()) : null;
+        const image = ogMatch ? (ogMatch[1] ?? "").trim() : null;
+        return { url: args.url, domain, title, image: image && /^https?:\/\//.test(image) ? image : null };
+      } catch {
+        return { url: args.url, domain, title: null, image: null };
+      }
     },
   }),
 
@@ -1165,46 +1652,352 @@ export const Actions = {
   }),
 
   listPv: defineAction({
-    description: "Lists the private chat history with one member.",
-    request: z.object({ peerId: z.string().min(1) }),
-    response: z.object({
-      messages: z.array(
-        z.object({ id: z.number(), fromSelf: z.boolean(), text: z.string(), usedPowers: z.array(z.string()), time: z.string() }),
-      ),
-    }),
+    description: "Lists the private chat history with one member (prints, edits, replies and reactions included). With a session token, fromSelf is computed from the message author, so two accounts on the same server see the thread correctly.",
+    request: z.object({ peerId: z.string().min(1), token: z.string().max(200).optional() }),
+    response: z.object({ messages: z.array(pvMessageShape) }),
     async handler(ctx, args) {
-            const rows = await db
+      const me = args.token ? await userForToken(ctx, args.token) : null;
+      const rows = await db
         .select()
         .from(schema.pvMessages)
         .where(eq(schema.pvMessages.peerId, args.peerId))
         .orderBy(asc(schema.pvMessages.id));
+      const ids = rows.map((r) => r.id);
+      const reactions = await reactionsFor("pv", ids, me?.id ?? null);
+      const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
+      const replies = await pvReplyPreviews(args.peerId, replyIds);
       return {
         messages: rows.map((r) => ({
           id: r.id,
-          fromSelf: r.fromSelf === 1,
+          fromSelf: r.authorId ? r.authorId === me?.id : r.fromSelf === 1,
           text: r.text,
+          image: r.image ?? null,
+          authorId: r.authorId ?? null,
+          edited: r.edited === 1,
+          replyTo: r.replyTo ?? null,
+          reply: r.replyTo ? (replies.get(r.replyTo) ?? null) : null,
+          reactions: reactions.get(r.id) ?? [],
           usedPowers: parseUsedPowers(r.usedPowers),
           time: timeLabel(r.createdAt),
+          createdAt: new Date(r.createdAt).toISOString(),
         })),
       };
     },
   }),
 
   sendPv: defineAction({
-    description: "Sends a private message to a member and persists the thread; power codes in the text take effect only for powers the sender owns.",
-    request: z.object({ peerId: z.string().min(1), text: z.string().trim().min(1).max(2000) }),
+    description: "Sends a private message to a member and persists the thread; power codes in the text take effect only for powers the sender owns. Accepts text, a print, or both, plus an optional reply.",
+    request: z.object({
+      peerId: z.string().min(1),
+      text: z.string().trim().max(2000).default(""),
+      image: z.string().max(MAX_IMAGE_DATA_URL).nullable().optional(),
+      replyTo: z.number().int().positive().optional(),
+      token: z.string().max(200).optional(),
+    }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
-            const ownedRows = await db.select().from(schema.ownedMagics);
+      const image = args.image ?? null;
+      if (image !== null && !validChatImage(image)) {
+        throw new Error("Imagem inválida: envie um print em PNG, JPEG, GIF ou WebP com no máximo 2 MB.");
+      }
+      if (!args.text && !image) throw new Error("Escreva uma mensagem ou anexe um print.");
+      let replyTo: number | null = null;
+      if (args.replyTo !== undefined) {
+        const target = await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, args.replyTo));
+        const t = target[0];
+        if (!t || t.peerId !== args.peerId) throw new Error("Mensagem respondida não encontrada nesta conversa.");
+        replyTo = t.id;
+      }
+      const author = args.token ? await userForToken(ctx, args.token) : null;
+      const ownedRows = await db.select().from(schema.ownedMagics);
       const usedPowers = resolveUsedPowers(args.text, new Set(ownedRows.map((o) => o.magicId)));
       await db.insert(schema.pvMessages).values({
         peerId: args.peerId,
         fromSelf: 1,
         text: args.text,
+        image,
+        authorId: author?.id ?? null,
+        edited: 0,
+        replyTo,
         usedPowers: JSON.stringify(usedPowers),
         createdAt: Date.now(),
       });
-            return { ok: true as const };
+      return { ok: true as const };
+    },
+  }),
+
+  deletePvMessage: defineAction({
+    description: "Deletes a private message, author only (same rule as room chat).",
+    request: z.object({ token: z.string().min(1).max(200), messageId: z.number().int().positive() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, args.messageId));
+      const msg = rows[0];
+      if (!msg) throw new Error("Mensagem não encontrada.");
+      if (msg.authorId === null || msg.authorId !== user.id) {
+        throw new Error("Só quem escreveu a mensagem pode apagá-la.");
+      }
+      await db.delete(schema.pvMessages).where(eq(schema.pvMessages.id, args.messageId));
+      return { ok: true as const };
+    },
+  }),
+
+  editPvMessage: defineAction({
+    description: "Edits the text of a private message, author only; an attached print is kept and the message is marked as edited.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      messageId: z.number().int().positive(),
+      text: z.string().trim().min(1, "Escreva o texto da mensagem.").max(2000),
+    }),
+    response: z.object({ message: pvMessageShape }),
+    async handler(ctx, args): Promise<{ message: z.infer<typeof pvMessageShape> }> {
+      const user = await userForToken(ctx, args.token);
+      if (!user) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, args.messageId));
+      const msg = rows[0];
+      if (!msg) throw new Error("Mensagem não encontrada.");
+      if (msg.authorId === null || msg.authorId !== user.id) {
+        throw new Error("Só quem escreveu a mensagem pode editá-la.");
+      }
+      const now = Date.now();
+      await db
+        .update(schema.pvMessages)
+        .set({ text: args.text, edited: 1, createdAt: now })
+        .where(eq(schema.pvMessages.id, args.messageId));
+      const updated = await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, args.messageId));
+      const row = updated[0];
+      if (!row) throw new Error("Mensagem não encontrada.");
+      const reactions = await reactionsFor("pv", [row.id], user.id);
+      const replies = row.replyTo ? await pvReplyPreviews(row.peerId, [row.replyTo]) : new Map<number, ReplyPreview>();
+      return {
+        message: {
+          id: row.id,
+          fromSelf: true,
+          text: row.text,
+          image: row.image ?? null,
+          authorId: row.authorId ?? null,
+          edited: true,
+          replyTo: row.replyTo ?? null,
+          reply: row.replyTo ? (replies.get(row.replyTo) ?? null) : null,
+          reactions: reactions.get(row.id) ?? [],
+          usedPowers: parseUsedPowers(row.usedPowers),
+          time: timeLabel(now),
+          createdAt: new Date(now).toISOString(),
+        },
+      };
+    },
+  }),
+
+  listPvThreads: defineAction({
+    description: "Lists recent private conversations (one per peer): peer name, last message, last message id and time, newest first.",
+    request: z.object({}),
+    response: z.object({
+      threads: z.array(
+        z.object({ peerId: z.string(), peerName: z.string(), lastText: z.string(), lastId: z.number(), lastAt: z.string(), count: z.number() }),
+      ),
+    }),
+    async handler(ctx) {
+      void ctx;
+      const [rows, memberRows, userRows] = await Promise.all([
+        db.select().from(schema.pvMessages).orderBy(asc(schema.pvMessages.id)),
+        db.select().from(schema.members),
+        db.select().from(schema.users),
+      ]);
+      const nameById = new Map<string, string>();
+      for (const m of memberRows) if (!nameById.has(m.id)) nameById.set(m.id, m.name);
+      // Conversas com amigos usam o id da conta como peerId.
+      for (const u of userRows) if (!nameById.has(u.id)) nameById.set(u.id, u.displayName);
+      const byPeer = new Map<string, typeof rows>();
+      for (const r of rows) {
+        const list = byPeer.get(r.peerId) ?? [];
+        list.push(r);
+        byPeer.set(r.peerId, list);
+      }
+      const threads = [...byPeer.entries()].map(([peerId, list]) => {
+        const last = list[list.length - 1];
+        if (!last) {
+          return { peerId, peerName: nameById.get(peerId) ?? peerId, lastText: "", lastId: 0, lastAt: new Date(0).toISOString(), count: 0 };
+        }
+        return {
+          peerId,
+          peerName: nameById.get(peerId) ?? peerId,
+          lastText: last.text.slice(0, 120) || (last.image ? "📷 Print" : ""),
+          lastId: last.id,
+          lastAt: new Date(last.createdAt).toISOString(),
+          count: list.length,
+        };
+      });
+      threads.sort((a, b) => b.lastId - a.lastId);
+      return { threads };
+    },
+  }),
+
+  // -------------------------------------------------------------------------
+  // Amigos (Task 10): pedidos, aceitar/recusar, remover, online
+  // -------------------------------------------------------------------------
+  sendFriendRequest: defineAction({
+    description: "Sends a friend request by username. Rejects adding yourself, unknown users and duplicated requests.",
+    request: z.object({ token: z.string().min(1).max(200), username: z.string().trim().min(1).max(20) }),
+    response: z.object({ ok: z.literal(true), toDisplayName: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; toDisplayName: string }> {
+      const me = await userForToken(ctx, args.token);
+      if (!me) throw new Error("Sessão expirada. Faça login de novo.");
+      const target = (await db.select().from(schema.users)).find((u) => u.username === args.username.toLowerCase());
+      if (!target) throw new Error("Usuário não encontrado. Confira o nome de usuário.");
+      if (target.id === me.id) throw new Error("Você não pode adicionar a si mesmo como amigo.");
+      const existing = await db.select().from(schema.friendships).where(
+        or(
+          and(eq(schema.friendships.requesterId, me.id), eq(schema.friendships.addresseeId, target.id)),
+          and(eq(schema.friendships.requesterId, target.id), eq(schema.friendships.addresseeId, me.id)),
+        ),
+      );
+      const row = existing[0];
+      if (row?.status === "accepted") throw new Error("Vocês já são amigos.");
+      if (row) throw new Error("Já existe um pedido de amizade entre vocês.");
+      await db.insert(schema.friendships).values({ requesterId: me.id, addresseeId: target.id, status: "pending", createdAt: Date.now() });
+      return { ok: true as const, toDisplayName: target.displayName };
+    },
+  }),
+
+  listFriends: defineAction({
+    description: "Lists accepted friends with online status (active session) and whether they are in voice right now.",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: z.object({
+      friends: z.array(
+        z.object({ userId: z.string(), displayName: z.string(), username: z.string(), online: z.boolean(), inVoice: z.boolean() }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const me = await userForToken(ctx, args.token);
+      if (!me) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db.select().from(schema.friendships).where(
+        or(
+          and(eq(schema.friendships.requesterId, me.id), eq(schema.friendships.status, "accepted")),
+          and(eq(schema.friendships.addresseeId, me.id), eq(schema.friendships.status, "accepted")),
+        ),
+      );
+      const users = await db.select().from(schema.users);
+      const byId = new Map(users.map((u) => [u.id, u]));
+      const now = Date.now();
+      const sessions = await db.select().from(schema.sessions);
+      const onlineIds = new Set(sessions.filter((x) => x.expiresAt > now).map((x) => x.userId));
+      const cutoff = now - VOICE_STALE_MS;
+      const voiceRows = await db.select().from(schema.voiceParticipants);
+      const inVoiceNames = new Set(
+        voiceRows.filter((x) => x.lastSeen >= cutoff).map((x) => x.displayName),
+      );
+      const friends = rows
+        .map((r) => byId.get(r.requesterId === me.id ? r.addresseeId : r.requesterId))
+        .filter((u): u is typeof users[number] => Boolean(u))
+        .map((u) => ({
+          userId: u.id,
+          displayName: u.displayName,
+          username: u.username,
+          online: onlineIds.has(u.id),
+          inVoice: inVoiceNames.has(u.displayName),
+        }));
+      friends.sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName, "pt-BR"));
+      return { friends };
+    },
+  }),
+
+  listFriendRequests: defineAction({
+    description: "Lists incoming and outgoing pending friend requests.",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: z.object({
+      incoming: z.array(z.object({ fromUserId: z.string(), fromDisplayName: z.string(), fromUsername: z.string(), createdAt: z.string() })),
+      outgoing: z.array(z.object({ toUserId: z.string(), toDisplayName: z.string(), toUsername: z.string(), createdAt: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const me = await userForToken(ctx, args.token);
+      if (!me) throw new Error("Sessão expirada. Faça login de novo.");
+      const users = await db.select().from(schema.users);
+      const byId = new Map(users.map((u) => [u.id, u]));
+      const rows = await db.select().from(schema.friendships).where(eq(schema.friendships.status, "pending"));
+      const incoming = rows
+        .filter((r) => r.addresseeId === me.id)
+        .map((r) => byId.get(r.requesterId))
+        .filter((u): u is typeof users[number] => Boolean(u))
+        .map((u) => ({ fromUserId: u.id, fromDisplayName: u.displayName, fromUsername: u.username, createdAt: "" }));
+      const outgoing = rows
+        .filter((r) => r.requesterId === me.id)
+        .map((r) => byId.get(r.addresseeId))
+        .filter((u): u is typeof users[number] => Boolean(u))
+        .map((u) => ({ toUserId: u.id, toDisplayName: u.displayName, toUsername: u.username, createdAt: "" }));
+      // createdAt real do pedido:
+      const createdByPair = new Map(rows.map((r) => [`${r.requesterId}:${r.addresseeId}`, r.createdAt]));
+      for (const x of incoming) {
+        const when = createdByPair.get(`${x.fromUserId}:${me.id}`);
+        x.createdAt = when ? new Date(when).toISOString() : "";
+      }
+      for (const x of outgoing) {
+        const when = createdByPair.get(`${me.id}:${x.toUserId}`);
+        x.createdAt = when ? new Date(when).toISOString() : "";
+      }
+      return { incoming, outgoing };
+    },
+  }),
+
+  respondFriendRequest: defineAction({
+    description: "Accepts or declines an incoming friend request.",
+    request: z.object({ token: z.string().min(1).max(200), fromUserId: z.string().min(1), accept: z.boolean() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await userForToken(ctx, args.token);
+      if (!me) throw new Error("Sessão expirada. Faça login de novo.");
+      const rows = await db
+        .select()
+        .from(schema.friendships)
+        .where(
+          and(
+            eq(schema.friendships.requesterId, args.fromUserId),
+            eq(schema.friendships.addresseeId, me.id),
+            eq(schema.friendships.status, "pending"),
+          ),
+        );
+      if (!rows[0]) throw new Error("Pedido de amizade não encontrado.");
+      if (args.accept) {
+        await db
+          .update(schema.friendships)
+          .set({ status: "accepted" })
+          .where(
+            and(eq(schema.friendships.requesterId, args.fromUserId), eq(schema.friendships.addresseeId, me.id)),
+          );
+      } else {
+        await db
+          .delete(schema.friendships)
+          .where(
+            and(eq(schema.friendships.requesterId, args.fromUserId), eq(schema.friendships.addresseeId, me.id)),
+          );
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  removeFriend: defineAction({
+    description: "Removes an accepted friend.",
+    request: z.object({ token: z.string().min(1).max(200), friendUserId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await userForToken(ctx, args.token);
+      if (!me) throw new Error("Sessão expirada. Faça login de novo.");
+      await db.delete(schema.friendships).where(
+        or(
+          and(
+            eq(schema.friendships.requesterId, me.id),
+            eq(schema.friendships.addresseeId, args.friendUserId),
+            eq(schema.friendships.status, "accepted"),
+          ),
+          and(
+            eq(schema.friendships.requesterId, args.friendUserId),
+            eq(schema.friendships.addresseeId, me.id),
+            eq(schema.friendships.status, "accepted"),
+          ),
+        ),
+      );
+      return { ok: true as const };
     },
   }),
 
