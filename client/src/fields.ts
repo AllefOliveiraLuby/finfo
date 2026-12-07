@@ -22,6 +22,9 @@ export const FIELDS = {
     statusText: { name: "statusText", maxLength: 110 },
     avatarUrl: { name: "avatarUrl", type: "url", maxLength: 450000 },
   },
+  setAvatar: {
+    avatarUrl: { name: "avatarUrl", type: "url", maxLength: 450000 },
+  },
   createGroup: { name: { name: "name", minLength: 1, maxLength: 60, required: true } },
   joinByInvite: { code: { name: "code", minLength: 1, maxLength: 40, required: true } },
   saveRoom: { name: { name: "name", minLength: 1, maxLength: 60, required: true } },

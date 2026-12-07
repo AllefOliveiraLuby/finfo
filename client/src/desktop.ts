@@ -57,6 +57,16 @@ export type FinfoDesktopApi = {
   quitAndInstall: () => Promise<boolean>;
   /** Registra cb para os eventos do atualizador; retorna unsubscribe. */
   onUpdateEvent: (cb: (event: UpdateEvent) => void) => () => void;
+  /**
+   * Lê do sistema operacional se o app abre junto com o Windows
+   * (app.getLoginItemSettings). `enabled` é o valor real do SO.
+   */
+  getAutoStart: () => Promise<AutoStartResult>;
+  /**
+   * Liga/desliga abrir junto com o Windows. Devolve o valor real
+   * aplicado pelo SO (`ok: false` se não aplicou).
+   */
+  setAutoStart: (enabled: boolean) => Promise<AutoStartResult>;
 };
 
 /** Token (ou erro) do login Google que voltou pelo deep link finfo://auth. */
@@ -77,6 +87,13 @@ export type UpdateEvent =
   | { type: "progress"; percent: number; transferred: number; total: number }
   | { type: "downloaded"; version: string | null }
   | { type: "error"; message: string };
+
+/** Resposta dos IPCs de auto-start: ok quando o SO aplicou o valor pedido. */
+export type AutoStartResult = {
+  ok: boolean;
+  /** Valor real aplicado no sistema operacional. */
+  enabled: boolean;
+};
 
 /** Resposta dos IPCs de atualização: ok quando a ação foi disparada. */
 export type UpdateActionResult = {
@@ -193,5 +210,35 @@ export function onUpdateEvent(cb: (event: UpdateEvent) => void): () => void {
     return window.finfo?.onUpdateEvent?.(cb) ?? (() => {});
   } catch {
     return () => {};
+  }
+}
+
+/**
+ * Lê do sistema operacional se o app abre junto com o Windows. No web,
+ * { ok: false, enabled: false }.
+ */
+export async function getAutoStart(): Promise<AutoStartResult> {
+  try {
+    const res = await window.finfo?.getAutoStart?.();
+    return res && typeof res === "object" && typeof res.enabled === "boolean"
+      ? res
+      : { ok: false, enabled: false };
+  } catch {
+    return { ok: false, enabled: false };
+  }
+}
+
+/**
+ * Liga/desliga abrir junto com o Windows; devolve o valor real aplicado
+ * pelo SO. No web, { ok: false, enabled: false }.
+ */
+export async function setAutoStart(enabled: boolean): Promise<AutoStartResult> {
+  try {
+    const res = await window.finfo?.setAutoStart?.(enabled);
+    return res && typeof res === "object" && typeof res.enabled === "boolean"
+      ? res
+      : { ok: false, enabled: false };
+  } catch {
+    return { ok: false, enabled: false };
   }
 }

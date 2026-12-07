@@ -9,3 +9,9 @@ declare module "*.wav" {
   const url: string;
   export default url;
 }
+// Avatares padrão (client/src/avatars/*.svg): importados pelo cliente,
+// viram assets do build e são resolvidos por resolveAvatarUrl.
+declare module "*.svg" {
+  const url: string;
+  export default url;
+}
