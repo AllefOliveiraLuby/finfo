@@ -50,7 +50,7 @@ um repo privado não são baixáveis anonimamente — o updater do app
 instalado não conseguiria baixar a atualização sem um token. Opções: (a)
 deixar só as Releases públicas (o código continua privado — não é o mesmo
 que deixar o repo público); (b) não usar o updater por enquanto e avisar
-os usuários para baixar o novo `.exe` manualmente. Decisão do Allef.
+os usuários para baixar o novo `.exe` manualmente. Decisão pendente.
 
 ## Assinatura do instalador (SmartScreen)
 
@@ -61,7 +61,7 @@ mesmo assim". Para sumir com esse aviso é preciso um **certificado de
 assinatura de código** (pago, ~US$ 200–400/ano, ex.: SSL.com, DigiCert) e
 assinar o instalador no workflow (secrets `WINDOWS_CERTIFICATE` /
 `WINDOWS_CERTIFICATE_PASSWORD`). Sem ele, o app funciona — só o aviso
-aparece. Pendente: comprar o certificado (decisão do Allef).
+aparece. Pendente: comprar o certificado (decisão pendente).
 
 ## O que NÃO foi feito aqui
 
