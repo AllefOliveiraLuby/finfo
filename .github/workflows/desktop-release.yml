@@ -54,3 +54,11 @@ jobs:
             desktop/src-tauri/target/release/bundle/nsis/*.nsis.zip
             desktop/src-tauri/target/release/bundle/updater/*.json
             desktop/src-tauri/target/release/bundle/updater/*.sig
+
+      - name: Guardar o instalador (.exe) como artefato
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: finfo-windows-installer
+          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: warn
