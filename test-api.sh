@@ -272,6 +272,64 @@ expect_eq "remover amigo ok" "['data']['ok']" "True"
 act x listFriends "{\"token\":\"$TOKEN\"}"
 expect_eq "amigos: lista vazia após remover" "['data']['friends'].__len__()" "0"
 
+# 21. identidade por usuário: dois usuários, dois nomes (fix "nomes iguais")
+# A reloga: o login reivindica a linha legada "me" do grupo para A.
+act x loginAccount '{"identifier":"usuario_teste","password":"nova456"}'
+TOKEN_A=$(has "['data']['token']")
+[ -n "$TOKEN_A" ] && [ "$TOKEN_A" != "None" ] && ok "A reloga (login reivindica linha legada)" || bad "A reloga" "$OUT"
+# B entra no grupo pelo convite
+act x joinByInvite "{\"code\":\"$CODE\",\"token\":\"$TOKEN_B\"}"
+expect_eq "B entra no grupo pelo convite" "['data']['groupId']" "$GID"
+# getState como A: 2 membros, nomes distintos, isSelf só na linha de A
+act x getState "{\"token\":\"$TOKEN_A\"}"
+expect_eq "getState (A): 2 membros" "['data']['groups'][0]['members'].__len__()" "2"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+names=sorted(m['name'] for m in ms)
+assert names==['Segundo Usuário','Usuário Novo (Fundador)'], names
+selves=[m['name'] for m in ms if m['isSelf']]
+assert selves==['Usuário Novo (Fundador)'], selves
+" <<<"$OUT" && ok "getState (A): nomes distintos, isSelf só em A" || bad "getState (A) membros" "$OUT"
+# getState como B: isSelf invertido (só a linha de B)
+act x getState "{\"token\":\"$TOKEN_B\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+selves=[m['name'] for m in ms if m['isSelf']]
+assert selves==['Segundo Usuário'], selves
+" <<<"$OUT" && ok "getState (B): isSelf só em B" || bad "getState (B) isSelf" "$OUT"
+# A e B enviam mensagens: cada uma mostra o próprio remetente
+act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"Mensagem da A\",\"token\":\"$TOKEN_A\"}"
+MIDA=$(has "['data']['message']['id']")
+expect_eq "msg A: remetente A" "['data']['message']['senderName']" "Usuário Novo (Fundador)"
+SID_A=$(has "['data']['message']['senderId']")
+act x sendMessage "{\"groupId\":\"$GID\",\"roomId\":\"$RID\",\"text\":\"Mensagem da B\",\"token\":\"$TOKEN_B\"}"
+MIDB=$(has "['data']['message']['id']")
+expect_eq "msg B: remetente B" "['data']['message']['senderName']" "Segundo Usuário"
+SID_B=$(has "['data']['message']['senderId']")
+[ "$SID_A" != "$SID_B" ] && ok "msg A e B: senderId distintos ($SID_A / $SID_B)" || bad "senderId iguais" "$SID_A $SID_B"
+# A renomeia: B não muda (nem a linha de membro, nem a mensagem)
+act x updateDisplayName "{\"token\":\"$TOKEN_A\",\"displayName\":\"Usuário Renomeado\"}"
+expect_eq "A renomeia" "['data']['account']['displayName']" "Usuário Renomeado"
+act x getState "{\"token\":\"$TOKEN_B\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['groups'][0]['members']
+names=sorted(m['name'] for m in ms)
+assert names==['Segundo Usuário','Usuário Renomeado (Fundador)'], names
+" <<<"$OUT" && ok "renomear A não renomeia B (membros)" || bad "renomear A afetou B" "$OUT"
+act x listMessages "{\"roomId\":\"$RID\",\"limit\":200}"
+python3 -c "
+import sys,json
+ms={m['id']: m['senderName'] for m in json.load(sys.stdin)['data']['messages']}
+assert ms[$MIDA]=='Usuário Renomeado (Fundador)', ms
+assert ms[$MIDB]=='Segundo Usuário', ms
+" <<<"$OUT" && ok "renomear A: msg A muda, msg B fica" || bad "renomear A nas mensagens" "$OUT"
+# getState sem token continua funcionando (fallback do isSelf gravado)
+act x getState '{}'
+expect_eq "getState sem token: 2 membros" "['data']['groups'][0]['members'].__len__()" "2"
+
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
 import sqlite3
