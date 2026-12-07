@@ -27,8 +27,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "./db";
 import * as schema from "./schema";
-
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+import { startAuthSession } from "./actions";
 
 export function isGoogleConfigured(): boolean {
   return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
@@ -208,9 +207,10 @@ export async function exchangeCodeForSession(
     await db.insert(schema.users).values(user);
   }
 
-  const token = randomHex(32);
-  await db
-    .insert(schema.sessions)
-    .values({ token, userId: user.id, createdAt: now, expiresAt: now + SESSION_TTL_MS });
+  // Login Google passa pelo MESMO caminho do login por senha
+  // (startAuthSession): a conta garante a SUA linha de membro em cada
+  // grupo — um login com Gmail nunca renomeia a linha de outra conta,
+  // e dois Gmails diferentes ganham duas linhas (e dois nomes) distintos.
+  const { token } = await startAuthSession(user);
   return token;
 }
