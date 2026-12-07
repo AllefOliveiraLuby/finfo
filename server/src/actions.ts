@@ -31,6 +31,14 @@ import {
   syncIdentityGroups,
 } from "./dev-gateway";
 import { getPresence, parsePresenceInput, setPresence, type Presence } from "./dev-presence";
+import {
+  DPO_EMAIL,
+  DPO_NAME,
+  LGPD_POLICY_VERSION,
+  lgpdConsentInfo,
+  needsLgpdConsent,
+  validateLgpdConsent,
+} from "./lgpd";
 
 // ---------------------------------------------------------------------------
 // Powers catalog (xat powers validated on the official xat wiki + the
@@ -349,6 +357,27 @@ const stateResponse = z.object({
   // o estado está entre as 100 primeiras criadas (flag users.powers_free).
   // O cliente mostra "Liberado — primeiros 100" na loja e no perfil.
   powersFree: z.boolean(),
+  // LGPD: true quando a conta logada ainda não registrou data de
+  // nascimento + aceite da política/termos — o cliente bloqueia a
+  // entrada no app e mostra a tela de aceite (primeiro login via Google
+  // e contas legadas). Sem sessão, sempre false.
+  needsLgpdConsent: z.boolean(),
+  // LGPD: versão vigente da política, encarregado (DPO) e o registro de
+  // consentimento da conta (null quando ainda não aceitou nada). A
+  // versão vem do servidor (server/src/lgpd.ts) — o cliente nunca
+  // decide sozinho qual versão registrar.
+  lgpd: z.object({
+    policyVersion: z.string(),
+    dpoName: z.string(),
+    dpoEmail: z.string(),
+    consent: z
+      .object({
+        privacyAt: z.string().nullable(),
+        termsAt: z.string().nullable(),
+        version: z.string().nullable(),
+      })
+      .nullable(),
+  }),
 });
 type StateResponse = z.infer<typeof stateResponse>;
 
@@ -758,6 +787,12 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   const ownedIds = currentUserId ? [...(await effectiveOwnedMagics(currentUserId))] : [];
   const ownedSet = new Set(ownedIds);
   const powersFree = await userHasPowersFree(currentUserId);
+  // LGPD: a linha da conta logada decide o gate de consentimento e o
+  // registro exibido em Configurações → Privacidade. Sem sessão, não há
+  // conta — o gate fica desligado e o consentimento é null.
+  const lgpdUser = currentUserId
+    ? ((await db.select().from(schema.users).where(eq(schema.users.id, currentUserId)))[0] ?? null)
+    : null;
   const collections = COLLECTIONS.map((c) => {
     const ownedCount = c.requiredIds.filter((id) => ownedSet.has(id)).length;
     return {
@@ -773,7 +808,20 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     };
   });
 
-  return { profile, groups, ownedMagics: ownedIds, collections, powersFree };
+  return {
+    profile,
+    groups,
+    ownedMagics: ownedIds,
+    collections,
+    powersFree,
+    needsLgpdConsent: needsLgpdConsent(lgpdUser),
+    lgpd: {
+      policyVersion: LGPD_POLICY_VERSION,
+      dpoName: DPO_NAME,
+      dpoEmail: DPO_EMAIL,
+      consent: lgpdConsentInfo(lgpdUser),
+    },
+  };
 }
 
 async function getProfileRow(ctx: Ctx) {
@@ -1166,7 +1214,7 @@ export const Actions = {
   // Accounts: cadastro e login (usuário e senha, ou conta Google/Gmail)
   // -------------------------------------------------------------------------
   registerAccount: defineAction({
-    description: "Creates a FinFo account with username, e-mail and password (stored as a salted hash) and starts a session.",
+    description: "Creates a FinFo account with username, e-mail and password (stored as a salted hash) and starts a session. LGPD: requires date of birth (18+ only, verified server-side) and acceptance of the Privacy Policy and Terms of Use; the consent is stamped with the current policy version.",
     request: z.object({
       displayName: z.string().trim().min(2).max(40),
       username: z
@@ -1177,10 +1225,20 @@ export const Actions = {
         .regex(/^[a-zA-Z0-9_.-]+$/, "Use apenas letras, números, ponto, traço ou sublinhado."),
       email: z.string().trim().email("E-mail inválido.").max(120),
       password: z.string().min(6).max(72),
+      // LGPD: data de nascimento em ms + os dois aceites. Opcionais no
+      // schema para não quebrar clientes antigos, mas obrigatórios na
+      // validação abaixo (validateLgpdConsent rejeita sem eles).
+      dateOfBirth: z.number().int().positive().optional(),
+      acceptedPrivacy: z.boolean().optional(),
+      acceptedTerms: z.boolean().optional(),
     }),
     response: authResponse,
     async handler(ctx, args): Promise<AuthResponse> {
             await seedIfEmpty(ctx);
+      // LGPD: idade e aceites validados no servidor, antes de qualquer
+      // outra checagem — o cliente só espelha esta validação na tela.
+      const consent = validateLgpdConsent(args);
+      const now = Date.now();
       const username = args.username.toLowerCase();
       const email = args.email.toLowerCase();
       const all = await db.select().from(schema.users);
@@ -1193,7 +1251,11 @@ export const Actions = {
         displayName: args.displayName,
         provider: "password",
         passwordHash: await hashPassword(args.password),
-        createdAt: Date.now(),
+        createdAt: now,
+        dateOfBirth: consent.dateOfBirth,
+        consentPrivacyAt: now,
+        consentTermsAt: now,
+        consentVersion: LGPD_POLICY_VERSION,
         // Powers liberados para os 100 primeiros: quem chega enquanto
         // ainda há menos de 100 contas ganha o grant (é a conta nº
         // all.length + 1, por ordem de criação).
@@ -1201,6 +1263,32 @@ export const Actions = {
       };
       await db.insert(schema.users).values(user);
       return startAuthSession(user);
+    },
+  }),
+
+  confirmLgpdConsent: defineAction({
+    description: "Records the signed-in account's date of birth and acceptance of the Privacy Policy and Terms of Use (18+ only, verified server-side from the birth date). Used by first Google login (Google does not provide a birth date) and by legacy accounts without consent on record. Returns the refreshed state, with needsLgpdConsent false.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      dateOfBirth: z.number().int().positive().optional(),
+      acceptedPrivacy: z.boolean().optional(),
+      acceptedTerms: z.boolean().optional(),
+    }),
+    response: z.object({ ok: z.literal(true), state: stateResponse }),
+    async handler(ctx, args): Promise<{ ok: true; state: StateResponse }> {
+      const user = await requireUser(ctx, args.token);
+      const consent = validateLgpdConsent(args);
+      const now = Date.now();
+      await db
+        .update(schema.users)
+        .set({
+          dateOfBirth: consent.dateOfBirth,
+          consentPrivacyAt: now,
+          consentTermsAt: now,
+          consentVersion: LGPD_POLICY_VERSION,
+        })
+        .where(eq(schema.users.id, user.id));
+      return { ok: true as const, state: await loadState(ctx, user.id) };
     },
   }),
 
@@ -1286,6 +1374,308 @@ export const Actions = {
         .update(schema.users)
         .set({ passwordHash: await hashPassword(args.newPassword) })
         .where(eq(schema.users.id, user.id));
+      return { ok: true as const };
+    },
+  }),
+
+  // -------------------------------------------------------------------------
+  // LGPD: exportação e exclusão dos próprios dados
+  // -------------------------------------------------------------------------
+  exportMyData: defineAction({
+    description: "Returns a JSON export with ONLY the signed-in account's own per-user data (account, consent record, group memberships, group messages sent, private chats, friends, trades). Avatar, nick, theme, Coins and powers are NOT included: they live in global tables shared by all accounts (single profile row, owned_magics without a user id) and are flagged as shared data in the export instead. Other users appear only by display name where strictly needed (e.g. the other participant of a private chat). Never includes third-party e-mails or password hashes.",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: z.object({
+      exportedAt: z.string(),
+      policyVersion: z.string(),
+      account: z.object({
+        id: z.string(),
+        username: z.string(),
+        email: z.string().nullable(),
+        displayName: z.string(),
+        provider: z.enum(["password", "google"]),
+        createdAt: z.string(),
+        dateOfBirth: z.string().nullable(),
+      }),
+      consent: z
+        .object({ privacyAt: z.string().nullable(), termsAt: z.string().nullable(), version: z.string().nullable() })
+        .nullable(),
+      // LGPD — dados COMPARTILHADOS (não são "meus dados"): nesta versão
+      // do FinFo, avatar, nick, tema, Coins e powers vivem em tabelas
+      // globais sem dono (profile é uma linha única id 1; owned_magics
+      // só tem magicId, sem userId) e são compartilhados entre todas as
+      // contas do banco. Por isso NÃO entram na exportação como dados
+      // pessoais — este campo só registra o fato, para não induzir a
+      // erro. Torná-los por usuário exige migração futura (ver relatório).
+      sharedData: z.object({ note: z.string(), fields: z.array(z.string()) }),
+      groups: z.array(z.object({ id: z.string(), name: z.string(), memberName: z.string(), tags: z.array(z.string()) })),
+      groupMessages: z.array(
+        z.object({
+          id: z.number(),
+          groupId: z.string(),
+          groupName: z.string(),
+          roomId: z.string(),
+          roomName: z.string(),
+          text: z.string(),
+          hasImage: z.boolean(),
+          createdAt: z.string(),
+        }),
+      ),
+      privateMessages: z.array(
+        z.object({
+          id: z.number(),
+          peerName: z.string(),
+          direction: z.enum(["sent", "received"]),
+          text: z.string(),
+          hasImage: z.boolean(),
+          createdAt: z.string(),
+        }),
+      ),
+      friends: z.array(z.object({ userId: z.string(), displayName: z.string(), username: z.string() })),
+      trades: z.array(
+        z.object({
+          id: z.number(),
+          partnerName: z.string(),
+          coinsOffered: z.number(),
+          itemLabel: z.string(),
+          status: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const [groupRows, roomRows, memberRows, memberTagRows, tagRows, userRows] = await Promise.all([
+        db.select().from(schema.groups),
+        db.select().from(schema.rooms),
+        db.select().from(schema.members),
+        db.select().from(schema.memberTags),
+        db.select().from(schema.tags),
+        db.select().from(schema.users),
+      ]);
+      const groupById = new Map(groupRows.map((g) => [g.id, g]));
+      const roomById = new Map(roomRows.map((r) => [r.id, r]));
+      const tagNameById = new Map(tagRows.map((t) => [t.id, t.name]));
+      const userNameById = new Map(userRows.map((u) => [u.id, u.displayName]));
+      const memberNameById = new Map(memberRows.map((m) => [m.id, m.name]));
+      const nameOf = (id: string): string => memberNameById.get(id) ?? userNameById.get(id) ?? id;
+      // Linhas de membro DESTA conta (uma por grupo) — o id da linha é
+      // o que as mensagens de grupo e os PVs usam como remetente/par.
+      const ownMembers = memberRows.filter((m) => m.userId === user.id);
+      const ownMemberIds = ownMembers.map((m) => m.id);
+      const ownMemberIdSet = new Set(ownMemberIds);
+
+      const groups = ownMembers
+        .map((m) => {
+          const g = groupById.get(m.groupId);
+          if (!g) return null;
+          const tags = memberTagRows
+            .filter((mt) => mt.groupId === m.groupId && mt.memberId === m.id)
+            .map((mt) => tagNameById.get(mt.tagId) ?? mt.tagId);
+          return { id: g.id, name: g.name, memberName: m.name, tags };
+        })
+        .filter((g): g is NonNullable<typeof g> => g !== null);
+
+      // Mensagens de grupo enviadas por esta conta: authorId é a fonte
+      // de verdade; mensagens legadas sem authorId entram quando o
+      // remetente é uma linha de membro desta conta.
+      const allMessages = await db.select().from(schema.messages);
+      const groupMessages = allMessages
+        .filter((m) => m.authorId === user.id || (m.authorId === null && ownMemberIdSet.has(m.senderId)))
+        .map((m) => {
+          const room = roomById.get(m.roomId);
+          const group = room ? groupById.get(room.groupId) : undefined;
+          return {
+            id: m.id,
+            groupId: room?.groupId ?? "",
+            groupName: group?.name ?? "",
+            roomId: m.roomId,
+            roomName: room?.name ?? "",
+            text: m.text,
+            hasImage: m.image !== null,
+            createdAt: new Date(m.createdAt).toISOString(),
+          };
+        });
+
+      // PVs da conta: enviados por ela (authorId) ou recebidos por ela
+      // (a conversa é endereçada ao seu id de conta ou de membro). O
+      // outro participante aparece só pelo nome — nunca e-mail/senha.
+      const pvPeerIds = [user.id, ...ownMemberIds];
+      const pvRows = await db
+        .select()
+        .from(schema.pvMessages)
+        .where(or(eq(schema.pvMessages.authorId, user.id), inArray(schema.pvMessages.peerId, pvPeerIds)))
+        .orderBy(asc(schema.pvMessages.id));
+      const privateMessages = pvRows.map((r) => {
+        const sent = r.authorId === user.id;
+        // Enviada: o outro é o peerId da conversa. Recebida: o outro é
+        // quem escreveu (authorId); sem autor (legada), não dá para
+        // identificar — aparece como "Desconhecido".
+        const otherId = sent ? r.peerId : (r.authorId ?? null);
+        return {
+          id: r.id,
+          peerName: otherId ? nameOf(otherId) : "Desconhecido",
+          direction: (sent ? "sent" : "received") as "sent" | "received",
+          text: r.text,
+          hasImage: r.image !== null,
+          createdAt: new Date(r.createdAt).toISOString(),
+        };
+      });
+
+      const friendshipRows = await db
+        .select()
+        .from(schema.friendships)
+        .where(
+          or(
+            and(eq(schema.friendships.requesterId, user.id), eq(schema.friendships.status, "accepted")),
+            and(eq(schema.friendships.addresseeId, user.id), eq(schema.friendships.status, "accepted")),
+          ),
+        );
+      const friends = friendshipRows
+        .map((f) => {
+          const otherId = f.requesterId === user.id ? f.addresseeId : f.requesterId;
+          const other = userRows.find((u) => u.id === otherId);
+          return other ? { userId: other.id, displayName: other.displayName, username: other.username } : null;
+        })
+        .filter((f): f is NonNullable<typeof f> => f !== null);
+
+      // A tabela trades não tem coluna de dono: só dá para identificar
+      // os trades em que a conta é a contraparte (partnerId = id de
+      // conta ou de membro dela).
+      const tradeRows = await db
+        .select()
+        .from(schema.trades)
+        .where(or(eq(schema.trades.partnerId, user.id), inArray(schema.trades.partnerId, ownMemberIds.length > 0 ? ownMemberIds : ["__none__"])));
+      const trades = tradeRows.map((t) => ({
+        id: t.id,
+        partnerName: t.partnerName,
+        coinsOffered: t.coinsOffered,
+        itemLabel: t.itemLabel,
+        status: t.status,
+        createdAt: new Date(t.createdAt).toISOString(),
+      }));
+
+      return {
+        exportedAt: new Date().toISOString(),
+        policyVersion: LGPD_POLICY_VERSION,
+        account: {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          displayName: user.displayName,
+          provider: user.provider,
+          createdAt: new Date(user.createdAt).toISOString(),
+          dateOfBirth: user.dateOfBirth === null ? null : new Date(user.dateOfBirth).toISOString(),
+        },
+        consent: lgpdConsentInfo(user),
+        sharedData: {
+          note: "Avatar, nick, tema, Coins e powers são dados compartilhados nesta versão do FinFo (tabelas globais sem dono: profile é uma linha única e owned_magics não tem userId) — por isso não entram nesta exportação como dados pessoais.",
+          fields: ["avatarUrl", "nickCode", "theme", "coins", "powers"],
+        },
+        groups,
+        groupMessages,
+        privateMessages,
+        friends,
+        trades,
+      };
+    },
+  }),
+
+  deleteMyAccount: defineAction({
+    description: "Permanently deletes the signed-in account (requires confirm: true). Deletes the account, sessions, friendships, pending trades where the account is a party, member rows/tags, private messages, the account's reactions and OAuth tokens. Group messages are ANONYMIZED (author becomes 'Usuário excluído', content kept as group history). Groups the account created are NOT deleted (they stay with the other members, or empty if it was the only member).",
+    request: z.object({ token: z.string().min(1).max(200), confirm: z.boolean() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const user = await requireUser(ctx, args.token);
+      if (args.confirm !== true) {
+        throw new Error("Confirme a exclusão da conta para continuar — esta ação não pode ser desfeita.");
+      }
+      const ownMembers = await db.select().from(schema.members).where(eq(schema.members.userId, user.id));
+      const ownMemberIds = ownMembers.map((m) => m.id);
+      const ownMemberIdSet = new Set(ownMemberIds);
+
+      // 1. Mensagens em grupo: ANONIMIZAR, não apagar. A tabela
+      // messages guarda um snapshot do autor (sender_name) além da
+      // referência (author_id): o snapshot vira "Usuário excluído", a
+      // referência é quebrada (author_id NULL, sender_id "deleted") e
+      // os adereços do autor (pawn, magic, nick) são limpos — o
+      // conteúdo fica como histórico do grupo, sem identificar quem
+      // escreveu. Entram as mensagens com authorId da conta e as
+      // legadas sem authorId cujo remetente é uma linha de membro dela.
+      const ownMessages = await db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(
+          or(
+            eq(schema.messages.authorId, user.id),
+            and(inArray(schema.messages.senderId, ownMemberIds.length > 0 ? ownMemberIds : ["__none__"]), isNull(schema.messages.authorId)),
+          ),
+        );
+      for (const m of ownMessages) {
+        await db
+          .update(schema.messages)
+          .set({ senderId: "deleted", senderName: "Usuário excluído", pawn: "👤", magic: null, nickCode: null, authorId: null })
+          .where(eq(schema.messages.id, m.id));
+      }
+
+      // 2. PVs: apagar as mensagens da conta. A tabela pv_messages é
+      // por conversa (peer_id = o outro lado): apagam-se as enviadas
+      // por ela (authorId) e todas as linhas das conversas endereçadas
+      // a ela (peerId = id de conta ou de membro dela) — ou seja, tanto
+      // as que ela enviou quanto as que recebeu nessas conversas. As
+      // reações nessas mensagens vão junto.
+      const ownPvRows = await db
+        .select({ id: schema.pvMessages.id })
+        .from(schema.pvMessages)
+        .where(
+          or(
+            eq(schema.pvMessages.authorId, user.id),
+            inArray(schema.pvMessages.peerId, [user.id, ...ownMemberIds]),
+          ),
+        );
+      const ownPvIds = ownPvRows.map((r) => r.id);
+      if (ownPvIds.length > 0) {
+        await db.delete(schema.messageReactions).where(and(eq(schema.messageReactions.kind, "pv"), inArray(schema.messageReactions.messageId, ownPvIds)));
+        await db.delete(schema.pvMessages).where(inArray(schema.pvMessages.id, ownPvIds));
+      }
+
+      // 3. Reações da conta em qualquer mensagem (sala ou PV).
+      await db.delete(schema.messageReactions).where(eq(schema.messageReactions.userId, user.id));
+      // 4. Presença efêmera: "digitando..." e Rich Presence em memória.
+      await db.delete(schema.typingIndicators).where(eq(schema.typingIndicators.userId, user.id));
+      setPresence(user.id, null);
+      // 5. Amizades (pedidos e aceitas, nos dois sentidos).
+      await db.delete(schema.friendships).where(or(eq(schema.friendships.requesterId, user.id), eq(schema.friendships.addresseeId, user.id)));
+      // 6. Trades pendentes em que a conta é contraparte (partnerId =
+      // id de conta ou de membro). A tabela não tem coluna de dono, então
+      // só a contraparte é identificável; trades concluídos ("concluido")
+      // ficam como histórico — o status é o que separa pendente de feito.
+      await db.delete(schema.trades).where(
+        and(
+          or(eq(schema.trades.partnerId, user.id), inArray(schema.trades.partnerId, ownMemberIds.length > 0 ? ownMemberIds : ["__none__"])),
+          ne(schema.trades.status, "concluido"),
+        ),
+      );
+      // 7. Tags e linhas de membro da conta em todos os grupos.
+      if (ownMemberIds.length > 0) {
+        await db.delete(schema.memberTags).where(inArray(schema.memberTags.memberId, ownMemberIds));
+      }
+      await db.delete(schema.members).where(eq(schema.members.userId, user.id));
+      // 8. Tokens OAuth2 da conta (acesso/bot) e códigos pendentes.
+      await db.delete(schema.oauthTokens).where(eq(schema.oauthTokens.userId, user.id));
+      await db.delete(schema.oauthCodes).where(eq(schema.oauthCodes.userId, user.id));
+      // 9. Todas as sessões da conta (a atual inclusive) — invalidadas.
+      await db.delete(schema.sessions).where(eq(schema.sessions.userId, user.id));
+      // 10. A conta.
+      await db.delete(schema.users).where(eq(schema.users.id, user.id));
+      // NÃO apagados, de propósito (ver relatório): a tabela profile é
+      // uma linha única global (id 1) compartilhada por todas as contas
+      // e owned_magics é uma coleção global sem coluna de dono — apagar
+      // qualquer das duas afetaria os outros usuários. Os grupos criados
+      // pela conta também ficam: seguem com os demais membros (ou vazios,
+      // se ela era a única). Participantes de voz são efêmeros (expiram
+      // em ~25 s sem heartbeat) e o peerId da voz é gerado no cliente,
+      // sem vínculo com a conta — nada a apagar ali.
+      void ownMemberIdSet;
       return { ok: true as const };
     },
   }),

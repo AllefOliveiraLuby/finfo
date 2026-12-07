@@ -262,6 +262,16 @@ export async function exchangeCodeForSession(
       provider: "google" as const,
       passwordHash: null,
       createdAt: now,
+      // LGPD: o Google não fornece data de nascimento nem aceite — a
+      // conta nasce sem consentimento e passa pela tela de aceite
+      // (needsLgpdConsent) no primeiro login.
+      dateOfBirth: null,
+      consentPrivacyAt: null,
+      consentTermsAt: null,
+      consentVersion: null,
+      // Powers liberados para os 100 primeiros (mesma regra do cadastro
+      // por senha): conta nº all.length + 1.
+      powersFree: all.length < 100 ? 1 : 0,
     };
     await db.insert(schema.users).values(user);
   }

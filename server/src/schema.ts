@@ -12,6 +12,15 @@ export const users = sqliteTable("users", {
   provider: text("provider", { enum: ["password", "google"] }).notNull().default("password"),
   passwordHash: text("password_hash"),
   createdAt: integer("created_at").notNull(),
+  // LGPD (migração 0017): idade mínima 18 anos + registro de
+  // consentimento. date_of_birth em ms, nullable para contas legadas
+  // (sem consentimento registrado — passam pela tela de aceite no
+  // próximo login). consent_version carimba a versão vigente da
+  // política no momento do aceite (ver server/src/lgpd.ts).
+  dateOfBirth: integer("date_of_birth"),
+  consentPrivacyAt: integer("consent_privacy_at"),
+  consentTermsAt: integer("consent_terms_at"),
+  consentVersion: text("consent_version"),
   // Powers liberados para os 100 primeiros: 1 = a conta está entre as
   // 100 primeiras criadas e tem todos os 171 powers liberados de graça
   // (migração 0016). A ordem é a de criação da conta, não a do login.

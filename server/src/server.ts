@@ -145,6 +145,92 @@ async function getActivitySdkJs(): Promise<string> {
   return activitySdkJs;
 }
 
+// LGPD: Política de Privacidade e Termos de Uso em /privacidade e /termos.
+// O conteúdo vem dos .md em docs/ (lidos a cada pedido, para o texto no ar
+// acompanhar o arquivo sem rebuild); se o .md ainda não existir, um HTML
+// mínimo com o essencial é servido — o servidor nunca falha por isso.
+const LGPD_DOCS_DIR = join(import.meta.dir, "../../docs");
+
+function escapeHtmlText(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/** Conversão mínima e segura de Markdown para HTML: escapa tudo primeiro
+ * e só depois marca títulos, listas, negrito e links. Tabelas e citações
+ * viram parágrafos — legível, sem depender de biblioteca. */
+function markdownToHtml(md: string): string {
+  const lines = md.split("\n");
+  const out: string[] = [];
+  let inList = false;
+  const closeList = () => {
+    if (inList) {
+      out.push("</ul>");
+      inList = false;
+    }
+  };
+  const inline = (text: string) =>
+    escapeHtmlText(text)
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) {
+      closeList();
+      continue;
+    }
+    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (h) {
+      closeList();
+      const level = h[1]!.length;
+      out.push(`<h${level}>${inline(h[2]!)}</h${level}>`);
+      continue;
+    }
+    if (/^[-*]\s+/.test(line)) {
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      out.push(`<li>${inline(line.replace(/^[-*]\s+/, ""))}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${inline(line.replace(/^>\s?/, ""))}</p>`);
+  }
+  closeList();
+  return out.join("\n");
+}
+
+function lgpdPageShell(title: string, bodyHtml: string): string {
+  return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtmlText(title)} — FinFo</title></head>
+<body style="font-family:system-ui,sans-serif;background:#09090b;color:#fafafa;padding:32px 16px;line-height:1.6">
+<main style="max-width:720px;margin:auto">
+<p><a href="/" style="color:#38bdf8">← Voltar ao FinFo</a></p>
+${bodyHtml}
+<p style="color:#a1a1aa;font-size:13px;margin-top:32px">FinFo — Encarregado de dados (DPO): Allef Oliveira — allef.oliveira.silva@gmail.com</p>
+</main></body></html>`;
+}
+
+async function lgpdDocResponse(kind: "privacidade" | "termos"): Promise<Response> {
+  const file = kind === "privacidade" ? "lgpd-politica-privacidade.md" : "lgpd-termos-uso.md";
+  const title = kind === "privacidade" ? "Política de Privacidade" : "Termos de Uso";
+  const mdFile = Bun.file(join(LGPD_DOCS_DIR, file));
+  if (await mdFile.exists()) {
+    const md = await mdFile.text();
+    return new Response(lgpdPageShell(title, markdownToHtml(md)), {
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }
+  // Fallback mínimo quando o .md ainda não existe (o documento de termos
+  // é escrito em paralelo por outro agente): o essencial, sem falhar.
+  const fallback =
+    kind === "privacidade"
+      ? `<h1>Política de Privacidade — FinFo</h1><p>Versão 1.0 — O FinFo coleta apenas os dados necessários para o app funcionar: nome de exibição, nome de usuário, e-mail, data de nascimento e o registro do seu aceite desta política e dos Termos de Uso. Não vendemos dados, não exibimos publicidade e não usamos rastreamento de terceiros.</p><p>Seus direitos (LGPD): você pode exportar seus dados e excluir sua conta a qualquer momento em Configurações → Privacidade, dentro do app. Para corrigir seus dados, altere nome e avatar em Minha Conta.</p><p>Encarregado de dados (DPO): Allef Oliveira — allef.oliveira.silva@gmail.com.</p><p>O texto completo desta política está sendo publicado e aparece aqui assim que o documento for finalizado.</p>`
+      : `<h1>Termos de Uso — FinFo</h1><p>Versão 1.0 — O FinFo é um aplicativo de comunidades privadas para maiores de 18 anos. Ao criar uma conta, você confirma que tem 18 anos ou mais e que leu a Política de Privacidade e estes Termos de Uso.</p><p>Você é responsável pelo que publica nas suas comunidades. O texto completo dos termos está sendo publicado e aparece aqui assim que o documento for finalizado.</p><p>Encarregado de dados (DPO): Allef Oliveira — allef.oliveira.silva@gmail.com.</p>`;
+  return new Response(lgpdPageShell(title, fallback), {
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
+
 const server = Bun.serve<{ connId: string }>({
   port: PORT,
   hostname: HOST,
@@ -176,8 +262,13 @@ const server = Bun.serve<{ connId: string }>({
       return json({ error: "Esperado um upgrade para WebSocket em /gateway." }, 400);
     }
 
-    if (req.method === "GET" && url.pathname === "/health") {
-      try {
+    // LGPD: Política de Privacidade e Termos de Uso. Rotas explícitas do
+    // servidor — antes do SPA fallback, sem quebrar /invite.
+    if (req.method === "GET" && (url.pathname === "/privacidade" || url.pathname === "/termos")) {
+      return lgpdDocResponse(url.pathname === "/privacidade" ? "privacidade" : "termos");
+    }
+
+    if (req.method === "GET" && url.pathname === "/health") {      try {
         await db.select().from(schema.profile).limit(1);
         return json({
           ok: true,
