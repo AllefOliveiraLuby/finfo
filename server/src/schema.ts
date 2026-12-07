@@ -61,6 +61,10 @@ export const members = sqliteTable(
     magic: text("magic"),
     isSelf: integer("is_self").notNull().default(0),
     sort: integer("sort").notNull().default(0),
+    // Permissão de editar tags (criar/apagar/atribuir) concedida pelo
+    // admin do grupo. Padrão 0; o admin sempre pode editar tags, com ou
+    // sem a flag (ver actions.ts / requireTagEditor).
+    canEditTags: integer("can_edit_tags").notNull().default(0),
     // Conta dona desta linha de membro. NULL nas linhas legadas (criadas
     // antes da identidade por usuário): o primeiro login depois da
     // migração reivindica a linha para si. Uma conta tem no máximo uma

@@ -254,6 +254,8 @@ const memberShape = z.object({
   magic: z.string().nullable(),
   isSelf: z.boolean(),
   tagIds: z.array(z.string()),
+  // Permissão de editar tags concedida pelo admin (migração 0015).
+  canEditTags: z.boolean(),
   // Rich Presence (Fase 4): null quando a conta não definiu presença.
   // Linhas de bot (userId null) nunca têm presença na v1.
   presence: presenceShape.nullable(),
@@ -639,6 +641,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
         tagIds: memberTagRows
           .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
           .map((mt) => mt.tagId),
+        canEditTags: m.canEditTags === 1,
         // Rich Presence (Fase 4, em memória): a linha de bot (userId
         // null) nunca tem presença na v1.
         presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
@@ -775,6 +778,26 @@ async function requireRoomMember(userId: string, roomId: string): Promise<{ grou
   if (!room) throw new Error("Sala não encontrada.");
   const member = await requireGroupMember(userId, room.groupId);
   return { groupId: room.groupId, member };
+}
+
+// Permissão de editar tags (Parte 4): só o admin do grupo (tag "Admin")
+// ou um membro com a permissão canEditTags concedida pelo admin. Quem
+// não tem nenhum dos dois recebe um erro claro, sem revelar nada além.
+async function requireTagEditor(userId: string, groupId: string): Promise<MemberRow> {
+  const member = await requireGroupMember(userId, groupId);
+  if (await isGroupAdmin(userId, groupId)) return member;
+  if (member.canEditTags === 1) return member;
+  throw new Error("Só o admin ou quem tem permissão pode editar tags.");
+}
+
+// A tag "Admin" só é atribuída/removida por quem é admin: ela é o que
+// define quem manda no grupo, então nem quem tem a permissão de tags
+// pode mexer nela.
+async function requireAdminForTag(userId: string, groupId: string, tagId: string): Promise<void> {
+  const tag = (await db.select().from(schema.tags).where(and(eq(schema.tags.groupId, groupId), eq(schema.tags.id, tagId))))[0];
+  if (tag?.name === "Admin" && !(await isGroupAdmin(userId, groupId))) {
+    throw new Error("Só o admin pode atribuir ou remover a tag Admin.");
+  }
 }
 
 // Identidade por usuário: cada conta tem a SUA linha de membro em cada
@@ -1852,8 +1875,45 @@ export const Actions = {
     },
   }),
 
+  deleteGroup: defineAction({
+    description: "Deletes a group and everything in it (rooms, messages, members, tags, invites, bots and dev data of the group). Only the group admin can do it.",
+    request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const user = await requireUser(ctx, args.token);
+      const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId)))[0];
+      if (!group) throw new Error("Grupo não encontrado.");
+      await requireGroupMember(user.id, args.groupId);
+      if (!(await isGroupAdmin(user.id, args.groupId))) {
+        throw new Error("Só o admin do grupo pode excluir o grupo.");
+      }
+      // Avisa quem está conectado no grupo antes de apagar (o cliente
+      // web recarrega o estado pela resposta; bots recebem o evento).
+      broadcastToGroup(args.groupId, "GROUP_DELETE", { group_id: args.groupId });
+      const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId))).map((r) => r.id);
+      if (roomIds.length > 0) {
+        await db.delete(schema.messages).where(inArray(schema.messages.roomId, roomIds));
+        await db.delete(schema.roomTags).where(inArray(schema.roomTags.roomId, roomIds));
+        await db.delete(schema.voiceParticipants).where(inArray(schema.voiceParticipants.roomId, roomIds));
+        await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.roomId, roomIds));
+        await db.delete(schema.typingIndicators).where(inArray(schema.typingIndicators.roomId, roomIds));
+      }
+      await db.delete(schema.memberTags).where(eq(schema.memberTags.groupId, args.groupId));
+      await db.delete(schema.members).where(eq(schema.members.groupId, args.groupId));
+      await db.delete(schema.tags).where(eq(schema.tags.groupId, args.groupId));
+      await db.delete(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
+      await db.delete(schema.botMemberships).where(eq(schema.botMemberships.groupId, args.groupId));
+      await db.delete(schema.devInteractions).where(eq(schema.devInteractions.groupId, args.groupId));
+      await db.delete(schema.groups).where(eq(schema.groups.id, args.groupId));
+      // Gateway (Fase 3): as conexões de quem excluiu deixam de ver o
+      // grupo; os outros membros o perdem no próximo estado carregado.
+      await syncIdentityGroups({ kind: "user", userId: user.id, username: user.username, displayName: user.displayName, bot: false });
+            return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
   createTag: defineAction({
-    description: "Creates a new tag/role in a group. Only group members can do it.",
+    description: "Creates a new tag/role in a group. Only the group admin or a member with tag-edit permission can do it.",
     request: z.object({
       groupId: z.string().min(1),
       name: z.string().trim().min(1).max(30),
@@ -1863,7 +1923,7 @@ export const Actions = {
     response: z.object({ tagId: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireGroupMember(user.id, args.groupId);
+      await requireTagEditor(user.id, args.groupId);
       const tagId = `tag-${Date.now()}`;
       await db.insert(schema.tags).values({ id: tagId, groupId: args.groupId, name: args.name, color: args.color });
             return { tagId, state: await loadState(ctx, user.id) };
@@ -1871,12 +1931,13 @@ export const Actions = {
   }),
 
   toggleMemberTag: defineAction({
-    description: "Assigns or removes a tag on a group member (admin tag manager). Only group members can do it.",
+    description: "Assigns or removes a tag on a group member. Only the group admin or a member with tag-edit permission can do it; the Admin tag itself can only be assigned or removed by an admin.",
     request: z.object({ groupId: z.string().min(1), memberId: z.string().min(1), tagId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireGroupMember(user.id, args.groupId);
+      await requireTagEditor(user.id, args.groupId);
+      await requireAdminForTag(user.id, args.groupId, args.tagId);
       const existing = await db
         .select()
         .from(schema.memberTags)
@@ -1900,6 +1961,48 @@ export const Actions = {
       } else {
         await db.insert(schema.memberTags).values({ groupId: args.groupId, memberId: args.memberId, tagId: args.tagId });
       }
+            return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  deleteTag: defineAction({
+    description: "Deletes a tag from a group (and its assignments to members and rooms). Only the group admin or a member with tag-edit permission can do it; the Admin tag itself can never be deleted.",
+    request: z.object({ groupId: z.string().min(1), tagId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const user = await requireUser(ctx, args.token);
+      await requireTagEditor(user.id, args.groupId);
+      const tag = (await db.select().from(schema.tags).where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.id, args.tagId))))[0];
+      if (!tag) throw new Error("Tag não encontrada.");
+      if (tag.name === "Admin") throw new Error("A tag Admin não pode ser apagada.");
+      await db.delete(schema.memberTags).where(and(eq(schema.memberTags.groupId, args.groupId), eq(schema.memberTags.tagId, args.tagId)));
+      await db.delete(schema.roomTags).where(eq(schema.roomTags.tagId, args.tagId));
+      await db.delete(schema.tags).where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.id, args.tagId)));
+            return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  setTagPermission: defineAction({
+    description: "Grants or revokes a member's permission to edit tags (create/delete/assign). Only the group admin can do it.",
+    request: z.object({ groupId: z.string().min(1), memberId: z.string().min(1), canEditTags: z.boolean(), token: z.string().min(1).max(200) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+            const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      if (!(await isGroupAdmin(user.id, args.groupId))) {
+        throw new Error("Só o admin do grupo pode conceder a permissão de editar tags.");
+      }
+      const target = (
+        await db
+          .select()
+          .from(schema.members)
+          .where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, args.memberId)))
+      )[0];
+      if (!target) throw new Error("Membro não encontrado neste grupo.");
+      await db
+        .update(schema.members)
+        .set({ canEditTags: args.canEditTags ? 1 : 0 })
+        .where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, args.memberId)));
             return { state: await loadState(ctx, user.id) };
     },
   }),
