@@ -2545,6 +2545,542 @@ const btnPrimary =
 const btnGhost =
   "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-3)] rounded-xl px-3 py-2 text-sm transition";
 
+// ---------------------------------------------------------------------------
+// Portal do Desenvolvedor (Fase 1 da Plataforma de Desenvolvedores):
+// aplicações, client_id/segredo, redirect URIs, scopes, token do bot e
+// link de instalação do bot. Segredos e token do bot aparecem em claro
+// UMA vez (no retorno da criação/regeneração) — depois, só regenerando.
+// ---------------------------------------------------------------------------
+type DevApp = ApiResponse<typeof api, "listDevApps">["apps"][number];
+
+const DEV_SCOPE_INFO: { id: string; label: string; desc: string }[] = [
+  { id: "identify", label: "identify", desc: "Ver o perfil básico (nome de usuário e nome de exibição)." },
+  { id: "groups.read", label: "groups.read", desc: "Ver a lista dos grupos do usuário." },
+  { id: "groups.join", label: "groups.join", desc: "Adicionar o usuário a grupos (só com consentimento)." },
+  { id: "messages.read", label: "messages.read", desc: "Ler mensagens das salas dos grupos do usuário." },
+  { id: "messages.write", label: "messages.write", desc: "Enviar mensagens em nome do usuário." },
+  { id: "members.read", label: "members.read", desc: "Ver a lista de membros dos grupos do usuário." },
+  { id: "bot", label: "bot", desc: "Adicionar o bot desta aplicação a um grupo (vira um membro do grupo)." },
+];
+
+async function copyText(text: string, notify: (m: string) => void): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    notify("Copiado!");
+    return;
+  } catch {
+    /* sem permissão de clipboard: tenta o caminho antigo */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    notify("Copiado!");
+  } catch {
+    notify("Não foi possível copiar — selecione e copie manualmente.");
+  }
+}
+
+function DeveloperPortal({
+  sessionToken,
+  groups,
+  onClose,
+  notify,
+}: {
+  sessionToken: string;
+  groups: { id: string; name: string; icon: string }[];
+  onClose: () => void;
+  notify: (m: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [newName, setNewName] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [editName, setEditName] = useState("");
+  const [editDesc, setEditDesc] = useState("");
+  const [newRedirectUri, setNewRedirectUri] = useState("");
+  const [secretOnce, setSecretOnce] = useState<string | null>(null);
+  const [botTokenOnce, setBotTokenOnce] = useState<string | null>(null);
+  const [confirmRegen, setConfirmRegen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [inviteGroupId, setInviteGroupId] = useState("");
+  const [inviteScopes, setInviteScopes] = useState<string[]>(["identify", "bot"]);
+  // Activities (Fase 4): nome + URL da página web da atividade.
+  const [newActivityName, setNewActivityName] = useState("");
+  const [newActivityUrl, setNewActivityUrl] = useState("");
+  const [newActivityDesc, setNewActivityDesc] = useState("");
+
+  const appsQuery = useQuery({
+    queryKey: ["devApps", sessionToken],
+    queryFn: () => api.listDevApps({ token: sessionToken }),
+    enabled: Boolean(sessionToken),
+  });
+  const apps = appsQuery.data?.apps ?? [];
+  const selected = apps.find((a) => a.id === selectedId) ?? null;
+
+  const botGroupsQuery = useQuery({
+    queryKey: ["botGroups", selectedId, sessionToken],
+    queryFn: () => api.listBotGroups({ appId: selectedId ?? "", token: sessionToken }),
+    enabled: Boolean(selectedId && sessionToken),
+  });
+
+  // Activities da aplicação selecionada (Fase 4).
+  const activitiesQuery = useQuery({
+    queryKey: ["devActivities", selectedId, sessionToken],
+    queryFn: () => api.listDevAppActivities({ appId: selectedId ?? "", token: sessionToken }),
+    enabled: Boolean(selectedId && sessionToken),
+  });
+
+  const refreshApps = () => {
+    void queryClient.invalidateQueries({ queryKey: ["devApps"] });
+    void queryClient.invalidateQueries({ queryKey: ["botGroups"] });
+    void queryClient.invalidateQueries({ queryKey: ["devActivities"] });
+  };
+
+  const createMut = useMutation({
+    mutationFn: (args: { name: string; description: string }) =>
+      api.createDevApp({ name: args.name, description: args.description || undefined, token: sessionToken }),
+    onSuccess: (data) => {
+      setSecretOnce(data.clientSecret);
+      setSelectedId(data.app.id);
+      setNewName("");
+      setNewDesc("");
+      notify("Aplicação criada — guarde o segredo, ele só aparece uma vez.");
+      refreshApps();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao criar a aplicação."),
+  });
+
+  const updateMut = useMutation({
+    mutationFn: (args: { appId: string; name?: string; description?: string; redirectUris?: string[] }) =>
+      api.updateDevApp({ ...args, token: sessionToken }),
+    onSuccess: () => {
+      notify("Aplicação atualizada.");
+      refreshApps();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao atualizar."),
+  });
+
+  const regenMut = useMutation({
+    mutationFn: (appId: string) => api.regenerateDevAppSecret({ appId, token: sessionToken }),
+    onSuccess: (data) => {
+      setSecretOnce(data.clientSecret);
+      setConfirmRegen(false);
+      notify("Novo segredo gerado — o antigo parou de funcionar. Guarde este, ele só aparece uma vez.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao gerar novo segredo."),
+  });
+
+  const botTokenMut = useMutation({
+    mutationFn: (appId: string) => api.rotateBotToken({ appId, token: sessionToken }),
+    onSuccess: (data) => {
+      setBotTokenOnce(data.botToken);
+      notify("Novo token do bot gerado — ele só aparece uma vez.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao gerar o token do bot."),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (appId: string) => api.deleteDevApp({ appId, token: sessionToken }),
+    onSuccess: () => {
+      setSelectedId(null);
+      setSecretOnce(null);
+      setBotTokenOnce(null);
+      setConfirmDelete(false);
+      notify("Aplicação apagada.");
+      refreshApps();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao apagar."),
+  });
+
+  const removeBotMut = useMutation({
+    mutationFn: (args: { appId: string; groupId: string }) => api.removeBotFromGroup({ ...args, token: sessionToken }),
+    onSuccess: () => {
+      notify("Bot removido do grupo.");
+      refreshApps();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao remover o bot."),
+  });
+
+  // Activities (Fase 4): registrar (mesmo nome atualiza) e apagar.
+  const registerActivityMut = useMutation({
+    mutationFn: (args: { appId: string; name: string; description?: string; url: string }) =>
+      api.registerDevAppActivity({ ...args, token: sessionToken }),
+    onSuccess: () => {
+      setNewActivityName("");
+      setNewActivityUrl("");
+      setNewActivityDesc("");
+      notify("Atividade registrada — lance-a pela 🎮 na barra de voz de uma sala onde o bot está instalado.");
+      refreshApps();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao registrar a atividade."),
+  });
+
+  const deleteActivityMut = useMutation({
+    mutationFn: (args: { appId: string; activityId: string }) => api.deleteDevAppActivity({ ...args, token: sessionToken }),
+    onSuccess: () => {
+      notify("Atividade apagada.");
+      refreshApps();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao apagar a atividade."),
+  });
+
+  const openApp = (app: DevApp) => {
+    setSelectedId(app.id);
+    setEditName(app.name);
+    setEditDesc(app.description);
+    setSecretOnce(null);
+    setBotTokenOnce(null);
+    setConfirmRegen(false);
+    setConfirmDelete(false);
+    setNewActivityName("");
+    setNewActivityUrl("");
+    setNewActivityDesc("");
+  };
+
+  const toggleInviteScope = (scope: string) => {
+    setInviteScopes((cur) => (cur.includes(scope) ? cur.filter((s) => s !== scope) : [...cur, scope]));
+  };
+
+  const inviteLink = (() => {
+    if (!selected || !inviteGroupId) return "";
+    const redirectUri = selected.redirectUris[0];
+    if (!redirectUri) return "";
+    const params = new URLSearchParams({
+      client_id: selected.clientId,
+      response_type: "code",
+      redirect_uri: redirectUri,
+      scope: inviteScopes.join(" "),
+      group_id: inviteGroupId,
+      session: sessionToken,
+      state: `finfo-${Date.now().toString(36)}`,
+    });
+    return `${window.location.origin}/oauth2/authorize?${params.toString()}`;
+  })();
+
+  return (
+    <Modal title="🧑‍💻 Portal do Desenvolvedor" onClose={onClose} wide>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Crie aplicações com OAuth2 e bots para o FinFo — igual ao modelo de Bots &amp; Apps do Discord, sem sair daqui.
+        O segredo do cliente e o token do bot só aparecem uma vez: guarde-os num lugar seguro.
+      </p>
+
+      {/* Lista + criação */}
+      <div className="space-y-2">
+        <h4 className="font-bold text-sm">Minhas aplicações</h4>
+        {appsQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando…</p>}
+        {apps.length === 0 && !appsQuery.isPending && (
+          <p className="text-xs text-[var(--dim)]">Você ainda não tem aplicações. Crie a primeira abaixo.</p>
+        )}
+        <div className="space-y-1.5">
+          {apps.map((app) => (
+            <button
+              key={app.id}
+              type="button"
+              onClick={() => openApp(app)}
+              className={`w-full text-left px-3 py-2 rounded-xl border text-sm transition ${selectedId === app.id ? "border-[var(--accent)]/60 bg-white/5" : "border-[var(--border)] hover:bg-white/5"}`}
+            >
+              <span className="font-semibold block truncate">{app.name}</span>
+              <span className="text-xs text-[var(--dim)] mono truncate block">{app.clientId}</span>
+            </button>
+          ))}
+        </div>
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!newName.trim()) return;
+            createMut.mutate({ name: newName.trim(), description: newDesc.trim() });
+          }}
+        >
+          <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Nome da aplicação" maxLength={80} className={inputCls} aria-label="Nome da aplicação" />
+          <input value={newDesc} onChange={(e) => setNewDesc(e.target.value)} placeholder="Descrição (opcional)" maxLength={500} className={inputCls} aria-label="Descrição" />
+          <button type="submit" className={btnPrimary} disabled={createMut.isPending || !newName.trim()}>
+            + Criar
+          </button>
+        </form>
+      </div>
+
+      {selected && (
+        <div className="space-y-4 border-t border-[var(--border)] pt-4">
+          {/* Detalhe: nome/descrição */}
+          <div className="space-y-2">
+            <h4 className="font-bold text-sm">Aplicação</h4>
+            <div className="flex gap-2">
+              <input value={editName} onChange={(e) => setEditName(e.target.value)} maxLength={80} className={inputCls} aria-label="Nome" />
+              <button
+                type="button"
+                className={btnGhost}
+                disabled={updateMut.isPending || editName.trim() === selected.name}
+                onClick={() => updateMut.mutate({ appId: selected.id, name: editName.trim() })}
+              >
+                Salvar nome
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <input value={editDesc} onChange={(e) => setEditDesc(e.target.value)} maxLength={500} className={inputCls} aria-label="Descrição" placeholder="Descrição" />
+              <button
+                type="button"
+                className={btnGhost}
+                disabled={updateMut.isPending || editDesc === selected.description}
+                onClick={() => updateMut.mutate({ appId: selected.id, description: editDesc })}
+              >
+                Salvar descrição
+              </button>
+            </div>
+            <div className="flex items-center gap-2 text-sm">
+              <span className="text-[var(--dim)] shrink-0">Client ID:</span>
+              <code className="mono text-xs break-all">{selected.clientId}</code>
+              <button type="button" className={`${btnGhost} !py-1 !px-2 text-xs shrink-0`} onClick={() => void copyText(selected.clientId, notify)}>
+                📋 Copiar
+              </button>
+            </div>
+          </div>
+
+          {/* Segredo (só aparece uma vez) */}
+          <div className="space-y-2">
+            <h4 className="font-bold text-sm">Segredo do cliente</h4>
+            {secretOnce ? (
+              <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 space-y-2">
+                <p className="text-xs text-amber-200 leading-relaxed">
+                  ⚠️ Este segredo só aparece uma vez. Copie agora — depois desta tela, só gerando um novo.
+                </p>
+                <div className="flex items-center gap-2">
+                  <code className="mono text-xs break-all flex-1">{secretOnce}</code>
+                  <button type="button" className={`${btnGhost} !py-1 !px-2 text-xs shrink-0`} onClick={() => void copyText(secretOnce, notify)}>
+                    📋 Copiar
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--dim)]">O segredo fica guardado só como hash no servidor. Gere um novo para vê-lo (o antigo para de funcionar).</p>
+            )}
+            {confirmRegen ? (
+              <div className="flex gap-2">
+                <button type="button" className={btnPrimary} disabled={regenMut.isPending} onClick={() => regenMut.mutate(selected.id)}>
+                  Confirmar: gerar novo segredo
+                </button>
+                <button type="button" className={btnGhost} onClick={() => setConfirmRegen(false)}>
+                  Cancelar
+                </button>
+              </div>
+            ) : (
+              <button type="button" className={btnGhost} onClick={() => setConfirmRegen(true)}>
+                🔑 Mostrar segredo (gerar novo)
+              </button>
+            )}
+          </div>
+
+          {/* Redirect URIs */}
+          <div className="space-y-2">
+            <h4 className="font-bold text-sm">Redirect URIs</h4>
+            <p className="text-xs text-[var(--dim)]">Só estes endereços podem receber o código OAuth2. Use https://… ou http://localhost… (máx. 10).</p>
+            <div className="space-y-1.5">
+              {selected.redirectUris.map((uri) => (
+                <div key={uri} className="flex items-center gap-2 text-sm">
+                  <code className="mono text-xs break-all flex-1">{uri}</code>
+                  <button
+                    type="button"
+                    className="text-[var(--dim)] hover:text-white px-2"
+                    aria-label={`Remover ${uri}`}
+                    onClick={() => updateMut.mutate({ appId: selected.id, redirectUris: selected.redirectUris.filter((u) => u !== uri) })}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+              {selected.redirectUris.length === 0 && <p className="text-xs text-[var(--dim)]">Nenhum endereço cadastrado — sem ele, o login OAuth2 não funciona.</p>}
+            </div>
+            <form
+              className="flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const uri = newRedirectUri.trim();
+                if (!uri || selected.redirectUris.includes(uri)) return;
+                updateMut.mutate({ appId: selected.id, redirectUris: [...selected.redirectUris, uri] });
+                setNewRedirectUri("");
+              }}
+            >
+              <input value={newRedirectUri} onChange={(e) => setNewRedirectUri(e.target.value)} placeholder="https://seu-app.com/auth/callback" className={inputCls} aria-label="Novo redirect URI" />
+              <button type="submit" className={btnGhost} disabled={updateMut.isPending || !newRedirectUri.trim()}>
+                + Adicionar
+              </button>
+            </form>
+          </div>
+
+          {/* Scopes */}
+          <div className="space-y-2">
+            <h4 className="font-bold text-sm">Permissões (scopes) do link de autorização</h4>
+            <div className="space-y-1.5">
+              {DEV_SCOPE_INFO.map((s) => (
+                <label key={s.id} className="flex items-start gap-2 text-sm cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={inviteScopes.includes(s.id)}
+                    onChange={() => toggleInviteScope(s.id)}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>
+                    <code className="mono text-xs font-semibold">{s.label}</code>
+                    <span className="text-[var(--dim)] text-xs block">{s.desc}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* Bot: token + instalar + grupos */}
+          <div className="space-y-2">
+            <h4 className="font-bold text-sm">🤖 Bot</h4>
+            {botTokenOnce ? (
+              <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 space-y-2">
+                <p className="text-xs text-amber-200 leading-relaxed">⚠️ O token do bot só aparece uma vez. Copie agora.</p>
+                <div className="flex items-center gap-2">
+                  <code className="mono text-xs break-all flex-1">{botTokenOnce}</code>
+                  <button type="button" className={`${btnGhost} !py-1 !px-2 text-xs shrink-0`} onClick={() => void copyText(botTokenOnce, notify)}>
+                    📋 Copiar
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button type="button" className={btnGhost} disabled={botTokenMut.isPending} onClick={() => botTokenMut.mutate(selected.id)}>
+                🔑 Novo token do bot
+              </button>
+            )}
+            <div className="space-y-2">
+              <label className="text-xs text-[var(--dim)] block" htmlFor="dev-invite-group">
+                Instalar o bot num grupo (você precisa ser admin do grupo):
+              </label>
+              <select
+                id="dev-invite-group"
+                value={inviteGroupId}
+                onChange={(e) => setInviteGroupId(e.target.value)}
+                className={inputCls}
+              >
+                <option value="">Escolha um grupo…</option>
+                {groups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.icon} {g.name}
+                  </option>
+                ))}
+              </select>
+              {selected.redirectUris.length === 0 ? (
+                <p className="text-xs text-amber-300">Cadastre um Redirect URI acima para gerar o link de instalação.</p>
+              ) : inviteLink ? (
+                <div className="flex items-center gap-2">
+                  <code className="mono text-xs break-all flex-1 bg-black/30 rounded-lg px-2 py-1.5">{inviteLink}</code>
+                  <button type="button" className={`${btnGhost} !py-1 !px-2 text-xs shrink-0`} onClick={() => void copyText(inviteLink, notify)}>
+                    📋 Copiar link
+                  </button>
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--dim)]">Escolha o grupo para gerar o link de instalação do bot.</p>
+              )}
+            </div>
+            <div className="space-y-1.5">
+              <h5 className="font-semibold text-xs text-[var(--dim)]">Grupos com o bot instalado</h5>
+              {botGroupsQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando…</p>}
+              {(botGroupsQuery.data?.groups ?? []).length === 0 && !botGroupsQuery.isPending && (
+                <p className="text-xs text-[var(--dim)]">O bot ainda não está em nenhum grupo.</p>
+              )}
+              {(botGroupsQuery.data?.groups ?? []).map((g) => (
+                <div key={g.id} className="flex items-center gap-2 text-sm">
+                  <span>
+                    {g.icon} {g.name}
+                  </span>
+                  <button
+                    type="button"
+                    className="text-xs text-red-300 hover:text-red-200 px-2"
+                    disabled={removeBotMut.isPending}
+                    onClick={() => removeBotMut.mutate({ appId: selected.id, groupId: g.id })}
+                  >
+                    Remover
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Activities (Fase 4): páginas web abertas num iframe dentro do
+              FinFo, a partir da barra de voz. A URL precisa ser https://…
+              ou http://localhost…; a atividade fala com o FinFo pelo SDK
+              (activity-sdk.js, servido em /activity-sdk.js). */}
+          <div className="space-y-2">
+            <h4 className="font-bold text-sm">🎮 Activities</h4>
+            <p className="text-xs text-[var(--dim)] leading-relaxed">
+              Registre a página web da atividade. Ela aparece no menu 🎮 da barra de voz das salas dos grupos onde o bot está instalado.
+            </p>
+            {(activitiesQuery.data?.activities ?? []).length > 0 && (
+              <div className="space-y-1.5">
+                {(activitiesQuery.data?.activities ?? []).map((a) => (
+                  <div key={a.id} className="flex items-center gap-2 text-sm">
+                    <span className="min-w-0 flex-1">
+                      <span className="font-semibold">🎮 {a.name}</span>{" "}
+                      <code className="mono text-xs text-[var(--dim)] break-all">{a.url}</code>
+                    </span>
+                    <button
+                      type="button"
+                      className="text-xs text-red-300 hover:text-red-200 px-2 shrink-0"
+                      disabled={deleteActivityMut.isPending}
+                      onClick={() => deleteActivityMut.mutate({ appId: selected.id, activityId: a.id })}
+                    >
+                      Remover
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <form
+              className="space-y-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newActivityName.trim() || !newActivityUrl.trim()) return;
+                registerActivityMut.mutate({
+                  appId: selected.id,
+                  name: newActivityName.trim(),
+                  description: newActivityDesc.trim() || undefined,
+                  url: newActivityUrl.trim(),
+                });
+              }}
+            >
+              <input value={newActivityName} onChange={(e) => setNewActivityName(e.target.value)} placeholder="Nome da atividade (ex.: Jogo da Velha)" className={inputCls} aria-label="Nome da atividade" />
+              <input value={newActivityUrl} onChange={(e) => setNewActivityUrl(e.target.value)} placeholder="URL da atividade (https://… ou http://localhost…)" className={inputCls} aria-label="URL da atividade" />
+              <input value={newActivityDesc} onChange={(e) => setNewActivityDesc(e.target.value)} placeholder="Descrição (opcional)" className={inputCls} aria-label="Descrição da atividade" />
+              <button type="submit" className={btnGhost} disabled={registerActivityMut.isPending || !newActivityName.trim() || !newActivityUrl.trim()}>
+                + Registrar atividade
+              </button>
+            </form>
+          </div>
+
+          {/* Apagar */}
+          <div className="border-t border-[var(--border)] pt-3">
+            {confirmDelete ? (
+              <div className="flex gap-2 items-center">
+                <span className="text-xs text-red-300">Apagar a aplicação e tudo ligado a ela (códigos, tokens, bots)?</span>
+                <button type="button" className="bg-red-500 text-white font-semibold rounded-xl px-3 py-1.5 text-xs" disabled={deleteMut.isPending} onClick={() => deleteMut.mutate(selected.id)}>
+                  Apagar
+                </button>
+                <button type="button" className={btnGhost} onClick={() => setConfirmDelete(false)}>
+                  Cancelar
+                </button>
+              </div>
+            ) : (
+              <button type="button" className="text-xs text-red-300 hover:text-red-200" onClick={() => setConfirmDelete(true)}>
+                🗑️ Apagar aplicação
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const [toasts, setToasts] = useState<{ id: number; msg: string }[]>([]);
@@ -2704,6 +3240,7 @@ export function App() {
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [view, setView] = useState<"arena" | "sanctuary">("arena");
   const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags" | "trade" | "account">(null);
+  const [devOpen, setDevOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [invitePrefill, setInvitePrefill] = useState("");
@@ -2757,6 +3294,23 @@ export function App() {
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionCandidates, setMentionCandidates] = useState<string[]>([]);
+  // Slash commands (Fase 3): comandos dos bots instalados no grupo,
+  // com seletor ao digitar "/" no chat. Cache por grupo (1 busca por
+  // grupo; o cache morre com a sessão).
+  type GroupCommandOption = { name: string; description: string; type: number; required: boolean };
+  type GroupCommand = { id: string; appId: string; appName: string; name: string; description: string; options: GroupCommandOption[] };
+  const [slashCommands, setSlashCommands] = useState<GroupCommand[]>([]);
+  const [slashOpen, setSlashOpen] = useState(false);
+  const slashCacheRef = useRef(new Map<string, GroupCommand[]>());
+  // Activities (Fase 4): atividades dos bots instalados no grupo, com
+  // menu de lançamento na barra de voz e painel com iframe. Cache por
+  // grupo, igual ao dos slash commands.
+  type GroupActivity = { id: string; appId: string; appName: string; name: string; description: string; url: string; createdAt: string };
+  const [groupActivities, setGroupActivities] = useState<GroupActivity[]>([]);
+  const [activityMenuOpen, setActivityMenuOpen] = useState(false);
+  const [activeActivity, setActiveActivity] = useState<GroupActivity | null>(null);
+  const activityCacheRef = useRef(new Map<string, GroupActivity[]>());
+  const activityFrameRef = useRef<HTMLIFrameElement | null>(null);
   // Task 6 — PV com print/resposta/edição + lista de conversas.
   const [pvReplyTo, setPvReplyTo] = useState<{ id: number; senderName: string; text: string } | null>(null);
   const [pvImage, setPvImage] = useState<string | null>(null);
@@ -2813,6 +3367,88 @@ export function App() {
   const inThisRoomVoice = Boolean(room) && voice.voiceRoomId === room?.id;
   const inOtherRoomVoice = Boolean(voice.voiceRoomId) && Boolean(room) && voice.voiceRoomId !== room?.id;
 
+  // Activities (Fase 4): lançar abre o painel com o iframe e define a
+  // presença ("Jogando <nome>"); fechar o painel limpa a presença.
+  const launchActivity = (activity: GroupActivity) => {
+    setActivityMenuOpen(false);
+    setActiveActivity(activity);
+    if (sessionToken && room) {
+      void api
+        .setMyPresence({ name: activity.name, details: `Na sala ${room.name}`, token: sessionToken })
+        .then(() => void queryClient.invalidateQueries({ queryKey: ["state"] }))
+        .catch(() => undefined);
+    }
+  };
+  const closeActivity = () => {
+    if (!activeActivity) return;
+    setActiveActivity(null);
+    if (sessionToken) {
+      void api
+        .setMyPresence({ token: sessionToken })
+        .then(() => void queryClient.invalidateQueries({ queryKey: ["state"] }))
+        .catch(() => undefined);
+    }
+  };
+
+  // Ponte postMessage com a Activity aberta (Fase 4): só aceita
+  // mensagens da origem da URL da atividade; responde getContext/ready
+  // e aplica setActivity como presença do usuário. O SDK da atividade
+  // está em client/src/activity-sdk.ts (protocolo em docs/finfo-api.md §4.3).
+  useEffect(() => {
+    if (!activeActivity) return;
+    let activityOrigin: string;
+    try {
+      activityOrigin = new URL(activeActivity.url).origin;
+    } catch {
+      return;
+    }
+    const buildContext = () => ({
+      user: { id: account?.id ?? "", username: account?.username ?? "", displayName: account?.displayName ?? "" },
+      group: { id: group?.id ?? "", name: group?.name ?? "", icon: group?.icon ?? "" },
+      room: { id: room?.id ?? "", name: room?.name ?? "" },
+      voice: { inVoice: inThisRoomVoice },
+      activity: { id: activeActivity.id, appId: activeActivity.appId, appName: activeActivity.appName, name: activeActivity.name, url: activeActivity.url },
+    });
+    const postToFrame = (msg: Record<string, unknown>) => {
+      try {
+        activityFrameRef.current?.contentWindow?.postMessage(msg, activityOrigin);
+      } catch {
+        // O iframe foi fechado no meio do envio.
+      }
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== activityOrigin) return;
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || typeof data !== "object" || typeof data.type !== "string") return;
+      if (data.type === "finfo:ready") {
+        postToFrame({ type: "finfo:context", context: buildContext() });
+      } else if (data.type === "finfo:get-context") {
+        postToFrame({ type: "finfo:context", id: data.id, context: buildContext() });
+      } else if (data.type === "finfo:set-activity") {
+        const a = (data.activity ?? {}) as { name?: unknown; details?: unknown; state?: unknown };
+        if (sessionToken) {
+          void api
+            .setMyPresence({
+              name: typeof a.name === "string" ? a.name : undefined,
+              details: typeof a.details === "string" ? a.details : undefined,
+              state: typeof a.state === "string" ? a.state : undefined,
+              token: sessionToken,
+            })
+            .then(() => void queryClient.invalidateQueries({ queryKey: ["state"] }))
+            .catch(() => undefined);
+        }
+      } else if (data.type === "finfo:close") {
+        closeActivity();
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+    // closeActivity é estável o bastante para o painel: recriar o
+    // listener quando o contexto muda basta para o SDK (getContext lê
+    // o contexto atual a cada pedido).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeActivity, group?.id, room?.id, inThisRoomVoice, account?.id, sessionToken]);
+
   const messagesQuery = useQuery({
     queryKey: ["messages", room?.id],
     queryFn: () => api.listMessages({ roomId: room?.id ?? "", limit: 200, token: sessionToken ?? "" }),
@@ -2820,6 +3456,58 @@ export function App() {
     refetchInterval: 3000,
   });
   const messages = messagesQuery.data?.messages ?? [];
+
+  // Slash commands do grupo atual (Fase 3): busca 1x por grupo e guarda
+  // no cache; sem bots no grupo, a lista fica vazia e o seletor não abre.
+  useEffect(() => {
+    if (!group || !sessionToken) {
+      setSlashCommands([]);
+      return;
+    }
+    const cached = slashCacheRef.current.get(group.id);
+    if (cached) {
+      setSlashCommands(cached);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listGroupCommands({ groupId: group.id, token: sessionToken })
+      .then((res) => {
+        if (cancelled) return;
+        slashCacheRef.current.set(group.id, res.commands);
+        setSlashCommands(res.commands);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [group?.id, sessionToken]);
+
+  // Activities do grupo atual (Fase 4): mesmo padrão dos slash commands
+  // — 1 busca por grupo, cache na sessão; sem bot com atividade, vazio.
+  useEffect(() => {
+    if (!group || !sessionToken) {
+      setGroupActivities([]);
+      return;
+    }
+    const cached = activityCacheRef.current.get(group.id);
+    if (cached) {
+      setGroupActivities(cached);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listGroupActivities({ groupId: group.id, token: sessionToken })
+      .then((res) => {
+        if (cancelled) return;
+        activityCacheRef.current.set(group.id, res.activities);
+        setGroupActivities(res.activities);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [group?.id, sessionToken]);
 
   // "Digitando..." na sala (Task 7): quem está digitando agora, sem mim.
   const typingQuery = useQuery({
@@ -2954,6 +3642,66 @@ export function App() {
     },
     [queryClient],
   );
+
+  // Slash commands (Fase 3): "/nome arg1 arg2" ou "/nome chave:valor".
+  // Os argumentos vão em ordem de declaração; "chave:valor" preenche a
+  // opção pelo nome. Limitação da v1: sem aspas nem valores com espaço.
+  const coerceSlashValue = (raw: string, opt: GroupCommandOption): unknown => {
+    if (opt.type === 4) {
+      const n = Number(raw);
+      return Number.isInteger(n) ? n : raw;
+    }
+    if (opt.type === 5) return raw === "true" || raw === "1" || raw.toLowerCase() === "sim";
+    return raw;
+  };
+  const parseSlashArgs = (text: string, cmd: GroupCommand): Record<string, unknown> => {
+    const rest = text.trim().slice(1).split(/\s+/).slice(1);
+    const options: Record<string, unknown> = {};
+    const positional: string[] = [];
+    for (const token of rest) {
+      const sep = token.indexOf(":");
+      if (sep > 0) {
+        const key = token.slice(0, sep);
+        const opt = cmd.options.find((o) => o.name === key);
+        if (opt) {
+          options[key] = coerceSlashValue(token.slice(sep + 1), opt);
+          continue;
+        }
+      }
+      positional.push(token);
+    }
+    cmd.options.forEach((opt, i) => {
+      if (options[opt.name] === undefined && positional[i] !== undefined) {
+        options[opt.name] = coerceSlashValue(positional[i] as string, opt);
+      }
+    });
+    return options;
+  };
+  const slashMatch = (text: string): GroupCommand | null => {
+    if (!text.startsWith("/")) return null;
+    const name = text.trim().slice(1).split(/\s+/)[0] ?? "";
+    return slashCommands.find((c) => c.name === name) ?? null;
+  };
+  const runAppCommandMut = useMutation({
+    mutationFn: async () => {
+      if (!group || !room) throw new Error("Sala não selecionada.");
+      const cmd = slashMatch(chatText);
+      if (!cmd) throw new Error("Comando não encontrado neste grupo.");
+      return api.runAppCommand({
+        token: sessionToken ?? "",
+        groupId: group.id,
+        roomId: room.id,
+        commandName: cmd.name,
+        options: parseSlashArgs(chatText, cmd),
+      });
+    },
+    onSuccess: () => {
+      setChatText("");
+      setSlashOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
+    },
+    onError: onErr,
+  });
 
   const sendMessageMut = useMutation({
     mutationFn: async () => {
@@ -3299,7 +4047,7 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [] };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], presence: null };
     },
     [group],
   );
@@ -3682,6 +4430,13 @@ export function App() {
             {inVoice && <span className="text-[10px] text-emerald-400 shrink-0" title="Na voz">🎙️</span>}
           </div>
           {m.isSelf && profile.statusText && <p className="text-[11px] text-[var(--dim)] italic truncate"><StyledStatus raw={profile.statusText} /></p>}
+          {m.presence && (
+            <p className="text-[11px] text-emerald-300/90 truncate" title={`Jogando ${m.presence.name}`}>
+              🎮 Jogando {m.presence.name}
+              {m.presence.details ? ` — ${m.presence.details}` : ""}
+              {m.presence.state ? ` (${m.presence.state})` : ""}
+            </p>
+          )}
           {m.tagIds.length > 0 && (
             <div className="flex flex-wrap gap-1 mt-0.5">
               {m.tagIds.map((tid) => {
@@ -3915,6 +4670,9 @@ export function App() {
           </button>
           <button type="button" onClick={() => setModal("tags")} className="px-4 py-1.5 rounded-lg text-sm font-medium text-[var(--dim)] hover:text-white transition">
             🏷️ Tags & Cargos
+          </button>
+          <button type="button" onClick={() => setDevOpen(true)} className="px-4 py-1.5 rounded-lg text-sm font-medium text-[var(--dim)] hover:text-white transition">
+            🧑‍💻 Desenvolvedor
           </button>
         </nav>
 
@@ -4264,7 +5022,7 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [] })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], presence: null })}
             />
           ) : (
           <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
@@ -4550,7 +5308,63 @@ export function App() {
                         </button>
                       </>
                     )}
+                    {/* Activities (Fase 4): menu com as atividades dos bots
+                        instalados no grupo; lançar abre o painel com iframe. */}
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setActivityMenuOpen((v) => !v)}
+                        title="Atividades — abrir um app dentro do FinFo"
+                        aria-label="Atividades"
+                        className="px-2 py-1.5 rounded-lg text-xs font-medium border bg-[var(--surface-2)] border-[var(--border)]"
+                      >
+                        🎮
+                      </button>
+                      {activityMenuOpen && (
+                        <div className="absolute right-0 top-full mt-1.5 z-40 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] shadow-2xl p-2">
+                          <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Atividades</p>
+                          {groupActivities.length === 0 ? (
+                            <p className="px-2 py-1.5 text-xs text-[var(--dim)] leading-relaxed">
+                              Nenhuma atividade neste grupo. Instale o bot de uma aplicação com atividade (Portal do Desenvolvedor).
+                            </p>
+                          ) : (
+                            groupActivities.map((a) => (
+                              <button key={a.id} type="button" onClick={() => launchActivity(a)} className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5">
+                                <span className="block text-xs font-bold">🎮 {a.name}</span>
+                                <span className="block text-[11px] text-[var(--dim)]">
+                                  {a.appName}
+                                  {a.description ? ` — ${a.description}` : ""}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
+                </div>
+              )}
+
+              {/* Painel da Activity aberta (Fase 4): a página da atividade
+                  num iframe; a ponte postMessage com ela está no efeito
+                  "Ponte postMessage" acima. Fechar limpa a presença. */}
+              {activeActivity && allowed && (
+                <div className="rounded-xl border border-[var(--border)] bg-black/40 overflow-hidden shrink-0">
+                  <div className="px-3 py-2 flex items-center justify-between gap-2 bg-[var(--surface-2)]/80 border-b border-[var(--border)]">
+                    <span className="text-xs font-bold truncate">
+                      🎮 {activeActivity.name} <span className="text-[var(--dim)] font-normal">— {activeActivity.appName}</span>
+                    </span>
+                    <button type="button" onClick={closeActivity} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs shrink-0" aria-label="Fechar atividade">
+                      ✕ Fechar
+                    </button>
+                  </div>
+                  <iframe
+                    ref={activityFrameRef}
+                    src={activeActivity.url}
+                    title={activeActivity.name}
+                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                    className="w-full h-[420px] bg-zinc-950 block"
+                  />
                 </div>
               )}
 
@@ -5198,6 +6012,29 @@ export function App() {
                       </button>
                     </div>
                   )}
+                  {slashOpen && (
+                    <div className="mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] shadow-xl max-h-44 overflow-y-auto custom-scroll" aria-label="Comandos do bot">
+                      <p className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Comandos</p>
+                      {slashCommands
+                        .filter((c) => c.name.startsWith(chatText.slice(1).toLowerCase()))
+                        .map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => {
+                              setChatText(`/${c.name} `);
+                              setSlashOpen(false);
+                              chatInputRef.current?.focus();
+                            }}
+                            className="w-full text-left px-3 py-1.5 text-sm hover:bg-white/5"
+                          >
+                            <span className="font-semibold">/{c.name}</span>
+                            <span className="text-[var(--dim)]"> — {c.description}</span>
+                            <span className="block text-xs text-[var(--dim)]">{c.appName}</span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
                   {mentionOpen && (
                     <div className="mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] shadow-xl max-h-44 overflow-y-auto custom-scroll" aria-label="Mencionar membro">
                       <p className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Mencionar</p>
@@ -5237,6 +6074,12 @@ export function App() {
                         return;
                       }
                       setChatError("");
+                      // Slash command registrado: vai para o bot em vez de
+                      // virar mensagem de chat (com print anexado, é chat).
+                      if (!chatImage && slashMatch(chatText)) {
+                        runAppCommandMut.mutate();
+                        return;
+                      }
                       sendMessageMut.mutate();
                     }}
                     className="flex items-center gap-2"
@@ -5269,6 +6112,13 @@ export function App() {
                       onChange={(e) => {
                         const value = e.target.value;
                         setChatText(value);
+                        // Seletor de slash commands (Fase 3): "/..." sem
+                        // espaço ainda filtra os comandos dos bots do grupo.
+                        if (value.startsWith("/") && !value.includes(" ")) {
+                          setSlashOpen(slashCommands.some((c) => c.name.startsWith(value.slice(1).toLowerCase())));
+                        } else {
+                          setSlashOpen(false);
+                        }
                         if (chatError) setChatError("");
                         sendTypingHeartbeat();
                         const pos = e.target.selectionStart ?? value.length;
@@ -5298,6 +6148,7 @@ export function App() {
                       onKeyDown={(e) => {
                         if (e.key === "Escape") {
                           setMentionOpen(false);
+                          setSlashOpen(false);
                           setReplyTo(null);
                         }
                       }}
@@ -5307,7 +6158,7 @@ export function App() {
                       aria-label="Mensagem da sala"
                       className="flex-1 bg-[#09090b]/70 border border-[var(--border)] focus:border-[var(--border-strong)] rounded-xl px-3.5 py-2.5 text-sm outline-none"
                     />
-                    <button type="submit" className={btnPrimary} disabled={sendMessageMut.isPending}>
+                    <button type="submit" className={btnPrimary} disabled={sendMessageMut.isPending || runAppCommandMut.isPending}>
                       Enviar
                     </button>
                   </form>
@@ -5733,6 +6584,15 @@ export function App() {
             savingName={updateDisplayNameMut.isPending}
           />
         </Modal>
+      )}
+
+      {devOpen && sessionToken && (
+        <DeveloperPortal
+          sessionToken={sessionToken}
+          groups={(state?.groups ?? []).map((g) => ({ id: g.id, name: g.name, icon: g.icon }))}
+          onClose={() => setDevOpen(false)}
+          notify={notify}
+        />
       )}
 
       {/* ===== Toasts ===== */}

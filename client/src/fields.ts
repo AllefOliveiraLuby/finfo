@@ -16,7 +16,7 @@ type FieldProps = {
 };
 
 export const FIELDS = {
-  sendMessage: { text: { name: "text", minLength: 1, maxLength: 2000, required: true } },
+  sendMessage: { text: { name: "text", maxLength: 2000 } },
   sendPv: { text: { name: "text", minLength: 1, maxLength: 2000, required: true } },
   updateNickStyle: {
     statusText: { name: "statusText", maxLength: 110 },
@@ -42,5 +42,8 @@ export const FIELDS = {
   changePassword: {
     currentPassword: { name: "currentPassword", minLength: 1, maxLength: 72, required: true },
     newPassword: { name: "newPassword", minLength: 6, maxLength: 72, required: true },
+  },
+  updateDisplayName: {
+    displayName: { name: "displayName", minLength: 1, maxLength: 30, required: true },
   },
 } satisfies Record<string, Record<string, FieldProps>>;
