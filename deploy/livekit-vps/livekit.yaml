@@ -6,7 +6,7 @@ port: 7880
 bind_addresses:
   - ""
 rtc:
-  tcp_port: 7880
+  tcp_port: 7881
   port_range_start: 50000
   port_range_end: 50100
   use_external_ip: true
@@ -14,6 +14,8 @@ turn:
   enabled: true
   domain: ${LIVEKIT_DOMAIN}
   udp_port: 3478
+  relay_range_start: 50101
+  relay_range_end: 50200
   # Sem porta TLS: o TURN simples na 3478 funciona sem certificado.
   # Com porta TLS o livekit-server exige arquivos de certificado TLS
   # e falha com "TURN tls cert required" quando não existem.

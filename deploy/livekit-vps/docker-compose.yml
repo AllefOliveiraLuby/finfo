@@ -17,9 +17,11 @@ services:
       - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
     ports:
       - "7880:7880"
+      - "7881:7881/tcp"
       - "3478:3478/tcp"
       - "3478:3478/udp"
       - "50000-50100:50000-50100/udp"
+      - "50101-50200:50101-50200/udp"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     networks:
