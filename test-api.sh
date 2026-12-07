@@ -1344,6 +1344,38 @@ expect_eq "updateNickStyle com GIF sem Animate (porta antiga liberada)" "['data'
 act x setAvatar "{\"avatarUrl\":\"\",\"token\":\"$TOKEN\"}"
 expect_eq "limpeza final do avatar" "['data']['state']['profile']['avatarUrl']" "None"
 
+# 31. rejoin de voz limpo: voiceJoin apaga sinais velhos do peer (fix do
+# "saí e voltei e ninguém me ouve" — oferta velha reprocessada com o
+# cursor zerado corrompia o peer novo com SDP de sessão morta).
+# Setup próprio: a §29 apagou o grupo original, então E cria um grupo novo
+# e F entra pelo convite.
+act x registerAccount '{"displayName":"Usuário Z","username":"usuario_z","email":"z@teste.com","password":"senha123"}'
+TOKEN_Z=$(has "['data']['token']")
+[ -n "$TOKEN_Z" ] && [ "$TOKEN_Z" != "None" ] && ok "Z registrado (§31)" || bad "E registrado (§31)" "$OUT"
+act x createGroup '{"name":"Grupo Voz Rejoin","icon":"🎙️","tier":"standard","token":"'$TOKEN_Z'"}'
+GID_Z=$(has "['data']['groupId']"); CODE_Z=$(has "['data']['inviteCode']")
+[ -n "$GID_Z" ] && ok "Z cria grupo (§31)" || bad "Z cria grupo (§31)" "$OUT"
+act x registerAccount '{"displayName":"Usuário Y","username":"usuario_y","email":"y@teste.com","password":"senha123"}'
+TOKEN_Y=$(has "['data']['token']")
+act x joinByInvite "{\"code\":\"$CODE_Z\",\"token\":\"$TOKEN_Y\"}"
+expect_eq "Y entra no grupo (§31)" "['data']['groupId']" "$GID_Z"
+act x getState "{\"token\":\"$TOKEN_Z\"}"
+RID_Z=$(has "['data']['groups'][0]['rooms'][0]['id']")
+[ -n "$RID_Z" ] && ok "sala do grupo (§31): $RID_Z" || bad "sala do grupo (§31)" "$OUT"
+act x signalSend "{\"roomId\":\"$RID_Z\",\"fromPeer\":\"peer-y-test\",\"toPeer\":\"peer-z-test\",\"kind\":\"offer\",\"payload\":\"{\\\"type\\\":\\\"offer\\\",\\\"sdp\\\":\\\"v=0 velha\\\"}\",\"token\":\"$TOKEN_Y\"}"
+expect_eq "signalSend velho guardado" "['data']['ok']" "True"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"token\":\"$TOKEN_Z\"}"
+expect_eq "Z vê o sinal velho antes do join" "['data']['signals'].__len__()" "1"
+act x voiceJoin "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"displayName\":\"Usuário Z\",\"pawn\":\"👤\",\"token\":\"$TOKEN_Z\"}"
+[ "$(has "['data']['participants'].__len__()")" -ge 1 ] && ok "Z entra na voz (rejoin)" || bad "Z entra na voz (rejoin)" "$OUT"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"token\":\"$TOKEN_Z\"}"
+expect_eq "voiceJoin apagou o sinal velho de E" "['data']['signals'].__len__()" "0"
+act x signalSend "{\"roomId\":\"$RID_Z\",\"fromPeer\":\"peer-y-test\",\"toPeer\":\"peer-z-test\",\"kind\":\"offer\",\"payload\":\"{\\\"type\\\":\\\"offer\\\",\\\"sdp\\\":\\\"v=0 nova\\\"}\",\"token\":\"$TOKEN_Y\"}"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"token\":\"$TOKEN_Z\"}"
+expect_eq "sinal novo após o join continua chegando" "['data']['signals'].__len__()" "1"
+act x voiceLeave "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"token\":\"$TOKEN_Z\"}"
+expect_eq "Z sai da voz (limpeza)" "['data']['ok']" "True"
+
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
 import sqlite3

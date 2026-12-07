@@ -1,5 +1,57 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-07 20:36 — Preparação da 1.0.3 (só local, nada subido nem publicado)
+
+Versão desktop 1.0.2 → 1.0.3 (`desktop-electron/package.json` + `package-lock.json`, entradas raiz em sincronia; dependências `balanced-match` etc. em 1.0.2 intactas). Verificação independente do pacote de voz das 17:32: typecheck limpo, build OK (bundle `index-djr6ec3v.js`, sha256 `95990a0c…`, diferente do bundle ao vivo da 1.0.2 `index-jk8e4ygs.js`), bateria 427/427 PASS em servidor fresco. ZIP de deploy reconstruído com a mesma lista de 130 arquivos da 1.0.2, copiado idêntico para os dois locais (`files/finfo-standalone.zip` e `files/finfo-standalone/finfo-standalone.zip` — conferir tamanho/md5 no relatório de preparação, pois o tamanho exato muda a cada rebuild); o App.tsx do ZIP contém "Assistir transmissão" e o `package.json` do ZIP já está em 1.0.3.
+
+## Atualização 2026-12-07 17:32 — Voz: rejoin mudo, fechar live só para mim, volume por usuário (próxima versão após a 1.0.2)
+
+Três pedidos do Allef, um pacote só, para a versão seguinte à 1.0.2 (sem bump de versão aqui). **Nada commitado no GitHub, nenhuma tag criada, nada publicado na RTCloud, nenhum build disparado no GitHub Actions — só trabalho local + verificação.**
+
+1. Voz (16:49): "se eu saio da sala de comunicação e volto a pessoa q esta transmitindo ou na sala para de me ouvir ao retornar".
+2. Live (16:50): "Coloca uma opção para a pessoa fechar a live que outra esta transmitindo só pra ela; se ela quiser assistir ela clica em assistir transmissão; igual no discord."
+3. Volume (17:02): "o volume por usuario não esta funcionando, eu n consigo aumentar e nem diminuir o volume de outra pessoa".
+
+### 1. Rejoin mudo — causa raiz e correção
+
+**Causa raiz (3 mecanismos, todos no `useVoice` de `client/src/App.tsx` + `server/src/actions.ts`):**
+- **Principal (determinístico, caso da transmissão):** sair da voz com a tela de outro no ar vira espectador e MANTÉM a conexão P2P com quem transmite ("keeper") em `teardownRoom(true, true)`. Ao voltar, `createPeer` devolvia essa entrada intacta — ela segurava o remetente do microfone ANTIGO, parado na saída — e a faixa nova nunca era adicionada. O outro lado ouvia silêncio.
+- **Borda (sair sem voz):** se o `voiceLeave` falhasse, os sinais velhos sobreviviam; o rejoin zerava o cursor e reprocessava uma oferta velha, corrompendo a conexão nova com SDP de sessão morta.
+- **Corrida (glare):** o rollback era tentado com a oferta local ainda não aplicada (`makingOffer` true, mas signaling "stable") — lançava exceção e a oferta remota caía em silêncio.
+
+**Correção:**
+- `join()`: fecha TODAS as conexões existentes depois de adquirir o microfone e antes do `syncPeers` — o rejoin sempre recria do zero com a faixa nova (a tela volta pela conexão nova, com um piscar breve; a sala LiveKit/SFU não é tocada).
+- `onnegotiationneeded`: desiste se `signalingState !== "stable"` (o caminho da resposta é dono do `setLocalDescription`; o evento dispara de novo quando voltar a "stable").
+- `handleSignal` (oferta): rollback só quando `signalingState === "have-local-offer"`.
+- Servidor `voiceJoin`: apaga os sinais endereçados ao peer que está entrando (atômico com o join, sem corrida com o `voiceLeave`).
+- `playRemote()` / aviso de autoplay bloqueado intactos; `closePeer` continua fechando pc, removendo o elemento de áudio e limpando o analisador.
+
+### 2. Fechar a live só para mim — implementado (estilo Discord)
+
+- **Estado:** `closedScreen { peerId, roomId }` + `prevScreenPeerRef` (só limpa o registro quando a tela some ou troca de transmissor — não enquanto ainda não há tela).
+- **Fechar:** ✕ no cabeçalho do palco (só para quem assiste) e ✕ no PiP (para quem assiste; para quem transmite, o ✕ do PiP só volta ao palco). Na voz, só esconde palco/PiP e o áudio da tela — a conexão e a voz continuam; fora da voz, para de assistir (`stopWatching()`). **Não encerra a transmissão de ninguém.**
+- **Assistir de novo:** a barra de voz mostra `🖥️ ao vivo` no transmissor + botão verde **"▶ Assistir transmissão"**; na voz o palco só remonta (o stream já está fluindo); fora da voz, abre a conexão de espectador de novo. "Encerrar Tela" (do transmissor, acaba a live para todos) não mudou. Minimizar para PiP continua funcionando junto.
+
+### 3. Volume por usuário — causa raiz e correção
+
+**Causa raiz (provada por experimento, não por leitura):** o volume usava `createMediaElementSource(<audio>) -> GainNode -> destino`. Teste isolado no Electron (mesmo stream, mesma página, mesmo contexto): `createMediaStreamSource(stream)` mede RMS **0,7071** (o tom chega); `createMediaElementSource(elemento tocando esse stream)` mede RMS **0** com ganho 1,0 e 0,5 — e o elemento continua tocando direto. Ou seja, no Chromium/Electron o `MediaElementSource` de um elemento tocando **MediaStream** (a voz remota WebRTC) entrega **silêncio** ao grafo, enquanto o elemento segue a 100%: o slider mexia um ganho mudo e nada mudava — nem para cima, nem para baixo, nem o mudo (que só zerava o ganho mudo). O mecanismo em si funciona (teste com WAV: ganho 1 → 0,3536 exato, 0,5 → ~metade, 2 → dobro, 0 → silêncio).
+
+**Correção (novo mecanismo, `applyPeerVolume` + `PeerConn`):**
+- **0–100% (e mudo): volume direto do elemento** (`audioEl.volume = vol/100`, mudo = 0). Sem grafo. Mantém o fone escolhido (`setSinkId`) funcionando.
+- **Acima de 100%: o som sai do STREAM remoto** via `MediaStreamSource(remoteStream) -> GainNode -> destino` (ganho = vol/100) e o elemento fica em 0 — o caminho `MediaStreamSource` é o que comprovadamente entrega o sinal. Quando volta para ≤100%, o grafo é desconectado e o volume volta ao elemento.
+- O grafo só pode ser criado com a faixa no stream: o `ontrack` reaplica o volume quando a faixa remota chega (o nome do peer fica guardado em `entry.peerName`); `closePeer` desconecta fonte+ganho (sem vazar nós); `toggleDeafen` reaplica o volume de cada peer (o grafo lê o stream, não o elemento — só o `muted` do elemento não o calaria).
+- **Áudio da tela não tocado:** o volume da transmissão continua no `video.volume` do palco/PiP, caminho separado e intacto. O `createMediaElementSource` sumiu do código (só resta a menção no comentário que explica por que não usar).
+
+**Limite honesto do novo mecanismo:** acima de 100% o som sai pela saída padrão do sistema (`AudioContext.destination`), não pelo fone escolhido — o `setSinkId` só vale para o elemento. Em 0–100% o fone escolhido continua valendo.
+
+### Verificação local
+
+- **Typecheck — PASSOU** (`bun run typecheck`, servidor + cliente, 0 erros).
+- **Build — PASSOU** (`bun run build`; bundle `index-djr6ec3v.js`).
+- **Bateria da API — 427/427 PASSOU, 0 falhas** (`./test-api.sh http://127.0.0.1:3140 /tmp/finfo-test15.db`, servidor temporário novo, banco limpo; 417 existentes + 10 novos da §31: sinal velho guardado, visto antes do join, `voiceJoin` apaga o sinal velho, sinal novo após o join continua chegando, saída limpa).
+- **Teste de dois Electrons reais (31/31 PASSOU)** — `/tmp/finfo-volume-test.mjs`: duas janelas (A=tom 440Hz, B=tom 660Hz), microfone e tela mockados, instrumentação do grafo de áudio por CDP. Provado: janela abre, `window.finfo` com 14 funções, versão 1.0.2; voz negociada nos dois sentidos (faixas live, elementos tocando); **volume: 50% → elemento em 0,45 sem grafo; 200% → elemento em 0 + grafo com ganho 2 e fonte criada no stream; 100% → elemento de volta a 1; mudo → elemento em 0; desmudo → volta a 1**; **rejoin: A sai e volta, B recebe a faixa renegociada (novo ontrack, faixa live) e A segue com a faixa de B**; **fechar live: palco com a tela de B aparece, ✕ esconde só em A, B segue transmitindo, botão "Assistir transmissão" aparece na barra, clicar reabre o palco**. Teste isolado do mecanismo (fora do app): `el.volume` 1 → 0,3535 / 0,5 → 0,1735 / 0 → 0; ganho 1 → 0,3536 / 0,5 → ~metade / 2 → 0,7069 / 0 → 0.
+- **Limite do ambiente (não do app): o RTP não flui neste sandbox** — até um loopback WebRTC mínimo entre dois `RTCPeerConnection` na mesma página fica em ICE "checking" para sempre (UDP bloqueado; STUN inalcançável). Por isso a sonoridade ponta a ponta (ouvir o tom do outro mudar de volume) não pôde ser medida aqui: as faixas negociam e ficam live, mas `track.muted=true` sem RTP. A prova de sonoridade é em duas partes: a fiação no app (slider → elemento/ganho, 31/31) + o mecanismo isolado (ganho e `el.volume` escalam áudio real com os valores exatos). **Ainda precisa do teste ao vivo no PC do Allef com outra pessoa:** sair da voz e voltar (com alguém transmitindo) e confirmar que o outro volta a ouvir; fechar a live só para si, confirmar que segue para os outros, clicar em "Assistir transmissão" e ver de novo (com áudio da tela); mover o slider do outro para cima e para baixo e confirmar que o volume muda de verdade, e testar o mudo.
+
 ## Atualização 2026-12-07 16:40 — Avatar com foto/GIF + avatares padrão (v1.0.2)
 
 Pedido do Allef (16:21): "Deixa esse campo da coroa para o usuario colocar uma foto ou gif da preferencia dele.. deixe alguns avatares padrão se ele quiser escolher tambem". **Nada commitado no GitHub, nenhuma tag criada, nada publicado na RTCloud, nenhum build disparado no GitHub Actions — só trabalho local + verificação. Mesma versão 1.0.2 do trabalho de auto-start (sem novo bump).**
