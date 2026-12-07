@@ -215,7 +215,7 @@ log "livekit.yaml com os valores reais, sem placeholders."
 
 # ------------------------------------------------ 7. subir LiveKit + Caddy
 log "Subindo LiveKit + Caddy..."
-docker compose up -d
+docker compose up -d --force-recreate
 sleep 5
 docker compose ps
 RODANDO="$(docker compose ps --filter status=running -q | wc -l)"
