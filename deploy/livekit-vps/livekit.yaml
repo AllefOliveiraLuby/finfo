@@ -1,5 +1,7 @@
 # LiveKit — configuração do FinFo
-# As chaves vêm das variáveis de ambiente LIVEKIT_API_KEY / LIVEKIT_API_SECRET.
+# Os valores ${LIVEKIT_DOMAIN}, ${LIVEKIT_API_KEY} e ${LIVEKIT_API_SECRET}
+# são substituídos pelos valores reais pelo install.sh antes de subir
+# (o livekit-server não expande essas variáveis sozinho).
 port: 7880
 bind_addresses:
   - ""

@@ -201,6 +201,18 @@ EOF
 chmod 600 "$ENV_FILE"
 log "Chaves prontas em $ENV_FILE (permissão 600, só na VPS)."
 
+# --------------------------------- 6b. substituir valores no livekit.yaml
+# O livekit-server desta versão NÃO expande ${VAR} no arquivo de config:
+# o erro era apiKey literal "${LIVEKIT_API_KEY}" e secret curto demais.
+# Por isso o instalador grava os valores reais no arquivo antes de subir.
+log "Substituindo os valores reais no livekit.yaml..."
+sed -i "s|\${LIVEKIT_DOMAIN}|$DOMINIO|g; s|\${LIVEKIT_API_KEY}|$API_KEY|g; s|\${LIVEKIT_API_SECRET}|$API_SECRET|g" livekit.yaml
+if grep -q '\${' livekit.yaml; then
+  erro "livekit.yaml ainda tem placeholders \${...} sem substituir."
+  exit 1
+fi
+log "livekit.yaml com os valores reais, sem placeholders."
+
 # ------------------------------------------------ 7. subir LiveKit + Caddy
 log "Subindo LiveKit + Caddy..."
 docker compose up -d
