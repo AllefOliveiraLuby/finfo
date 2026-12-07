@@ -1,5 +1,60 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-07 20:33 — Publicação 1.0.5: LGPD + desvinculação texto/voz (verificação pré-publicação)
+
+Conteúdo da 1.0.5 (já implementado e verificado localmente, nada subido ainda): LGPD (migração 0017, `server/src/lgpd.ts`, `confirmLgpdConsent`/`exportMyData`/`deleteMyAccount`, gate `needsLgpdConsent`, rotas `/privacidade` e `/termos`, docs `lgpd-*.md`) + migração 0018 (backfill dos 100 primeiros + índice único da 0011) + clique no canal de voz troca SÓ a voz (sem `setActiveRoomId`).
+- Bump de versão: `desktop-electron/package.json` e `package-lock.json` 1.0.4 → 1.0.5 (só a versão do pacote raiz; um `sed` global quase subiu a dependência `globalthis` 1.0.4 → 1.0.5 no lock — revertido na hora, conferido: lock tem 1.0.5 só nas linhas 3 e 9).
+- Re-verificação para a publicação: typecheck limpo (server + client), build OK — bundle `index-cdakv322.js` (538.906 bytes, sha256 `dc560e933096895f292f271c4fe8a2261806105e6923636b71477d597178b90d`, mesmo hash do build da LGPD, pois o client não mudou no bump).
+- Bateria completa re-rodada: **510/510 PASS, 0 falhas** (servidor fresco na porta 3151, banco limpo `/tmp/finfo-test-105.db`; 457 existentes + 53 da §35 LGPD).
+- ZIP de deploy reconstruído com o mesmo conjunto de arquivos do ZIP da 1.0.4 + LICENSE na raiz, `docs/lgpd-*.md`, `drizzle/0017`, `drizzle/0018`, `server/src/lgpd.ts`, `desktop-electron/scripts/repack-signed-installer.cjs` (o workflow da SignPath já estava no GitHub, mas não no ZIP da 1.0.4); as duas cópias do ZIP mantidas byte-idênticas (meta + dentro do repo).
+
+## Atualização 2026-12-07 20:33 — Correção das migrações 0011/0016/0017: instruções perdidas pelo migrador + `when` fora de ordem (só local)
+
+Achado: o migrador Drizzle (`drizzle-orm/bun-sqlite/migrator`, v0.45.2) divide cada `.sql` por `--> statement-breakpoint` e executa cada pedaço com `prepare` — que compila só a PRIMEIRA instrução do pedaço e ignora o resto em silêncio. Arquivos sem marcadores perdem tudo depois da primeira instrução. Auditoria de todos os `.sql`: só 0011 e 0016 estavam sem marcadores (0017 já tinha, e a bateria §35 confirma as 4 colunas num banco limpo — o relato inicial de "só a primeira coluna" era da primeira versão da 0017, antes dos marcadores).
+- 0016 (`ALTER` + `UPDATE` de backfill): só o ALTER rodou — o backfill dos 100 primeiros nunca aconteceu em lugar nenhum.
+- 0011 (`ALTER` + `CREATE UNIQUE INDEX members_group_user_unique`): só o ALTER rodou — o índice único nunca foi criado.
+- Regra nova: nunca edite uma migração já aplicada no lugar — o migrador não confere hash, ele só roda entradas com `when` maior que a última aplicada; editar não faria a instrução perdida rodar em produção.
+
+Correção — migração nova `drizzle/0018_powers_backfill_member_index.sql` (3 instruções, sem comentários no arquivo: um pedaço só de comentário quebra o `prepare` com "Invalid SQL statement", e citar o texto do marcador num comentário parte o arquivo no lugar errado):
+1. `UPDATE users SET powers_free=1 WHERE id IN (SELECT id ... ORDER BY created_at, id LIMIT 100)` — idempotente.
+2. `DELETE FROM members` duplicados (`user_id NOT NULL`, mantém `MIN(id)`; linhas legadas com NULL preservadas) — para o índice não falhar num banco com duplicatas.
+3. `CREATE UNIQUE INDEX IF NOT EXISTS members_group_user_unique ON members (group_id, user_id)`.
+
+Armadilha do `when` (journal): o migrador só roda entradas com `when` maior que o maior `created_at` já registrado — e a 0015 tem `when = 1796745600000`, maior que o tempo real de hoje. Com os `when` originais, 0017 (1796685068126) e 0018 (1796685932812) seriam PULADAS em produção (banco que já tem a 0015), mesmo com os marcadores certos. Corrigido: 0017 → `1796745600001`, 0018 → `1796745600002` (ordem preservada, acima do máximo existente).
+
+### Verificação da 0018 (banco limpo + banco existente, servidor real)
+- Banco limpo: boot aplica 0001–0018; `users` tem as 12 colunas (inclui `powers_free` + 4 da LGPD); índice existe; `registerAccount` com DOB+aceites retorna token (o erro "no column named consent_privacy_at" não ocorre).
+- Banco existente (teste em duas fases: boot sem a 0018 → 150 usuários + 2 membros duplicados + 1 membro NULL → boot com a 0018): exatamente os 100 mais antigos com `powers_free=1` (max `created_at` com grant 1000099, min sem grant 1000100); duplicata removida (`mem-dup-b` fora, `mem-dup-a` fica); linha NULL preservada; índice criado; servidor saudável.
+- Bateria completa re-rodada com a 0018 presente: **510/510 PASS, 0 falhas** (servidor fresco, banco limpo; mesma contagem da entrada anterior — nenhum teste quebrou com o índice único).
+
+## Atualização 2026-12-07 20:24 — LGPD: idade mínima (18+), consentimento, exportação e exclusão (só testes — nada subido nem publicado)
+
+Pacote LGPD já implementado (migração 0017, `server/src/lgpd.ts`, actions `confirmLgpdConsent`/`exportMyData`/`deleteMyAccount`, gate `needsLgpdConsent` + `lgpd` no `loadState`, GET `/privacidade` e `/termos`). Este trabalho foi SÓ a bateria de testes: **nada commitado no GitHub, nenhuma tag criada, nada publicado na RTCloud, nenhum código de produto alterado** — só `test-api.sh` e este relatório.
+
+### Adaptação do harness que o pacote exigiu (não é bug do código)
+- `registerAccount` agora exige `dateOfBirth` (18+) + `acceptedPrivacy` + `acceptedTerms` — validação no servidor, antes de qualquer outra checagem. As 9 chamadas de `registerAccount` já existentes na bateria (§2b, §3, §4, §17, §22 ×2, §26, §32 ×2) não levavam esses campos e passariam a falhar todas. Todas receberam `dateOfBirth: 631152000000` (1990-01-01, 36 anos) + os dois aceites `true`. Sem essa adaptação a bateria inteira quebrava no §2b; a regra nova é o comportamento contratado, não um defeito.
+
+### Seção nova §35 (53 checks)
+1. **Migração 0017:** `PRAGMA table_info(users)` num banco limpo tem as 4 colunas (`date_of_birth`, `consent_privacy_at`, `consent_terms_at`, `consent_version`) — os marcadores `--> statement-breakpoint` funcionaram; o teste falha explicitamente aqui se faltar coluna.
+2. **Cadastro menor de 18 rejeitado** (DOB de 15 anos → "Você precisa ter 18 anos ou mais para criar uma conta no FinFo.").
+3. **Cadastro sem aceite rejeitado** — sem nenhum aceite e com só um dos dois (`acceptedTerms: false` → "Você precisa aceitar a Política de Privacidade e os Termos de Uso para criar a conta.").
+4. **Cadastro sem data de nascimento rejeitado** ("Informe sua data de nascimento."). Os 4 cadastros rejeitados não criaram nenhuma linha em `users`.
+5. **Cadastro válido registra o consentimento:** token criado; `getState` devolve `needsLgpdConsent: false`, `lgpd.policyVersion "1.0"`, DPO "Allef Oliveira" / "allef.oliveira.silva@gmail.com", `consent.version "1.0"` com `privacyAt`/`termsAt` preenchidos; no banco, `date_of_birth = 631152000000` e `consent_version = "1.0"`.
+6. **Conta legada:** conta válida com DOB/consentimento zerados direto no banco → `needsLgpdConsent: true`, `consent: null`, `policyVersion` continua "1.0". `confirmLgpdConsent` de menor rejeitado, sem aceite rejeitado; válido desbloqueia (`ok: true`, `state.needsLgpdConsent: false`, `consent.version "1.0"`), confirmado por `getState` depois.
+7. **Exportação isolada (`exportMyData`):** usuários A e B no mesmo grupo, cada um com a sua mensagem. O export de A traz a própria mensagem e o próprio e-mail, `policyVersion "1.0"`, `consent.version "1.0"` e `sharedData.fields` com `powers` — e NÃO contém o texto da mensagem de B nem o e-mail dele (verificado no JSON inteiro, não só nos campos); o simétrico vale para o export de B. Export sem sessão rejeitado ("Sessão expirada").
+8. **Exclusão (`deleteMyAccount`):** sem `confirm: true` rejeitado ("Confirme a exclusão…") e a conta continua logando; com `confirm: true` → `ok: true`, login posterior recusa "Conta não encontrada", token morto vê 0 grupos. No banco: linha de `users` some, a mensagem de B vira `sender_id "deleted"` / `sender_name "Usuário excluído"`, a mensagem de A fica intacta, o grupo continua existindo e não sobra sessão órfã. (Detalhe pego pelo teste: o nome de remetente de A é "Export A (Fundador)" — sufixo de cargo do snapshot — não "Export A"; a asserção foi corrigida para o prefixo, era erro do teste, não do código.)
+9. **GET `/privacidade` e `/termos`:** ambos 200, com conteúdo real (>1000 bytes), DPO e "18 anos" no texto. Os dois `.md` existem em `docs/`, e o teste confirma que veio o conteúdo deles — não o fallback: "não vende dados" só existe na política e "Limitação de responsabilidade" só existe nos termos.
+
+### Verificação local
+- **Typecheck — PASSOU** (`bun run typecheck`, servidor + cliente, 0 erros).
+- **Build — PASSOU** (`bun run build`; bundle `index-cdakv322.js`, 538.906 bytes, sha256 `dc560e93…`, diferente do bundle da 1.0.4 `index-qbb2arwn.js`).
+- **Bateria — 510/510 PASS, 0 falhas** (`./test-api.sh http://127.0.0.1:3149 /tmp/finfo-test-lgpd.db`, servidor fresco, banco limpo; 457 existentes + 53 novos da §35; servidor parado e DB temporário apagado depois). Primeira rodada deu 509/510: a única falha era a asserção do nome de A descrita acima (erro do teste, corrigido; nada no código mudou entre as rodadas).
+
+### Ainda precisa de teste ao vivo (PC dele, com outra pessoa)
+- A tela de aceite do consentimento no app (conta legada / primeiro login via Google): aparece antes de entrar, bloqueia sem os dois aceites e sem 18+, e some depois do aceite.
+- A seção Privacidade em Configurações do sistema (o que o `getState` devolve) e os links para `/privacidade` e `/termos` dentro do app.
+- Exportar os próprios dados e excluir a conta pelo app instalado (não só pela API).
+
 ## Atualização 2026-12-07 19:29 — FinFo 1.0.4: tela cheia, engrenagem no trilho, powers dos 100 primeiros, Coins pausados, tela preta do espectador, recuperação de áudio, canais estilo Discord, só o jogo, adicionar amigo
 
 Lote de 9 itens pedidos pelo Allef entre 18:27 e 18:54, para a versão 1.0.4. **Nada commitado no GitHub, nenhuma tag criada, nada publicado na RTCloud — só trabalho local + verificação.** Versão desktop 1.0.3 → 1.0.4 (`desktop-electron/package.json` + `package-lock.json`, entradas raiz em sincronia; dependências em 1.0.2 intactas).
