@@ -44,7 +44,7 @@ reais — só para provar o endpoint): `LIVEKIT_URL=wss://livekit.teste.exemplo`
 |---|---|---|
 | 1 | `GET /health` → `{ok, app:"FinFo", powers:171, googleConfigured:false, liveKitConfigured:true, db:"ok"}` | PASS |
 | 2–4 | Estado inicial: 0 grupos, 0 Coins, 0 powers | PASS |
-| 5–6 | Registro cria conta + token; username `allef_teste` | PASS |
+| 5–6 | Registro cria conta + token; username `usuario_teste` | PASS |
 | 7 | Registro duplicado rejeitado ("já está em uso") | PASS |
 | 8 | `getSession` devolve a conta | PASS |
 | 9 | Login com senha errada rejeitado ("Senha incorreta") | PASS |
@@ -99,10 +99,10 @@ Rust (`cargo`/`rustc`) nesta máquina Linux, e o instalador é Windows — o
   fallback.
 - **Voz real e microfone:** sem microfone/navegador aqui; só a sinalização
   foi testada (item 4). O problema de microfone do espaço ao vivo (2026-12-05)
-  continua sem confirmação do Allef.
+  continua sem confirmação manual.
 - **Zoom:** a correção do Zoom no espaço ao vivo nunca foi verificada;
   nada mudou nisso aqui.
-- **Google OAuth real:** sem client ID do Allef, só o caminho 503 foi
+- **Google OAuth real:** sem client ID configurado, só o caminho 503 foi
   testado. O fluxo completo precisa do client ID/secret dele.
 - **Deploy na RTCloud:** não feito (conta dele; nada foi criado ou
   publicado por aqui). O `package-lock.json` (84 pacotes, com
