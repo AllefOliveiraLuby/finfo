@@ -85,6 +85,16 @@ código, valida o `id_token` (aud = client ID, e-mail verificado) → cria ou
 acha a conta (`provider=google`) → sessão de 30 dias. Login por
 usuário/senha continua funcionando sem nada disso.
 
+> Origem do callback: o app roda atrás do proxy da RTCloud na porta 80,
+> então a origem é a mesma nos dois passos do OAuth — `PUBLIC_URL` (se
+> definida) > `RTCLOUD_URL` (preenchida pela RTCloud com `https://...`) >
+> cabeçalho `x-forwarded-proto` do proxy. Se o redirect_uri da troca do
+> code for diferente do pedido, o Google devolve `redirect_uri_mismatch`
+> e o login falha. O state anti-CSRF vai num cookie HttpOnly de 10 min,
+> para o login não morrer se o processo reiniciar no meio. Falhas no
+> callback são registradas no log do servidor (`[finfo] Falha no callback
+> do Google: <motivo>`) e a tela de login mostra o motivo ao usuário.
+
 ## Layout estilo Discord
 
 - **Trilho de 72px** à esquerda: botão FinFo "F", ícones dos grupos, "+"
