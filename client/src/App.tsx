@@ -3023,6 +3023,42 @@ export function App() {
     chatInputRef.current?.focus();
   };
 
+  // Hooks SEMPRE antes dos early returns abaixo: o React exige a mesma
+  // ordem de hooks em todo render. Estes três useCallbacks ficavam depois
+  // dos returns (tela de login / "Verificando..." / sem grupos) e quebravam
+  // o app com o erro #310 ("Rendered more hooks than during the previous
+  // render") assim que o usuário logado chegava à tela principal.
+  const doChatSearch = useCallback(async () => {
+    if (!room || !chatSearch.trim()) return;
+    try {
+      const res = await api.searchMessages({ roomId: room.id, query: chatSearch.trim() });
+      setSearchResults(res.messages);
+    } catch (e) {
+      onErr(e);
+    }
+  }, [room, chatSearch]);
+
+  // Menções @ (Task 7): insere "@Nome " no lugar do "@..." digitado.
+  const insertMention = useCallback((name: string) => {
+    const pos = chatInputRef.current?.selectionStart ?? chatText.length;
+    const before = chatText.slice(0, pos);
+    const after = chatText.slice(pos);
+    setChatText(before.replace(/@[^@]{0,40}$/, `@${name} `) + after);
+    setMentionOpen(false);
+    chatInputRef.current?.focus();
+  }, [chatText]);
+
+  // Anexar print (Task 1): arquivo ou Ctrl+V, com redução antes de enviar.
+  const handleChatImageFile = useCallback(async (file: File) => {
+    try {
+      const dataUrl = await processChatImage(file);
+      setChatImage(dataUrl);
+      setChatImageName(file.name || "print");
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : "Não consegui anexar essa imagem.");
+    }
+  }, []);
+
   if (!sessionToken) {
     return <AuthScreen onAuthed={handleAuthed} googleError={googleError} />;
   }
@@ -3110,16 +3146,6 @@ export function App() {
   const memberBaseNames = group.members.map((m) => baseMemberName(m.name));
   const selfBase = baseMemberName(account.displayName);
 
-  const doChatSearch = useCallback(async () => {
-    if (!room || !chatSearch.trim()) return;
-    try {
-      const res = await api.searchMessages({ roomId: room.id, query: chatSearch.trim() });
-      setSearchResults(res.messages);
-    } catch (e) {
-      onErr(e);
-    }
-  }, [room, chatSearch]);
-
   // Linha de conversa privada (Task 6): usada na coluna de Amigos e na
   // coluna do grupo — última mensagem + indicador de mensagem nova.
   const dmThreads = pvThreadsQuery.data?.threads ?? [];
@@ -3146,27 +3172,6 @@ export function App() {
       </button>
     );
   };
-
-  // Menções @ (Task 7): insere "@Nome " no lugar do "@..." digitado.
-  const insertMention = useCallback((name: string) => {
-    const pos = chatInputRef.current?.selectionStart ?? chatText.length;
-    const before = chatText.slice(0, pos);
-    const after = chatText.slice(pos);
-    setChatText(before.replace(/@[^@]{0,40}$/, `@${name} `) + after);
-    setMentionOpen(false);
-    chatInputRef.current?.focus();
-  }, [chatText]);
-
-  // Anexar print (Task 1): arquivo ou Ctrl+V, com redução antes de enviar.
-  const handleChatImageFile = useCallback(async (file: File) => {
-    try {
-      const dataUrl = await processChatImage(file);
-      setChatImage(dataUrl);
-      setChatImageName(file.name || "print");
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : "Não consegui anexar essa imagem.");
-    }
-  }, []);
 
   return (
     <ZoomContext.Provider value={group.isSupreme || ownedPowerSet.has("zoom")}>
