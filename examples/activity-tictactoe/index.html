@@ -1,0 +1,164 @@
+<!doctype html>
+<!-- Atividade de exemplo do FinFo (Fase 4): Jogo da Velha.
+  --
+  -- Uma única página estática, sem build: carrega o FinFo Activity SDK
+  -- de /activity-sdk.js e fala com o FinFo por postMessage (ver
+  -- client/src/activity-sdk.ts e docs/finfo-api.md §4).
+  --
+  -- Como usar: sirva este arquivo em qualquer lugar (ex.: python3 -m
+  -- http.server) e registre a URL como atividade de uma aplicação no
+  -- Portal do Desenvolvedor — https://... ou http://localhost... — com
+  -- o bot da aplicação instalado no grupo. Depois lance a atividade
+  -- pela barra de voz de uma sala.
+  --
+  -- A origem do FinFo vem de ?finfo=<origem> (padrão
+  -- http://127.0.0.1:3000): o SDK é carregado dessa origem.
+  --
+  -- Limite honesto desta demonstração: o jogo é LOCAL (você contra o
+  -- robô "FinFo", no seu navegador). O placar é mostrado como presença
+  -- (setActivity), mas não há estado partilhado entre jogadores: dois
+  -- usuários lançando a atividade veem jogos independentes. Estado
+  -- partilhado precisaria de um endpoint de estado da atividade, fora
+  -- da Fase 4.
+-->
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Jogo da Velha — Atividade FinFo</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #1b1b22; color: #f4f4f5; margin: 0; padding: 16px; text-align: center; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p { font-size: 13px; color: #a1a1aa; margin: 4px 0; }
+  .board { display: grid; grid-template-columns: repeat(3, 84px); gap: 6px; justify-content: center; margin: 16px auto; }
+  .cell { width: 84px; height: 84px; font-size: 40px; font-weight: bold; background: #27272a; border: 1px solid #3f3f46; border-radius: 12px; color: #f4f4f5; cursor: pointer; }
+  .cell:disabled { cursor: default; opacity: 0.85; }
+  .cell.win { background: #065f46; border-color: #10b981; }
+  button.reset { padding: 8px 16px; border-radius: 10px; border: 1px solid #3f3f46; background: #27272a; color: #f4f4f5; cursor: pointer; font-weight: bold; }
+  #ctx { font-size: 12px; color: #a1a1aa; background: #27272a; border-radius: 10px; padding: 8px; margin: 12px auto; max-width: 420px; text-align: left; white-space: pre-wrap; word-break: break-word; }
+  #status { font-weight: bold; min-height: 20px; }
+</style>
+</head>
+<body>
+  <h1>⭕ Jogo da Velha ❌</h1>
+  <p>Você (X) contra o robô FinFo (O). Atividade de exemplo — jogo local.</p>
+  <p id="status">Sua vez (X)</p>
+  <div class="board" id="board"></div>
+  <p id="score">Você 0 × 0 FinFo</p>
+  <button class="reset" id="again">Jogar de novo</button>
+  <div id="ctx">A ligar ao FinFo…</div>
+  <script>
+    var params = new URLSearchParams(location.search);
+    var finfoOrigin = (params.get("finfo") || "http://127.0.0.1:3000").replace(/\/$/, "");
+    var script = document.createElement("script");
+    script.src = finfoOrigin + "/activity-sdk.js";
+    script.onload = start;
+    script.onerror = function () {
+      document.getElementById("ctx").textContent = "Não consegui carregar o SDK de " + finfoOrigin + "/activity-sdk.js — confira a origem com ?finfo=<origem-do-FinFo>.";
+    };
+    document.head.appendChild(script);
+
+    var wins = 0, losses = 0, draws = 0;
+    var board = Array(9).fill("");
+    var over = false;
+    var cells = [];
+
+    function setPresence() {
+      if (!window.FinfoActivity) return;
+      window.FinfoActivity.setActivity({
+        name: "Jogo da Velha",
+        details: "Você " + wins + " × " + losses + " FinFo",
+        state: over ? "Fim de jogo" : "Jogando",
+      });
+    }
+
+    function render() {
+      board.forEach(function (v, i) {
+        cells[i].textContent = v;
+        cells[i].disabled = over || v !== "";
+      });
+      document.getElementById("score").textContent = "Você " + wins + " × " + losses + " FinFo" + (draws ? " (" + draws + " empates)" : "");
+    }
+
+    function winner(b) {
+      var lines = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+      for (var k = 0; k < lines.length; k++) {
+        var a = lines[k][0], c = lines[k][1], d = lines[k][2];
+        if (b[a] && b[a] === b[c] && b[a] === b[d]) return { who: b[a], line: lines[k] };
+      }
+      return b.every(Boolean) ? { who: "empate", line: [] } : null;
+    }
+
+    function finish(result) {
+      over = true;
+      var status = document.getElementById("status");
+      if (result.who === "X") { wins++; status.textContent = "Você venceu! 🎉"; }
+      else if (result.who === "O") { losses++; status.textContent = "O FinFo venceu. Tente de novo!"; }
+      else { draws++; status.textContent = "Empate!"; }
+      result.line.forEach(function (i) { cells[i].classList.add("win"); });
+      setPresence();
+      render();
+    }
+
+    function robotMove() {
+      if (over) return;
+      var free = board.map(function (v, i) { return v === "" ? i : -1; }).filter(function (i) { return i >= 0; });
+      if (free.length === 0) return;
+      var pick = free[Math.floor(Math.random() * free.length)];
+      board[pick] = "O";
+      var result = winner(board);
+      if (result) finish(result);
+      else document.getElementById("status").textContent = "Sua vez (X)";
+      render();
+    }
+
+    function reset() {
+      board = Array(9).fill("");
+      over = false;
+      cells.forEach(function (c) { c.classList.remove("win"); });
+      document.getElementById("status").textContent = "Sua vez (X)";
+      setPresence();
+      render();
+    }
+
+    function buildBoard() {
+      var el = document.getElementById("board");
+      for (var i = 0; i < 9; i++) {
+        (function (i) {
+          var b = document.createElement("button");
+          b.className = "cell";
+          b.addEventListener("click", function () {
+            if (over || board[i] !== "") return;
+            board[i] = "X";
+            var result = winner(board);
+            if (result) { finish(result); return; }
+            document.getElementById("status").textContent = "FinFo pensando…";
+            render();
+            setTimeout(robotMove, 400);
+          });
+          cells.push(b);
+          el.appendChild(b);
+        })(i);
+      }
+      document.getElementById("again").addEventListener("click", reset);
+      render();
+    }
+
+    function start() {
+      buildBoard();
+      window.FinfoActivity.getContext().then(function (ctx) {
+        document.getElementById("ctx").textContent =
+          "Ligado ao FinFo como " + ctx.user.displayName + " (@" + ctx.user.username + ")\n" +
+          "Grupo: " + ctx.group.name + " • Sala: " + ctx.room.name + "\n" +
+          "Na voz: " + (ctx.voice.inVoice ? "sim" : "não") + " • Atividade: " + ctx.activity.name;
+        setPresence();
+      }).catch(function (e) {
+        document.getElementById("ctx").textContent = "SDK carregado, mas sem contexto do FinFo: " + e.message;
+      });
+      window.FinfoActivity.onEvent("closed", function () {
+        document.getElementById("status").textContent = "O painel foi fechado pelo FinFo.";
+      });
+    }
+  </script>
+</body>
+</html>
