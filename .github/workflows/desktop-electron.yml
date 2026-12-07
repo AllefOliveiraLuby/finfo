@@ -14,11 +14,20 @@
 # 2026-12-07: releases públicas são baixáveis anonimamente, então o
 # updater funciona sem token.
 #
+# Assinatura de código (SignPath Foundation, grátis para open source):
+# quando a SignPath estiver configurada (ver desktop-electron/README.md,
+# "Assinatura de código (SignPath)"), o instalador é enviado para
+# assinatura DEPOIS do build e o `.exe` assinado substitui o sem assinatura
+# em dist/ ANTES da publicação — com `.blockmap` e `latest.yml`
+# regenerados a partir do arquivo assinado
+# (desktop-electron/scripts/repack-signed-installer.cjs), para o updater
+# continuar funcionando. Sem a configuração da SignPath, os passos de
+# assinatura são pulados e o workflow se comporta EXATAMENTE como antes
+# (instalador sem assinatura, publicação idêntica).
+#
 # Limitações conhecidas (ver desktop-electron/README.md):
-# - Sem assinatura de código: o Windows SmartScreen mostra
-#   "Editor desconhecido" na primeira instalação (mesmo aviso do Tauri).
-#   Para assinar, um certificado pago e os secrets WINDOWS_CERTIFICATE /
-#   WINDOWS_CERTIFICATE_PASSWORD (ver desktop/README.md do Tauri).
+# - Sem a SignPath configurada, o Windows SmartScreen mostra
+#   "Editor desconhecido" na primeira instalação.
 name: Desktop Electron (Windows .exe)
 
 on:
@@ -29,6 +38,9 @@ on:
 
 permissions:
   contents: write
+  # A action da SignPath usa o GITHUB_TOKEN para ler os detalhes do job e
+  # baixar o artefato (action:read + content:read).
+  actions: read
 
 jobs:
   build-windows:
@@ -56,6 +68,44 @@ jobs:
         # --publish never: a publicação na release é feita pelo passo
         # "Publicar na Release" abaixo, não pelo electron-builder.
         run: npm run dist
+
+      # --- Assinatura de código (SignPath) — tudo aqui é opcional: o `if`
+      # do passo de upload só deixa passar quando organização + projeto +
+      # política + artefato + token existem; os dois passos seguintes só
+      # rodam quando o upload passou (outcome == 'success'). Sem a
+      # configuração, o instalador segue sem assinatura e o resto do
+      # workflow é idêntico a antes. ---
+      - name: Enviar instalador sem assinatura para o SignPath
+        id: upload-unsigned-installer
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_POLICY_SLUG != '' && vars.SIGNPATH_ARTIFACT_SLUG != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: finfo-windows-installer-unsigned
+          path: desktop-electron/dist/*.exe
+          if-no-files-found: error
+
+      - name: Assinar o instalador (SignPath)
+        if: ${{ steps.upload-unsigned-installer.outcome == 'success' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: desktop-electron/dist-signed
+
+      - name: Trocar pelo instalador assinado e regenerar latest.yml + .blockmap
+        if: ${{ steps.upload-unsigned-installer.outcome == 'success' }}
+        working-directory: desktop-electron
+        # O script falha (e o workflow também) se o arquivo assinado não
+        # for encontrado, for igual ao sem assinatura, ou se latest.yml /
+        # .blockmap não baterem com o arquivo assinado — nesse caso a
+        # publicação não acontece, porque um passo com falha impede os
+        # passos seguintes.
+        run: node scripts/repack-signed-installer.cjs dist-signed dist
 
       - name: Publicar na Release
         uses: softprops/action-gh-release@v2
