@@ -1,5 +1,37 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-07 13:28 — Áudio de voz: "não escuto o outro usuário" + Configurações do sistema (Voz e Vídeo)
+
+Pedidos do Allef (13:28): não consegue ouvir o outro usuário na voz; quer escolher o som de entrada e o som de saída; quer escolher Microfone e Fone. Refinamento (13:28): as opções de sistema ficam iguais às do Discord, dentro de um lugar chamado "Configurações do sistema" — janela com categorias na lateral (Minha Conta, Voz e Vídeo, Aparência), aberta pela engrenagem ⚙️ junto ao painel do usuário. **Nada commitado, publicado ou implantado — só trabalho local + verificação.**
+
+### Causa encontrada do "não escuto o outro usuário"
+- **Causa principal — autoplay sem `play()` explícito, sem retry e sem aviso:** o áudio remoto de cada peer é um `<audio autoplay>` criado em `createPeer` (`client/src/App.tsx`) e o `srcObject` é ligado no `ontrack`. O código confiava SÓ no atributo `autoplay`. O Chrome só deixa tocar áudio com som depois de um gesto do usuário (ou MEI alto) — e a faixa remota costuma chegar segundos depois do clique de entrar na voz (voiceJoin + poll de sinalização de 1,2 s + troca oferta/resposta + ICE), quando a ativação transitória já expirou; quando o OUTRO entra depois de nós, nem gesto recente há. O autoplay era recusado em silêncio, sem erro, sem retry e sem nada na tela: o elemento ficava pausado para sempre. Por isso o outro usuário aparecia na sala (presença e indicador de fala ok) mas não se ouvia nada.
+- **Causa secundária — AudioContext suspenso na cadeia de ganho:** quando o volume individual de um peer sai de 100% (ou o peer é silenciado), `applyPeerVolume` desvia o `<audio>` por `createMediaElementSource → GainNode → AudioContext.destination`. Se esse contexto estiver suspenso (criado fora de um gesto, ex.: no heartbeat), o som não sai mesmo com o elemento "tocando", e nada o retomava depois.
+- Descartados na auditoria: o `<div>` hospedeiro dos áudios é renderizado sempre (linha do `registerAudioHost`); o volume remoto padrão é 100% (não 0) e a persistência só grava o que o usuário moveu; o `ontrack` ligava o `srcObject` corretamente; a faixa local é adicionada ao peer antes do `voiceJoin` (microfone adquirido primeiro no `join`); surdo/mudo seguem as regras existentes.
+
+### Correção do áudio remoto
+- `client/src/App.tsx` (`useVoice`): novo `playRemote(entry)` — dá `play()` de verdade quando a faixa remota chega (`ontrack`) e retoma o `AudioContext` antes (para a cadeia de ganho não ficar muda). A recusa `NotAllowedError` acende a flag `audioBlocked`, que mostra um aviso âmbar na barra de voz ("🔇 O navegador bloqueou o áudio da voz") com botão "🔊 Liberar som" (`resumeRemoteAudio`: retoma o contexto + `play()` em todos os áudios remotos). Enquanto bloqueado, qualquer clique/tecla do usuário tenta liberar o som automaticamente.
+- Nada mudou no volume 0.6 dos sons nem no "não toca para quem entra/sai" nem no comportamento de surdo/mudo.
+
+### Parte 2 — Microfone e Fone (em Configurações → Voz e Vídeo)
+- `useVoice`: novo `outputDevices`/`selectedOutputId`/`selectOutput`/`refreshOutputDevices` com `setSinkId` aplicado a todos os áudios remotos (e aos próximos, no `createPeer`) e aos sons de entrada/saída; persistência em `finfo_output_device` ("" = padrão do sistema); `supportsOutputSelection` esconde o seletor com aviso em navegadores sem `setSinkId` (Safari/Firefox).
+- `selectMic` exposto agora troca no meio da chamada: adquire o novo microfone e faz `replaceTrack` em todas as conexões, sem sair da voz; fora da voz só grava a escolha. Se o novo microfone falhar, a chamada segue com o antigo e a seleção volta (persistência `tracfe_mic_device`, como antes).
+- Dispositivo desconectado (`devicechange`): microfone escolhido sumiu → volta ao padrão e re-adquire sem quebrar a chamada; fone escolhido sumiu → volta à saída padrão do sistema.
+
+### Parte 3 — Som de entrada e de saída (em Configurações → Voz e Vídeo)
+- Novas opções `VOICE_CUE_SOUNDS`: Divine (PoE), Chaos (PoE), Sino e Pop (novos `client/src/sounds/sino.wav` e `pop.wav`, sintetizados no mesmo padrão do `chaos-saida.wav`) e Nenhum. `playVoiceCue` usa o som escolhido (padrões mantidos: Divine na entrada, Chaos na saída); "Nenhum" silencia; o toggle de sons e o surdo continuam valendo.
+- Persistência em `finfo_join_sound` / `finfo_leave_sound`; cada seletor tem botão "▶️ Ouvir" (prévia; ignora o toggle, pois é teste manual; respeita o fone escolhido).
+
+### Configurações do sistema (novo)
+- Botão ⚙️ no painel do usuário (embaixo à esquerda, ao lado dos controles de voz) abre a janela "Configurações do sistema": categorias na lateral esquerda — **Minha Conta**, **Voz e Vídeo**, **Aparência** — conteúdo à direita; Esc fecha; a aba lembrada na sessão é a que reabre. O clique no nome da conta (painel, cabeçalho e lista de membros) também abre as Configurações na aba Minha Conta.
+- Centralizado para lá o que estava espalhado: seletor de microfone da barra de voz, botões 🎧 (redução de ruído) e 🔔 (sons de voz) do painel do usuário e da barra de voz, e o menu de temas 🎨 do cabeçalho (agora em Aparência: Dark, Grafite, Nebula). O painel do usuário ficou só com os controles da chamada (mudo, surdo, tela, sair) + ⚙️, como no Discord. O texto de erro do microfone agora aponta Configurações → Voz e Vídeo, e o alerta de erro ganhou botão "⚙️ Trocar microfone em Configurações → Voz e Vídeo".
+
+### Verificação local
+- **Typecheck — PASSOU** (`bun run typecheck`, servidor + cliente, 0 erros; 3 erros intermediários corrigidos: nome duplicado `setJoinSound`/`setLeaveSound` e tipo do tema).
+- **Build — PASSOU** (`bun run build`; os 4 sons — divine, chaos, sino, pop — estão em `client/dist/assets/`).
+- **Bateria da API — 403/403 PASSOU, 0 falhas** (`./test-api.sh http://127.0.0.1:3124 /tmp/finfo-test2.db` contra servidor temporário novo, banco limpo). Nenhuma mudança no servidor; áudio/dispositivos são client-side e **não são testáveis via API — declarado aqui**.
+- **Sem testar ao vivo (falta navegador real, com duas pessoas):** ouvir o outro usuário (a correção depende do comportamento de autoplay do Chrome, que não existe no ambiente de teste), trocar microfone/fone no meio da chamada, trocar os sons de entrada/saída e ouvir a prévia, abrir as Configurações pela engrenagem e navegar pelas 3 categorias, aviso de áudio bloqueado e botão "Liberar som".
+
 ## Atualização 2026-12-07 13:05 — Perfil com powers (estilo xat), menu de botão direito, excluir grupo e permissão de tags
 
 Pedidos do Allef (13:04): smilies/powers saem da barra e vão para o perfil do usuário; chat com menu de botão direito igual ao Discord; excluir grupo só pelo admin; tags só pelo admin ou quem tem permissão. **Nada commitado, publicado ou implantado — só trabalho local + verificação.**
