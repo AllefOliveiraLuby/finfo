@@ -31,6 +31,19 @@ import {
   liveKitRoomName,
   mintLiveKitToken,
 } from "./livekit";
+import {
+  handleAuthorizeGet,
+  handleAuthorizePost,
+  handleMeGet,
+  handleTokenPost,
+} from "./dev-oauth";
+import { handleDevApi } from "./dev-api";
+import {
+  handleGatewayClose,
+  handleGatewayMessage,
+  handleGatewayOpen,
+} from "./dev-gateway";
+import { randomHex } from "./dev-platform";
 import { and, eq, gt } from "drizzle-orm";
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -116,9 +129,35 @@ async function serveStatic(pathname: string): Promise<Response> {
   return new Response("Not found", { status: 404 });
 }
 
-const server = Bun.serve({
+// SDK das Activities (Fase 4): client/src/activity-sdk.ts é a única fonte
+// de verdade; o servidor serve o JS transpilado em /activity-sdk.js, para
+// a página da atividade carregar direto com <script src>, sem build —
+// no navegador e no app Electron (mesmo bundle). O resultado é guardado
+// em memória depois da primeira leitura (ver docs/finfo-api.md §4.3).
+let activitySdkJs: string | null = null;
+async function getActivitySdkJs(): Promise<string> {
+  if (activitySdkJs !== null) return activitySdkJs;
+  const src = await Bun.file(join(import.meta.dir, "../../client/src/activity-sdk.ts")).text();
+  activitySdkJs = new Bun.Transpiler({ loader: "ts" }).transformSync(src);
+  return activitySdkJs;
+}
+
+const server = Bun.serve<{ connId: string }>({
   port: PORT,
   hostname: HOST,
+  // Gateway em tempo real (Fase 3): WebSocket em /gateway — ver
+  // server/src/dev-gateway.ts (Hello/Identify/Heartbeat/Resume).
+  websocket: {
+    open(ws) {
+      handleGatewayOpen(ws);
+    },
+    message(ws, message) {
+      void handleGatewayMessage(ws, message as string | Buffer);
+    },
+    close(ws) {
+      handleGatewayClose(ws);
+    },
+  },
   async fetch(req) {
     const url = new URL(req.url);
     // Origem pública canônica (PUBLIC_URL > RTCLOUD_URL > x-forwarded-proto
@@ -126,6 +165,13 @@ const server = Bun.serve({
     // mas o Google precisa do MESMO redirect_uri no pedido e na troca do
     // code — ver canonicalOrigin() em google-oauth.ts.
     const origin = canonicalOrigin(req);
+
+    // Upgrade para o gateway: só /gateway vira WebSocket; o resto cai
+    // nas rotas HTTP abaixo.
+    if (url.pathname === "/gateway") {
+      if (server.upgrade(req, { data: { connId: randomHex(8) } })) return;
+      return json({ error: "Esperado um upgrade para WebSocket em /gateway." }, 400);
+    }
 
     if (req.method === "GET" && url.pathname === "/health") {
       try {
@@ -250,6 +296,38 @@ const server = Bun.serve({
 
     if (req.method === "POST" && url.pathname === "/actions") {
       return handleAction(req);
+    }
+
+    // OAuth2 da Plataforma de Desenvolvedores (Fase 1): consentimento,
+    // troca de código por token e identidade do token (ver dev-oauth.ts).
+    // A sessão do FinFo viaja em ?session=<token> no link de autorização
+    // — o portal monta o link assim.
+    if (req.method === "GET" && url.pathname === "/oauth2/authorize") {
+      return handleAuthorizeGet(req, url, origin);
+    }
+    if (req.method === "POST" && url.pathname === "/oauth2/authorize") {
+      return handleAuthorizePost(req, origin);
+    }
+    if (req.method === "POST" && url.pathname === "/oauth2/token") {
+      return handleTokenPost(req);
+    }
+    if (req.method === "GET" && url.pathname === "/oauth2/@me") {
+      return handleMeGet(req);
+    }
+
+    // REST API v1 da Plataforma de Desenvolvedores (Fase 2): rotas
+    // /api/v1/* com Bearer auth — ver server/src/dev-api.ts.
+    if (url.pathname === "/api/v1" || url.pathname.startsWith("/api/v1/")) {
+      const res = await handleDevApi(req, url);
+      if (res) return res;
+    }
+
+    // SDK das Activities (Fase 4): o JS transpilado de
+    // client/src/activity-sdk.ts — ver getActivitySdkJs acima.
+    if (req.method === "GET" && url.pathname === "/activity-sdk.js") {
+      return new Response(await getActivitySdkJs(), {
+        headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" },
+      });
     }
 
     if (req.method === "GET" && url.pathname === "/favicon.ico") {

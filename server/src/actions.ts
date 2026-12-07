@@ -6,6 +6,31 @@ import { defineAction, z, type ActionsModule, type Ctx } from "./space-sdk-shim"
 import { db } from "./db";
 import { and, asc, desc, eq, gt, inArray, isNull, like, lt, ne, or } from "drizzle-orm";
 import * as schema from "./schema";
+import {
+  BOT_TOKEN_TTL_MS,
+  botMemberId,
+  deleteDevAppEverywhere,
+  getDevAppById,
+  isBotMemberId,
+  isGroupAdmin,
+  publicDevActivity,
+  publicDevApp,
+  randomHex,
+  removeBot,
+  requireOwnedDevApp,
+  sha256Hex,
+  validActivityUrl,
+} from "./dev-platform";
+import {
+  broadcastPresence,
+  broadcastToApp,
+  broadcastToGroup,
+  broadcastTyping,
+  gatewayMessagePayload,
+  isAppConnected,
+  syncIdentityGroups,
+} from "./dev-gateway";
+import { getPresence, parsePresenceInput, setPresence, type Presence } from "./dev-presence";
 
 // ---------------------------------------------------------------------------
 // Powers catalog (xat powers validated on the official xat wiki + the
@@ -18,7 +43,7 @@ export const MAGICS_CATALOG = POWERS_CATALOG;
 const VOICE_STALE_MS = 25_000;
 const SUPREME_PRICE = 2500;
 
-function inviteCode(): string {
+export function inviteCode(): string {
   const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
   const num = Math.floor(10 + Math.random() * 89);
   return `FNF-${rand}-${num}`;
@@ -180,7 +205,7 @@ function requirementMet(req: string, owned: Set<string>): boolean {
 
 const FREE_FACE_BASES = new Set(["smile", "d", "yum", "angel", "six", "wink", "cool", "cry", "inlove", "sleepy", "stick", "hehe", "look", "beat", "confused", "moon", "star", "l"]);
 
-function resolveUsedPowers(text: string, owned: Set<string>): string[] {
+export function resolveUsedPowers(text: string, owned: Set<string>): string[] {
   const used = new Set<string>();
   const authorize = (inner: string) => {
     const reqs = tokenRequirements(inner);
@@ -217,6 +242,11 @@ function parseUsedPowers(raw: string | null): string[] {
 // Shared response shapes
 // ---------------------------------------------------------------------------
 const tagShape = z.object({ id: z.string(), name: z.string(), color: z.string() });
+const presenceShape = z.object({
+  name: z.string(),
+  details: z.string(),
+  state: z.string(),
+});
 const memberShape = z.object({
   id: z.string(),
   name: z.string(),
@@ -224,6 +254,9 @@ const memberShape = z.object({
   magic: z.string().nullable(),
   isSelf: z.boolean(),
   tagIds: z.array(z.string()),
+  // Rich Presence (Fase 4): null quando a conta não definiu presença.
+  // Linhas de bot (userId null) nunca têm presença na v1.
+  presence: presenceShape.nullable(),
 });
 const roomShape = z.object({
   id: z.string(),
@@ -326,6 +359,111 @@ const pvMessageShape = z.object({
 });
 
 const okResponse = z.object({ ok: z.literal(true) });
+
+// Aplicação de desenvolvedor, como o cliente e a API a veem: só campos
+// públicos — o hash do segredo nunca sai do servidor.
+const devAppShape = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  iconUrl: z.string().nullable(),
+  clientId: z.string(),
+  redirectUris: z.array(z.string()),
+  isPublic: z.boolean(),
+  createdAt: z.string(),
+});
+
+// Redirect URIs do OAuth2: https em qualquer host, ou http só em
+// localhost (desenvolvimento local). Nada de http em host público.
+function validRedirectUri(uri: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(uri);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol !== "http:") return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+// ---------------------------------------------------------------------------
+// Comandos de aplicação — slash commands (Fase 3)
+// ---------------------------------------------------------------------------
+
+// Nomes de comando/opção: minúsculos, 1–32 caracteres (mesma regra do
+// Discord). Tipos de opção: 3=STRING, 4=INTEGER, 5=BOOLEAN, 6=USER,
+// 7=CHANNEL. Nada de ROLE/NUMBER/ATTACHMENT na v1.
+const COMMAND_NAME_RE = /^[a-z0-9_-]{1,32}$/;
+const COMMAND_OPTION_TYPES = new Set([3, 4, 5, 6, 7]);
+const INTERACTION_TTL_MS = 15 * 60 * 1000;
+
+const devCommandOptionShape = z.object({
+  name: z.string(),
+  description: z.string(),
+  type: z.number(),
+  required: z.boolean(),
+});
+
+const devCommandShape = z.object({
+  id: z.string(),
+  appId: z.string(),
+  name: z.string(),
+  description: z.string(),
+  options: z.array(devCommandOptionShape),
+});
+
+type DevCommandOption = z.infer<typeof devCommandOptionShape>;
+
+function parseDevCommandOptions(raw: unknown): DevCommandOption[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) throw new Error("options precisa ser uma lista.");
+  if (raw.length > 25) throw new Error("Um comando pode ter no máximo 25 opções.");
+  const seen = new Set<string>();
+  return raw.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Cada opção precisa ter name, description e type.");
+    }
+    const opt = item as Record<string, unknown>;
+    if (typeof opt.name !== "string" || !COMMAND_NAME_RE.test(opt.name)) {
+      throw new Error("Nome de opção inválido: use 1–32 caracteres minúsculos (a-z, 0-9, _ ou -).");
+    }
+    if (seen.has(opt.name)) throw new Error(`Opção duplicada: ${opt.name}.`);
+    seen.add(opt.name);
+    if (typeof opt.description !== "string" || opt.description.trim().length < 1 || opt.description.length > 100) {
+      throw new Error("A descrição de cada opção precisa ter de 1 a 100 caracteres.");
+    }
+    if (typeof opt.type !== "number" || !COMMAND_OPTION_TYPES.has(opt.type)) {
+      throw new Error("Tipo de opção inválido: use 3 (texto), 4 (inteiro), 5 (verdadeiro/falso), 6 (usuário) ou 7 (sala).");
+    }
+    return { name: opt.name, description: opt.description.trim(), type: opt.type, required: opt.required === true };
+  });
+}
+
+/** Opções guardadas no banco (JSON): o registro já validou, aqui só decodifica. */
+function parseStoredCommandOptions(raw: string | null): DevCommandOption[] {
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (o): o is DevCommandOption =>
+        !!o && typeof o === "object" && typeof (o as { name?: unknown }).name === "string",
+    ) as DevCommandOption[];
+  } catch {
+    return [];
+  }
+}
+
+function publicDevCommand(row: typeof schema.devAppCommands.$inferSelect): z.infer<typeof devCommandShape> {
+  return {
+    id: row.id,
+    appId: row.appId,
+    name: row.name,
+    description: row.description,
+    options: parseStoredCommandOptions(row.options),
+  };
+}
 
 // "Digitando..." expira sozinho depois de ~6 s sem heartbeat.
 const TYPING_TTL_MS = 6000;
@@ -501,6 +639,9 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
         tagIds: memberTagRows
           .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
           .map((mt) => mt.tagId),
+        // Rich Presence (Fase 4, em memória): a linha de bot (userId
+        // null) nunca tem presença na v1.
+        presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
       })),
     rooms: roomRows
       .filter((r) => r.groupId === g.id)
@@ -565,17 +706,6 @@ function toAccount(u: typeof schema.users.$inferSelect): Account {
     provider: u.provider,
     createdAt: new Date(u.createdAt).toISOString(),
   };
-}
-
-function randomHex(bytes: number): string {
-  const arr = new Uint8Array(bytes);
-  crypto.getRandomValues(arr);
-  return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function hashPassword(password: string): Promise<string> {
@@ -691,10 +821,14 @@ async function ensureMemberRowForUserInGroup(
     return own[0];
   }
   if (claimLegacy) {
-    const legacy = await db
-      .select()
-      .from(schema.members)
-      .where(and(eq(schema.members.groupId, groupId), isNull(schema.members.userId)));
+    // Linhas de bot (id `bot-*`, userId NULL) nunca são reivindicadas:
+    // um bot não é conta de usuário e não pode virar a linha de ninguém.
+    const legacy = (
+      await db
+        .select()
+        .from(schema.members)
+        .where(and(eq(schema.members.groupId, groupId), isNull(schema.members.userId)))
+    ).filter((m) => !isBotMemberId(m.id));
     const candidate = legacy.find((m) => m.id === "me") ?? legacy[0];
     if (candidate) {
       const next = `${user.displayName}${roleSuffix(candidate.name)}`;
@@ -768,10 +902,13 @@ async function claimLegacyRowForUserInGroup(
     }
     return;
   }
-  const legacy = await db
-    .select()
-    .from(schema.members)
-    .where(and(eq(schema.members.groupId, groupId), isNull(schema.members.userId)));
+  // Linhas de bot (id `bot-*`, userId NULL) nunca são reivindicadas.
+  const legacy = (
+    await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), isNull(schema.members.userId)))
+  ).filter((m) => !isBotMemberId(m.id));
   const candidate = legacy.find((m) => m.id === "me") ?? legacy[0];
   if (!candidate) return;
   const next = `${user.displayName}${roleSuffix(candidate.name)}`;
@@ -857,7 +994,7 @@ async function seedIfEmpty(ctx: Ctx): Promise<boolean> {
 // no que o cliente diz que enviou.
 const MAX_IMAGE_DATA_URL = 2_800_000; // ~2 MB de imagem em base64
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
-function validChatImage(image: string | null | undefined): image is string {
+export function validChatImage(image: string | null | undefined): image is string {
   return typeof image === "string" && image.length <= MAX_IMAGE_DATA_URL && IMAGE_DATA_URL_RE.test(image);
 }
 
@@ -1075,10 +1212,17 @@ export const Actions = {
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
       await requireRoomMember(me.id, args.roomId);
+      // Resposta efêmera (Fase 3): só quem invocou o comando vê a
+      // mensagem (ephemeral_to = id da conta); os outros não a recebem.
       const rows = await db
         .select()
         .from(schema.messages)
-        .where(eq(schema.messages.roomId, args.roomId))
+        .where(
+          and(
+            eq(schema.messages.roomId, args.roomId),
+            or(isNull(schema.messages.ephemeralTo), eq(schema.messages.ephemeralTo, me.id)),
+          ),
+        )
         .orderBy(asc(schema.messages.id))
         .limit(args.limit);
       const ids = rows.map((r) => r.id);
@@ -1179,6 +1323,10 @@ export const Actions = {
         .returning({ id: schema.messages.id });
       const row = inserted[0];
       if (!row) throw new Error("Falha ao salvar a mensagem.");
+      // Gateway (Fase 3): a mensagem chega em tempo real a quem está
+      // conectado no grupo.
+      const saved = (await db.select().from(schema.messages).where(eq(schema.messages.id, row.id)))[0];
+      if (saved) broadcastToGroup(args.groupId, "MESSAGE_CREATE", gatewayMessagePayload(saved, args.groupId));
       return {
         message: {
           id: row.id,
@@ -1214,11 +1362,12 @@ export const Actions = {
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const msg = rows[0];
       if (!msg) throw new Error("Mensagem não encontrada.");
-      await requireRoomMember(user.id, msg.roomId);
+      const { groupId } = await requireRoomMember(user.id, msg.roomId);
       if (msg.authorId === null || msg.authorId !== user.id) {
         throw new Error("Só quem escreveu a mensagem pode apagá-la.");
       }
       await db.delete(schema.messages).where(eq(schema.messages.id, args.messageId));
+      broadcastToGroup(groupId, "MESSAGE_DELETE", { id: msg.id, room_id: msg.roomId, group_id: groupId });
       return { ok: true as const };
     },
   }),
@@ -1237,7 +1386,7 @@ export const Actions = {
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const msg = rows[0];
       if (!msg) throw new Error("Mensagem não encontrada.");
-      await requireRoomMember(user.id, msg.roomId);
+      const { groupId } = await requireRoomMember(user.id, msg.roomId);
       if (msg.authorId === null || msg.authorId !== user.id) {
         throw new Error("Só quem escreveu a mensagem pode editá-la.");
       }
@@ -1249,6 +1398,7 @@ export const Actions = {
       const updated = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const row = updated[0];
       if (!row) throw new Error("Mensagem não encontrada.");
+      broadcastToGroup(groupId, "MESSAGE_UPDATE", gatewayMessagePayload(row, groupId));
       const reactionMap = await reactionsFor("room", [row.id], user.id);
       const replyMap = row.replyTo ? await roomReplyPreviews([row.replyTo]) : new Map<number, ReplyPreview>();
       return {
@@ -1341,7 +1491,13 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.messages)
-        .where(and(eq(schema.messages.roomId, args.roomId), eq(schema.messages.pinned, 1)))
+        .where(
+          and(
+            eq(schema.messages.roomId, args.roomId),
+            eq(schema.messages.pinned, 1),
+            or(isNull(schema.messages.ephemeralTo), eq(schema.messages.ephemeralTo, me.id)),
+          ),
+        )
         .orderBy(desc(schema.messages.id));
       const ids = rows.map((r) => r.id);
       const reactions = await reactionsFor("room", ids, me.id);
@@ -1366,7 +1522,7 @@ export const Actions = {
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const user = await userForToken(ctx, args.token);
       if (!user) throw new Error("Sessão expirada. Faça login de novo.");
-      await requireRoomMember(user.id, args.roomId);
+      const { groupId } = await requireRoomMember(user.id, args.roomId);
       const now = Date.now();
       await db.delete(schema.typingIndicators).where(lt(schema.typingIndicators.updatedAt, now - TYPING_TTL_MS));
       await db
@@ -1376,6 +1532,9 @@ export const Actions = {
           target: [schema.typingIndicators.roomId, schema.typingIndicators.userId],
           set: { displayName: user.displayName, updatedAt: now },
         });
+      // Gateway (Fase 3): TYPING_START em tempo real, com throttle de 3 s
+      // no hub — nada além da linha que já existia é persistido.
+      broadcastTyping(groupId, args.roomId, user.id, user.displayName);
       return { ok: true as const };
     },
   }),
@@ -1411,7 +1570,13 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.messages)
-        .where(and(eq(schema.messages.roomId, args.roomId), like(schema.messages.text, `%${q}%`)))
+        .where(
+          and(
+            eq(schema.messages.roomId, args.roomId),
+            like(schema.messages.text, `%${q}%`),
+            or(isNull(schema.messages.ephemeralTo), eq(schema.messages.ephemeralTo, me.id)),
+          ),
+        )
         .orderBy(desc(schema.messages.id))
         .limit(50);
       return {
@@ -1536,6 +1701,10 @@ export const Actions = {
         text: `Grupo privado "${args.name}" criado! Convite exclusivo: ${code}`,
         createdAt: stamp,
       });
+      // Gateway (Fase 3): as conexões do criador passam a ver o grupo
+      // novo e recebem a entrada do fundador.
+      await syncIdentityGroups({ kind: "user", userId: creator.id, username: creator.username, displayName: creator.displayName, bot: false });
+      broadcastToGroup(groupId, "GROUP_MEMBER_ADD", { group_id: groupId, user_id: creator.id, member_id: founderId, name: founderName });
       if (isSupreme) {
         await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
       }
@@ -1556,7 +1725,11 @@ export const Actions = {
       const user = await requireUser(ctx, args.token);
       // Linha nova para quem entra — sem reivindicar a linha legada do
       // fundador (isso só acontece no login).
-      await ensureMemberRowForUserInGroup(user, target.id, false);
+      const member = await ensureMemberRowForUserInGroup(user, target.id, false);
+      // Gateway (Fase 3): as conexões de quem entrou passam a ver o
+      // grupo e recebem a entrada do membro.
+      await syncIdentityGroups({ kind: "user", userId: user.id, username: user.username, displayName: user.displayName, bot: false });
+      broadcastToGroup(target.id, "GROUP_MEMBER_ADD", { group_id: target.id, user_id: user.id, member_id: member.id, name: member.name });
             return { groupId: target.id, groupName: target.name, state: await loadState(ctx, user.id) };
     },
   }),
@@ -2490,6 +2663,664 @@ export const Actions = {
         .orderBy(asc(schema.voiceSignals.id))
         .limit(100);
       return { signals: rows.map((r) => ({ id: r.id, fromPeer: r.fromPeer, kind: r.kind, payload: r.payload })) };
+    },
+  }),
+
+  // -------------------------------------------------------------------------
+  // Plataforma de Desenvolvedores (Fase 1): aplicações, segredos e bots.
+  // Segredos e tokens de bot são mostrados em claro UMA vez, no retorno da
+  // ação que os cria/regenera — o banco guarda só o hash SHA-256.
+  // -------------------------------------------------------------------------
+  createDevApp: defineAction({
+    description: "Registers a developer application: generates a public client_id (finfo_...) and a client secret shown in plain text only once here. The secret is stored only as a hash.",
+    request: z.object({
+      name: z.string().trim().min(1).max(80),
+      description: z.string().trim().max(500).optional(),
+      iconUrl: z.string().trim().max(500).optional(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({
+      app: devAppShape,
+      clientSecret: z.string(),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const now = Date.now();
+      const appId = `app-${now}-${randomHex(4)}`;
+      const clientId = `finfo_${randomHex(12)}`;
+      const clientSecret = randomHex(32);
+      const app = {
+        id: appId,
+        ownerUserId: user.id,
+        name: args.name,
+        description: args.description ?? "",
+        iconUrl: args.iconUrl ?? null,
+        clientId,
+        clientSecretHash: await sha256Hex(clientSecret),
+        redirectUris: "[]",
+        isPublic: 0,
+        createdAt: now,
+      };
+      await db.insert(schema.devApps).values(app);
+      return { app: publicDevApp(app), clientSecret };
+    },
+  }),
+
+  listDevApps: defineAction({
+    description: "Lists the calling user's developer applications (public fields only — never secret hashes).",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: z.object({ apps: z.array(devAppShape) }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.devApps)
+        .where(eq(schema.devApps.ownerUserId, user.id))
+        .orderBy(desc(schema.devApps.createdAt));
+      return { apps: rows.map(publicDevApp) };
+    },
+  }),
+
+  getDevApp: defineAction({
+    description: "Returns one developer application (owner only).",
+    request: z.object({ appId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ app: devAppShape }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      return { app: publicDevApp(app) };
+    },
+  }),
+
+  updateDevApp: defineAction({
+    description: "Updates a developer application's name, description, icon or redirect URIs (owner only). Redirect URIs must be https URLs or http://localhost URLs, at most 10.",
+    request: z.object({
+      appId: z.string().min(1),
+      name: z.string().trim().min(1).max(80).optional(),
+      description: z.string().trim().max(500).optional(),
+      iconUrl: z.string().trim().max(500).nullable().optional(),
+      redirectUris: z.array(z.string().max(500)).max(10).optional(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ app: devAppShape }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const patch: Partial<typeof app> = {};
+      if (args.name !== undefined) patch.name = args.name;
+      if (args.description !== undefined) patch.description = args.description;
+      if (args.iconUrl !== undefined) patch.iconUrl = args.iconUrl;
+      if (args.redirectUris !== undefined) {
+        for (const uri of args.redirectUris) {
+          if (!validRedirectUri(uri)) {
+            throw new Error(`Redirect URI inválido: ${uri}. Use https://... ou http://localhost...`);
+          }
+        }
+        patch.redirectUris = JSON.stringify([...new Set(args.redirectUris)]);
+      }
+      if (Object.keys(patch).length > 0) {
+        await db.update(schema.devApps).set(patch).where(eq(schema.devApps.id, app.id));
+      }
+      const updated = await db.select().from(schema.devApps).where(eq(schema.devApps.id, app.id));
+      return { app: publicDevApp(updated[0] ?? app) };
+    },
+  }),
+
+  regenerateDevAppSecret: defineAction({
+    description: "Generates a new client secret for an application (owner only). The new secret is shown in plain text only once here; the old one stops working immediately.",
+    request: z.object({ appId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ clientSecret: z.string() }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const clientSecret = randomHex(32);
+      await db
+        .update(schema.devApps)
+        .set({ clientSecretHash: await sha256Hex(clientSecret) })
+        .where(eq(schema.devApps.id, app.id));
+      return { clientSecret };
+    },
+  }),
+
+  deleteDevApp: defineAction({
+    description: "Deletes a developer application and everything attached to it: authorization codes, tokens, bot memberships and the bot member rows in groups (owner only).",
+    request: z.object({ appId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const memberships = await db.select().from(schema.botMemberships).where(eq(schema.botMemberships.appId, app.id));
+      await deleteDevAppEverywhere(app.id);
+      // Gateway (Fase 3): os grupos perdem o bot (e as conexões do bot
+      // deixam de vê-los).
+      await syncIdentityGroups({ kind: "bot", appId: app.id, username: app.name, displayName: app.name, bot: true });
+      for (const m of memberships) {
+        broadcastToGroup(m.groupId, "GROUP_MEMBER_REMOVE", { group_id: m.groupId, user_id: null, member_id: botMemberId(app.id) });
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  rotateBotToken: defineAction({
+    description: "Creates or rotates the application's bot token (owner only). The token is shown in plain text only once here; the previous bot token stops working. Bot tokens are long-lived (10 years) and authenticate as the bot, not as a user.",
+    request: z.object({ appId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ botToken: z.string() }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const botToken = randomHex(32);
+      const now = Date.now();
+      // Um bot tem um único token ativo por vez: apaga o anterior.
+      await db
+        .delete(schema.oauthTokens)
+        .where(and(eq(schema.oauthTokens.appId, app.id), eq(schema.oauthTokens.kind, "bot")));
+      await db.insert(schema.oauthTokens).values({
+        tokenHash: await sha256Hex(botToken),
+        appId: app.id,
+        userId: null,
+        scopes: "bot",
+        kind: "bot",
+        refreshHash: null,
+        expiresAt: now + BOT_TOKEN_TTL_MS,
+        createdAt: now,
+      });
+      return { botToken };
+    },
+  }),
+
+  listBotGroups: defineAction({
+    description: "Lists the groups a bot is installed in (owner only).",
+    request: z.object({ appId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({
+      groups: z.array(z.object({ id: z.string(), name: z.string(), icon: z.string() })),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const memberships = await db
+        .select()
+        .from(schema.botMemberships)
+        .where(eq(schema.botMemberships.appId, app.id));
+      const groupIds = memberships.map((m) => m.groupId);
+      if (groupIds.length === 0) return { groups: [] };
+      const groups = await db.select().from(schema.groups).where(inArray(schema.groups.id, groupIds));
+      return {
+        groups: groups.map((g) => ({ id: g.id, name: g.name, icon: g.icon })),
+      };
+    },
+  }),
+
+  // -----------------------------------------------------------------------
+  // Comandos de aplicação — slash commands (Fase 3)
+  // -----------------------------------------------------------------------
+
+  registerDevAppCommand: defineAction({
+    description: "Registers a slash command for an application (owner only). Same name twice updates the command (upsert by app + name): the name must be lowercase, 1–32 chars (a-z, 0-9, _ or -), the description 1–100 chars, at most 25 options of types 3=STRING, 4=INTEGER, 5=BOOLEAN, 6=USER or 7=CHANNEL.",
+    request: z.object({
+      appId: z.string().min(1),
+      name: z.string().min(1).max(32),
+      description: z.string().min(1).max(100),
+      options: z.array(z.unknown()).optional(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ command: devCommandShape }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      if (!COMMAND_NAME_RE.test(args.name)) {
+        throw new Error("Nome de comando inválido: use 1–32 caracteres minúsculos (a-z, 0-9, _ ou -).");
+      }
+      // O limite de 25 opções é validado aqui (não no zod), para a
+      // mensagem de erro dizer o limite em português.
+      const options = parseDevCommandOptions(args.options);
+      const now = Date.now();
+      const existing = (
+        await db
+          .select()
+          .from(schema.devAppCommands)
+          .where(and(eq(schema.devAppCommands.appId, app.id), eq(schema.devAppCommands.name, args.name)))
+      )[0];
+      if (existing) {
+        await db
+          .update(schema.devAppCommands)
+          .set({ description: args.description, options: JSON.stringify(options) })
+          .where(eq(schema.devAppCommands.id, existing.id));
+        const updated = (await db.select().from(schema.devAppCommands).where(eq(schema.devAppCommands.id, existing.id)))[0];
+        return { command: publicDevCommand(updated ?? existing) };
+      }
+      const id = `cmd-${randomHex(8)}`;
+      await db.insert(schema.devAppCommands).values({
+        id,
+        appId: app.id,
+        name: args.name,
+        description: args.description,
+        options: JSON.stringify(options),
+        createdAt: now,
+      });
+      return { command: { id, appId: app.id, name: args.name, description: args.description, options } };
+    },
+  }),
+
+  listDevAppCommands: defineAction({
+    description: "Lists an application's slash commands (owner only).",
+    request: z.object({ appId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ commands: z.array(devCommandShape) }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const rows = await db
+        .select()
+        .from(schema.devAppCommands)
+        .where(eq(schema.devAppCommands.appId, app.id))
+        .orderBy(asc(schema.devAppCommands.createdAt));
+      return { commands: rows.map(publicDevCommand) };
+    },
+  }),
+
+  deleteDevAppCommand: defineAction({
+    description: "Deletes one of an application's slash commands (owner only).",
+    request: z.object({ appId: z.string().min(1), commandId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const existing = (
+        await db
+          .select()
+          .from(schema.devAppCommands)
+          .where(and(eq(schema.devAppCommands.appId, app.id), eq(schema.devAppCommands.id, args.commandId)))
+      )[0];
+      if (!existing) throw new Error("Comando não encontrado.");
+      await db.delete(schema.devAppCommands).where(eq(schema.devAppCommands.id, existing.id));
+      return { ok: true as const };
+    },
+  }),
+
+  listGroupCommands: defineAction({
+    description: "Lists the slash commands of the bots installed in a group, for the client's '/' picker (group members only).",
+    request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({
+      commands: z.array(
+        z.object({
+          id: z.string(),
+          appId: z.string(),
+          appName: z.string(),
+          name: z.string(),
+          description: z.string(),
+          options: z.array(devCommandOptionShape),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const memberships = await db
+        .select()
+        .from(schema.botMemberships)
+        .where(eq(schema.botMemberships.groupId, args.groupId));
+      if (memberships.length === 0) return { commands: [] };
+      const appIds = memberships.map((m) => m.appId);
+      const [commands, apps] = await Promise.all([
+        db.select().from(schema.devAppCommands).where(inArray(schema.devAppCommands.appId, appIds)).orderBy(asc(schema.devAppCommands.createdAt)),
+        db.select().from(schema.devApps).where(inArray(schema.devApps.id, appIds)),
+      ]);
+      const names = new Map(apps.map((a) => [a.id, a.name]));
+      return {
+        commands: commands.map((c) => ({
+          ...publicDevCommand(c),
+          appName: names.get(c.appId) ?? c.appId,
+        })),
+      };
+    },
+  }),
+
+  runAppCommand: defineAction({
+    description: "Runs a slash command in a room: creates an interaction (15 min) and delivers INTERACTION_CREATE to the bot over the gateway. The bot answers via POST /api/v1/interactions/:id/callback; the reply is what the user sees — the invocation itself posts nothing to chat. Fails with a clear error when the bot is not connected to the gateway.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      roomId: z.string().min(1),
+      commandName: z.string().min(1).max(32),
+      options: z.record(z.string(), z.unknown()).optional(),
+    }),
+    response: z.object({
+      interaction: z.object({
+        id: z.string(),
+        appId: z.string(),
+        commandName: z.string(),
+        expiresAt: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const { groupId } = await requireRoomMember(user.id, args.roomId);
+      if (groupId !== args.groupId) throw new Error("A sala não pertence a este grupo.");
+      const memberships = await db
+        .select()
+        .from(schema.botMemberships)
+        .where(eq(schema.botMemberships.groupId, args.groupId));
+      if (memberships.length === 0) throw new Error("Nenhum bot instalado neste grupo.");
+      const appIds = memberships.map((m) => m.appId);
+      const candidates = await db
+        .select()
+        .from(schema.devAppCommands)
+        .where(and(inArray(schema.devAppCommands.appId, appIds), eq(schema.devAppCommands.name, args.commandName)))
+        .orderBy(asc(schema.devAppCommands.createdAt));
+      const command = candidates[0];
+      if (!command) throw new Error(`Comando /${args.commandName} não encontrado neste grupo.`);
+      // Sem conexão viva do bot, não há para quem entregar a interação:
+      // falha agora, em vez de criar uma interação órfã.
+      if (!isAppConnected(command.appId)) {
+        throw new Error("O bot não está conectado ao gateway.");
+      }
+      const declared = parseStoredCommandOptions(command.options);
+      const given = args.options ?? {};
+      const validated: Record<string, unknown> = {};
+      const resolved: { users: Record<string, { id: string; name: string }>; channels: Record<string, { id: string; name: string }> } = {
+        users: {},
+        channels: {},
+      };
+      for (const opt of declared) {
+        const value = given[opt.name];
+        if (value === undefined) {
+          if (opt.required) throw new Error(`A opção ${opt.name} é obrigatória.`);
+          continue;
+        }
+        if (opt.type === 3) {
+          if (typeof value !== "string") throw new Error(`A opção ${opt.name} precisa ser um texto.`);
+          validated[opt.name] = value;
+        } else if (opt.type === 4) {
+          if (typeof value !== "number" || !Number.isInteger(value)) throw new Error(`A opção ${opt.name} precisa ser um número inteiro.`);
+          validated[opt.name] = value;
+        } else if (opt.type === 5) {
+          if (typeof value !== "boolean") throw new Error(`A opção ${opt.name} precisa ser verdadeiro ou falso.`);
+          validated[opt.name] = value;
+        } else if (opt.type === 6) {
+          if (typeof value !== "string") throw new Error(`A opção ${opt.name} precisa ser o id de um usuário.`);
+          validated[opt.name] = value;
+          const hit = (
+            await db
+              .select()
+              .from(schema.members)
+              .where(
+                and(
+                  eq(schema.members.groupId, args.groupId),
+                  or(eq(schema.members.id, value), eq(schema.members.userId, value)),
+                ),
+              )
+          )[0];
+          if (hit) resolved.users[value] = { id: hit.id, name: hit.name };
+        } else if (opt.type === 7) {
+          if (typeof value !== "string") throw new Error(`A opção ${opt.name} precisa ser o id de uma sala.`);
+          validated[opt.name] = value;
+          const hit = (
+            await db
+              .select()
+              .from(schema.rooms)
+              .where(and(eq(schema.rooms.groupId, args.groupId), eq(schema.rooms.id, value)))
+          )[0];
+          if (hit) resolved.channels[value] = { id: hit.id, name: hit.name };
+        }
+      }
+      for (const key of Object.keys(given)) {
+        if (!declared.some((d) => d.name === key)) throw new Error(`Opção desconhecida: ${key}.`);
+      }
+      const now = Date.now();
+      const interactionId = `int-${randomHex(12)}`;
+      const interactionToken = randomHex(32);
+      await db.insert(schema.devInteractions).values({
+        id: interactionId,
+        tokenHash: await sha256Hex(interactionToken),
+        appId: command.appId,
+        groupId: args.groupId,
+        roomId: args.roomId,
+        userId: user.id,
+        commandName: command.name,
+        options: JSON.stringify(validated),
+        status: "pending",
+        createdAt: now,
+        expiresAt: now + INTERACTION_TTL_MS,
+      });
+      broadcastToApp(command.appId, "INTERACTION_CREATE", {
+        id: interactionId,
+        application_id: command.appId,
+        type: 2,
+        data: { id: command.id, name: command.name, options: validated, resolved },
+        group_id: args.groupId,
+        room_id: args.roomId,
+        user: { id: user.id, username: user.username, displayName: user.displayName },
+        token: interactionToken,
+      });
+      return {
+        interaction: {
+          id: interactionId,
+          appId: command.appId,
+          commandName: command.name,
+          expiresAt: new Date(now + INTERACTION_TTL_MS).toISOString(),
+        },
+      };
+    },
+  }),
+
+  removeBotFromGroup: defineAction({
+    description: "Removes a bot from a group (the application owner or a group admin). Deletes the bot member row and its tags in that group.",
+    request: z.object({ appId: z.string().min(1), groupId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await db.select().from(schema.devApps).where(eq(schema.devApps.id, args.appId));
+      if (!app[0]) throw new Error("Aplicação não encontrada.");
+      const isOwner = app[0].ownerUserId === user.id;
+      const isAdmin = await isGroupAdmin(user.id, args.groupId);
+      if (!isOwner && !isAdmin) {
+        throw new Error("Só o dono da aplicação ou um admin do grupo pode remover o bot.");
+      }
+      await removeBot(args.appId, args.groupId);
+      // Gateway (Fase 3): as conexões do bot deixam de ver o grupo e
+      // os membros recebem a saída do bot.
+      await syncIdentityGroups({ kind: "bot", appId: args.appId, username: app[0].name, displayName: app[0].name, bot: true });
+      broadcastToGroup(args.groupId, "GROUP_MEMBER_REMOVE", { group_id: args.groupId, user_id: null, member_id: botMemberId(args.appId) });
+      return { ok: true as const };
+    },
+  }),
+
+  // -----------------------------------------------------------------------
+  // Activities + Rich Presence (Fase 4)
+  //
+  // Uma atividade é uma página web (nome + URL) registrada na aplicação
+  // e aberta num iframe dentro do FinFo, a partir da barra de voz de
+  // uma sala. Regra de disponibilidade (a mais simples, igual à dos
+  // slash commands): só as atividades das aplicações cujo bot está
+  // instalado no grupo aparecem para os membros dele. A página da
+  // atividade fala com o FinFo pelo SDK (client/src/activity-sdk.ts,
+  // servido em /activity-sdk.js) via postMessage.
+  // -----------------------------------------------------------------------
+
+  registerDevAppActivity: defineAction({
+    description: "Registers an activity for an application (owner only): a web page (name + URL) opened in an iframe inside FinFo. Same name twice updates the activity (upsert by app + name). The URL must be https://... or http://localhost... (max 2048 chars); the name 1–60 chars.",
+    request: z.object({
+      appId: z.string().min(1),
+      name: z.string().trim().min(1).max(60),
+      description: z.string().trim().max(200).optional(),
+      url: z.string().trim().min(1).max(2048),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({
+      activity: z.object({
+        id: z.string(),
+        appId: z.string(),
+        name: z.string(),
+        description: z.string(),
+        url: z.string(),
+        createdAt: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      if (!validActivityUrl(args.url)) {
+        throw new Error(`URL da atividade inválida: ${args.url}. Use https://... ou http://localhost...`);
+      }
+      const now = Date.now();
+      const existing = (
+        await db
+          .select()
+          .from(schema.devAppActivities)
+          .where(and(eq(schema.devAppActivities.appId, app.id), eq(schema.devAppActivities.name, args.name)))
+      )[0];
+      if (existing) {
+        await db
+          .update(schema.devAppActivities)
+          .set({ description: args.description ?? existing.description, url: args.url })
+          .where(eq(schema.devAppActivities.id, existing.id));
+        const updated = (await db.select().from(schema.devAppActivities).where(eq(schema.devAppActivities.id, existing.id)))[0];
+        return { activity: publicDevActivity(updated ?? existing) };
+      }
+      const row = {
+        id: `act-${now}-${randomHex(4)}`,
+        appId: app.id,
+        name: args.name,
+        description: args.description ?? "",
+        url: args.url,
+        createdAt: now,
+      };
+      await db.insert(schema.devAppActivities).values(row);
+      return { activity: publicDevActivity(row) };
+    },
+  }),
+
+  listDevAppActivities: defineAction({
+    description: "Lists the activities registered for an application (owner only).",
+    request: z.object({ appId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({
+      activities: z.array(
+        z.object({
+          id: z.string(),
+          appId: z.string(),
+          name: z.string(),
+          description: z.string(),
+          url: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const rows = await db
+        .select()
+        .from(schema.devAppActivities)
+        .where(eq(schema.devAppActivities.appId, app.id))
+        .orderBy(asc(schema.devAppActivities.createdAt));
+      return { activities: rows.map(publicDevActivity) };
+    },
+  }),
+
+  deleteDevAppActivity: defineAction({
+    description: "Deletes an activity of an application (owner only).",
+    request: z.object({ appId: z.string().min(1), activityId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const app = await requireOwnedDevApp(user.id, args.appId);
+      const existing = (
+        await db
+          .select()
+          .from(schema.devAppActivities)
+          .where(and(eq(schema.devAppActivities.appId, app.id), eq(schema.devAppActivities.id, args.activityId)))
+      )[0];
+      if (!existing) throw new Error("Atividade não encontrada.");
+      await db.delete(schema.devAppActivities).where(eq(schema.devAppActivities.id, existing.id));
+      return { ok: true as const };
+    },
+  }),
+
+  listGroupActivities: defineAction({
+    description: "Lists the activities available in a group, for the voice bar's launch menu (group members only): the activities of the applications whose bot is installed in the group.",
+    request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({
+      activities: z.array(
+        z.object({
+          id: z.string(),
+          appId: z.string(),
+          appName: z.string(),
+          name: z.string(),
+          description: z.string(),
+          url: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const memberships = await db
+        .select()
+        .from(schema.botMemberships)
+        .where(eq(schema.botMemberships.groupId, args.groupId));
+      if (memberships.length === 0) return { activities: [] };
+      const appIds = memberships.map((m) => m.appId);
+      const [activities, apps] = await Promise.all([
+        db.select().from(schema.devAppActivities).where(inArray(schema.devAppActivities.appId, appIds)).orderBy(asc(schema.devAppActivities.createdAt)),
+        db.select().from(schema.devApps).where(inArray(schema.devApps.id, appIds)),
+      ]);
+      const names = new Map(apps.map((a) => [a.id, a.name]));
+      return {
+        activities: activities.map((a) => ({
+          ...publicDevActivity(a),
+          appName: names.get(a.appId) ?? a.appId,
+        })),
+      };
+    },
+  }),
+
+  setMyPresence: defineAction({
+    description: "Sets or clears the calling user's Rich Presence ({name, details?, state?}; empty body clears it). The presence is shown on the member list and dispatched as PRESENCE_UPDATE on the gateway to every group the user is in.",
+    request: z.object({
+      name: z.string().trim().max(128).optional(),
+      details: z.string().trim().max(128).optional(),
+      state: z.string().trim().max(128).optional(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({
+      presence: z
+        .object({ name: z.string(), details: z.string(), state: z.string() })
+        .nullable(),
+    }),
+    async handler(ctx, args) {
+      void ctx;
+      const user = await requireUser(ctx, args.token);
+      const parsed = parsePresenceInput({ name: args.name, details: args.details, state: args.state });
+      if (parsed.kind === "error") throw new Error(parsed.message);
+      const presence = parsed.kind === "set" ? parsed.presence : null;
+      setPresence(user.id, presence);
+      // Gateway (Fase 4): PRESENCE_UPDATE para cada grupo do usuário.
+      const memberships = await db
+        .select({ groupId: schema.members.groupId })
+        .from(schema.members)
+        .where(eq(schema.members.userId, user.id));
+      for (const m of memberships) {
+        broadcastPresence(m.groupId, user.id, presence);
+      }
+      return { presence };
     },
   }),
 } satisfies ActionsModule;

@@ -2,7 +2,7 @@
 // linked text+voice rooms, persistent chat, magics/coins economy, private
 // chat, trades and WebRTC voice presence + signaling.
 
-import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const users = sqliteTable("users", {
   id: text("id").primaryKey(),
@@ -112,6 +112,11 @@ export const messages = sqliteTable("messages", {
   pinned: integer("pinned").notNull().default(0),
   usedPowers: text("used_powers"),
   nickCode: text("nick_code"),
+  // Resposta efêmera de um bot (Fase 3): quando preenchido com o id da
+  // conta de quem invocou o comando, só ela vê a mensagem — os outros
+  // membros não a recebem em listMessages nem na API v1 (ver o filtro
+  // em actions.ts / dev-api.ts) nem no gateway.
+  ephemeralTo: text("ephemeral_to"),
   createdAt: integer("created_at").notNull(),
 });
 
@@ -205,4 +210,126 @@ export const friendships = sqliteTable(
     createdAt: integer("created_at").notNull(),
   },
   (t) => [primaryKey({ columns: [t.requesterId, t.addresseeId] })],
+);
+
+// ---------------------------------------------------------------------------
+// Plataforma de Desenvolvedores (Fase 1): aplicações, OAuth2 e bots.
+// Segredos e tokens NUNCA são guardados em claro: só o hash SHA-256.
+// ---------------------------------------------------------------------------
+
+// Uma aplicação registrada no Portal do Desenvolvedor: client_id público,
+// segredo guardado só como hash (mostrado em claro uma única vez na
+// criação/regeneração), redirect URIs em JSON.
+export const devApps = sqliteTable("dev_apps", {
+  id: text("id").primaryKey(),
+  ownerUserId: text("owner_user_id").notNull(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  iconUrl: text("icon_url"),
+  clientId: text("client_id").notNull().unique(),
+  clientSecretHash: text("client_secret_hash").notNull(),
+  redirectUris: text("redirect_uris").notNull().default("[]"),
+  isPublic: integer("is_public").notNull().default(0),
+  createdAt: integer("created_at").notNull(),
+});
+
+// Códigos de autorização OAuth2: uso único, 10 min, guardados por hash.
+export const oauthCodes = sqliteTable("oauth_codes", {
+  codeHash: text("code_hash").primaryKey(),
+  appId: text("app_id").notNull(),
+  userId: text("user_id").notNull(),
+  scopes: text("scopes").notNull().default(""),
+  redirectUri: text("redirect_uri").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+// Tokens OAuth2: access tokens (bearer, 1 h) e tokens de bot (longa
+// duração, sem usuário). O refresh_hash vive na linha do access token
+// que ele renova; ao rotacionar, a linha antiga é apagada.
+export const oauthTokens = sqliteTable("oauth_tokens", {
+  tokenHash: text("token_hash").primaryKey(),
+  appId: text("app_id").notNull(),
+  userId: text("user_id"),
+  scopes: text("scopes").notNull().default(""),
+  kind: text("kind", { enum: ["bearer", "bot"] }).notNull().default("bearer"),
+  refreshHash: text("refresh_hash"),
+  expiresAt: integer("expires_at").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+// Grupos em que o bot de uma aplicação foi instalado (via OAuth2 com o
+// scope `bot`). O bot também tem uma linha de membro (id `bot-<appId>`,
+// userId NULL) em cada um desses grupos.
+export const botMemberships = sqliteTable(
+  "bot_memberships",
+  {
+    appId: text("app_id").notNull(),
+    groupId: text("group_id").notNull(),
+    addedBy: text("added_by").notNull(),
+    joinedAt: integer("joined_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.appId, t.groupId] })],
+);
+
+// ---------------------------------------------------------------------------
+// Plataforma de Desenvolvedores (Fase 3): comandos de aplicação (slash
+// commands) e interações.
+//
+// - dev_app_commands: um comando por (app_id, name); opções em JSON.
+// - dev_interactions: uma linha por invocação. O token de continuação
+//   é guardado só como hash SHA-256 (tokenHash); o valor em claro viaja
+//   só dentro do evento INTERACTION_CREATE do gateway. O callback é
+//   autenticado pelo token do bot, não por este token (ver dev-api.ts).
+// ---------------------------------------------------------------------------
+
+export const devAppCommands = sqliteTable(
+  "dev_app_commands",
+  {
+    id: text("id").primaryKey(),
+    appId: text("app_id").notNull(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    options: text("options").notNull().default("[]"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [uniqueIndex("dev_app_commands_app_name_unique").on(t.appId, t.name)],
+);
+
+export const devInteractions = sqliteTable("dev_interactions", {
+  id: text("id").primaryKey(),
+  tokenHash: text("token_hash").notNull().unique(),
+  appId: text("app_id").notNull(),
+  groupId: text("group_id").notNull(),
+  roomId: text("room_id").notNull(),
+  userId: text("user_id").notNull(),
+  commandName: text("command_name").notNull(),
+  options: text("options").notNull().default("{}"),
+  status: text("status").notNull().default("pending"),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+});
+
+// ---------------------------------------------------------------------------
+// Plataforma de Desenvolvedores (Fase 4): Activities.
+//
+// - dev_app_activities: uma atividade por (app_id, name); a URL é o
+//   endereço da página web da atividade, aberta num iframe dentro do
+//   FinFo (ver client/src/activity-sdk.ts). A URL precisa ser https://
+//   ou http://localhost... (mesma regra dos redirect URIs do OAuth2).
+// - A presença (Rich Presence) é estado em memória, sem tabela — ver
+//   server/src/dev-presence.ts.
+// ---------------------------------------------------------------------------
+
+export const devAppActivities = sqliteTable(
+  "dev_app_activities",
+  {
+    id: text("id").primaryKey(),
+    appId: text("app_id").notNull(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    url: text("url").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [uniqueIndex("dev_app_activities_app_name_unique").on(t.appId, t.name)],
 );
