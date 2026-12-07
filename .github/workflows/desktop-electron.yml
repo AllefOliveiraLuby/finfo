@@ -71,13 +71,18 @@ jobs:
 
       # --- Assinatura de código (SignPath) — tudo aqui é opcional: o `if`
       # do passo de upload só deixa passar quando organização + projeto +
-      # política + artefato + token existem; os dois passos seguintes só
-      # rodam quando o upload passou (outcome == 'success'). Sem a
-      # configuração, o instalador segue sem assinatura e o resto do
-      # workflow é idêntico a antes. ---
+      # política + artefato existem (só `vars.*` — NUNCA `secrets.*` num
+      # `if:`: o GitHub rejeita o arquivo inteiro com "Unrecognized
+      # named-value: 'secrets'" e o workflow nem chega a iniciar; foi o
+      # que quebrou a v1.0.5 em 2026-12-07 20:40). O token vai só no
+      # `with:` da action (permitido); se as vars estiverem setadas e o
+      # token faltar, a action falha alto em vez de publicar sem assinar.
+      # Os dois passos seguintes só rodam quando o upload passou
+      # (outcome == 'success'). Sem a configuração, o instalador segue
+      # sem assinatura e o resto do workflow é idêntico a antes. ---
       - name: Enviar instalador sem assinatura para o SignPath
         id: upload-unsigned-installer
-        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_POLICY_SLUG != '' && vars.SIGNPATH_ARTIFACT_SLUG != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: ${{ vars.SIGNPATH_ORG_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_POLICY_SLUG != '' && vars.SIGNPATH_ARTIFACT_SLUG != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: finfo-windows-installer-unsigned
