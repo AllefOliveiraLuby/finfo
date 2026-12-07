@@ -1,0 +1,27 @@
+#!/bin/bash
+# "wine" de mentirinha, só para o build do electron-builder no Linux.
+#
+# O electron-builder, ao compilar o instalador NSIS no Linux, roda o
+# instalador gerado sob o Wine apenas para que ele escreva o arquivo do
+# uninstaller (WriteUninstaller). Em vez de executar um .exe Windows,
+# extraímos o uninstaller do instalador com o próprio código do
+# electron-builder (scripts/extract-uninstaller.js) — o resultado é o
+# mesmo arquivo, sem precisar de Wine com suporte a 32 bits.
+#
+# Uso: coloque esta pasta no PATH só durante o build:
+#   PATH="$PWD/scripts/fake-wine:$PATH" npm run dist
+#
+# No Windows (GitHub Actions) o Wine nunca é usado, então isto não
+# afeta o build oficial.
+set -e
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+INSTALLER="$1"
+
+if [ -z "$INSTALLER" ] || [ ! -f "$INSTALLER" ]; then
+  echo "[fake-wine] chamado sem um instalador válido: $*" >&2
+  exit 1
+fi
+
+# O electron-builder roda o instalador a partir do diretório do projeto;
+# o node precisa achar o app-builder-lib em desktop-electron/node_modules.
+NODE_PATH="$SCRIPT_DIR/../node_modules" node "$SCRIPT_DIR/../extract-uninstaller.js" "$INSTALLER"
