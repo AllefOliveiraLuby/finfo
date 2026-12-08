@@ -1990,7 +1990,11 @@ assert any(s['kind']=='move' and json.loads(s['payload'])=={'toRoomId':'$RID36B'
 " <<<"$OUT" && ok "sinal move entregue na sala atual" || bad "sinal move" "$OUT"
 act x moveVoiceUser "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_F36\",\"toRoomId\":null}"
 expect_eq "desconectar F36 da voz ok" "['data']['ok']" "True"
-act x signalPoll "{\"roomId\":\"$RID36\",\"peerId\":\"peer-f36\",\"sinceId\":$LAST_SIG,\"token\":\"$TOKEN_F36\"}"
+# 1.0.7.1: o move do servidor já trocou a linha do alvo para a Sala
+# Extra — o sinal de disconnect vai para a sala onde o alvo está (é
+# para onde o cliente dele passa a dar poll depois de processar o
+# move), e não mais para a sala antiga.
+act x signalPoll "{\"roomId\":\"$RID36B\",\"peerId\":\"peer-f36\",\"sinceId\":$LAST_SIG,\"token\":\"$TOKEN_F36\"}"
 python3 -c "
 import sys,json
 ss=json.load(sys.stdin)['data']['signals']
@@ -2289,6 +2293,67 @@ assert ps['$PEER_H']['sharing'] is True, ps
 " <<<"$OUT" && ok "sharing independente por participante (§37)" || bad "sharing independente" "$OUT"
 act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"token\":\"$TOKEN_G37\"}"
 act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"token\":\"$TOKEN_H37\"}"
+
+# 38. Voz + sinalização 1.0.7.1: peer pertence ao dono, sinais de
+# controle só do servidor, rejoin zera sharing, present:false após
+# sair, chamada sem grupo em comum, ringing expira em 60 s.
+UID_G37=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_g37'\").fetchone()[0])")
+UID_H37=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_h37'\").fetchone()[0])")
+# Os dois entram na voz de novo.
+act x voiceJoin "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"displayName\":\"Usuário G37\",\"pawn\":\"🦊\",\"token\":\"$TOKEN_G37\"}"
+act x voiceJoin "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"displayName\":\"Usuário H37\",\"pawn\":\"🐺\",\"token\":\"$TOKEN_H37\"}"
+# 1. peerId de outro usuário não pode ser usado: tirar da voz, enviar
+# sinal com o fromPeer dele, nem ler os sinais dele.
+act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"token\":\"$TOKEN_H37\"}"
+expect_err "H37 não tira G37 da voz (§38)" "Este peer pertence a outro usuário"
+act x signalSend "{\"roomId\":\"$RID37\",\"fromPeer\":\"$PEER_G\",\"toPeer\":\"$PEER_H\",\"kind\":\"offer\",\"payload\":\"sdp-falso\",\"token\":\"$TOKEN_H37\"}"
+expect_err "H37 não envia sinal como peer de G37 (§38)" "Este peer pertence a outro usuário"
+act x signalPoll "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"sinceId\":0,\"token\":\"$TOKEN_H37\"}"
+expect_err "H37 não lê sinais de G37 (§38)" "Este peer pertence a outro usuário"
+# 2. sinais de controle (move/disconnect/call-end) rejeitados do cliente.
+act x signalSend "{\"roomId\":\"$RID37\",\"fromPeer\":\"$PEER_G\",\"toPeer\":\"$PEER_H\",\"kind\":\"disconnect\",\"payload\":\"{}\",\"token\":\"$TOKEN_G37\"}"
+expect_err "cliente não forja disconnect (§38)" "Sinais de controle só podem ser enviados pelo servidor"
+act x signalSend "{\"roomId\":\"$RID37\",\"fromPeer\":\"$PEER_G\",\"toPeer\":\"$PEER_H\",\"kind\":\"call-end\",\"payload\":\"{}\",\"token\":\"$TOKEN_G37\"}"
+expect_err "cliente não forja call-end (§38)" "Sinais de controle só podem ser enviados pelo servidor"
+# 3. sinal entregue some do banco (o poll apaga o que entregou).
+act x signalSend "{\"roomId\":\"$RID37\",\"fromPeer\":\"$PEER_G\",\"toPeer\":\"$PEER_H\",\"kind\":\"offer\",\"payload\":\"sdp-oferta-38\",\"token\":\"$TOKEN_G37\"}"
+act x signalPoll "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"sinceId\":0,\"token\":\"$TOKEN_H37\"}"
+expect_eq "H37 recebe a offer (§38)" "['data']['signals'].__len__()" "1"
+act x signalPoll "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"sinceId\":0,\"token\":\"$TOKEN_H37\"}"
+expect_eq "segundo poll vem vazio: sinal entregue foi apagado (§38)" "['data']['signals'].__len__()" "0"
+# 4. rejoin zera sharing (sessão anterior pode ter crashado transmitindo).
+act x voiceHeartbeat "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"muted\":false,\"sharing\":true,\"token\":\"$TOKEN_G37\"}"
+act x voiceJoin "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"displayName\":\"Usuário G37\",\"pawn\":\"🦊\",\"token\":\"$TOKEN_G37\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+assert d['present'] is True, d
+ps={p['peerId']: p for p in d['participants']}
+assert ps['$PEER_G']['sharing'] is False, ps
+" <<<"$OUT" && ok "rejoin zera sharing e present true (§38)" || bad "rejoin zera sharing" "$OUT"
+# 5. heartbeat após sair: present false (o cliente sai da UI da voz).
+act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"token\":\"$TOKEN_G37\"}"
+act x voiceHeartbeat "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"muted\":false,\"sharing\":false,\"token\":\"$TOKEN_G37\"}"
+expect_eq "heartbeat após sair: present false (§38)" "['data']['present']" "False"
+act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"token\":\"$TOKEN_H37\"}"
+# 6. chamada 1:1 exige grupo em comum ou amizade.
+act x registerAccount '{"displayName":"Usuário I38","username":"usuario_i38","email":"i38@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_I38=$(has "['data']['token']")
+UID_I38=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_i38'\").fetchone()[0])")
+act x startCall "{\"token\":\"$TOKEN_G37\",\"targetUserId\":\"$UID_I38\"}"
+expect_err "ligar sem grupo em comum rejeitado (§38)" "Vocês precisam compartilhar um grupo ou serem amigos para ligar"
+# 7. ringing expira em 60 s: chamada velha não bloqueia a próxima.
+act x startCall "{\"token\":\"$TOKEN_G37\",\"targetUserId\":\"$UID_H37\"}"
+CALL38=$(has "['data']['callId']")
+[ -n "$CALL38" ] && [ "$CALL38" != "None" ] && ok "chamada §38 criada ($CALL38)" || bad "startCall §38" "$OUT"
+python3 -c "import sqlite3,time; c=sqlite3.connect('$DB'); c.execute(\"update calls set created_at=? where id=?\", (int(time.time()*1000)-61000, '$CALL38')); c.commit()"
+act x startCall "{\"token\":\"$TOKEN_G37\",\"targetUserId\":\"$UID_H37\"}"
+CALL38B=$(has "['data']['callId']")
+[ -n "$CALL38B" ] && [ "$CALL38B" != "$CALL38" ] && ok "ringing expirado: nova chamada tem outro id (§38)" || bad "ringing expirou" "$CALL38B"
+act x respondCall "{\"token\":\"$TOKEN_H37\",\"callId\":\"$CALL38\",\"accept\":true}"
+expect_err "responder chamada expirada rejeitado (§38)" "A chamada expirou ou já foi respondida"
+act x endCall "{\"token\":\"$TOKEN_G37\",\"callId\":\"$CALL38B\"}"
+expect_eq "encerrar chamada nova ok (§38)" "['data']['ok']" "True"
 
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
