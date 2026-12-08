@@ -26,7 +26,7 @@ Made in Brazil. 🇧🇷
 - **Animated banner shop** — 85 real animated GIF profile banners (Dragon Ball, LoL, Mario, Tibia, CS2, Pokémon, MU, PoE2, Mortal Kombat, GTA 6, NFS, Monster Hunter, Valorant, Dota 2, Diablo 4, CoD…), 5,000 Coins each.
 - **Roles (Cargos)** — Discord-style roles with colors, hierarchy, hoist and per-role permissions.
 - **Profiles** — animated banner, avatar (photo or GIF), badges, "about me", per-server roles.
-- **Private chat & safe trade** — 1:1 chat, friend requests, item trading.
+- **Private chat** — 1:1 chat and friend requests.
 - **Desktop app** — installable Windows app (Electron) with in-app updates, start-with-Windows and native voice/screen capture.
 - **Privacy (LGPD)** — 18+ only, consent at signup, data export and account deletion. Privacy policy and terms in [`docs/`](docs/).
 

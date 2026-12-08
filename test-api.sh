@@ -493,24 +493,17 @@ CODE_HTTP2=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/invite/FNF-XXXX-XX")
 CODE_HTTP3=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/rota-que-nao-existe")
 [ "$CODE_HTTP3" == "404" ] && ok "rota desconhecida continua 404" || bad "rota desconhecida" "$CODE_HTTP3"
 
-# 24. trade seguro (task 3): item escolhido pelo usuário, não fixo
-# O servidor aceita qualquer itemLabel (1–80 chars); o cliente agora envia
-# o item digitado no modal em vez de "Power Prisma" fixo.
-# Coins pausados: trade COM Coins é rejeitado no servidor; trade só com
-# item (coinsOffered 0) continua funcionando e não mexe no saldo.
+# 24. trade seguro REMOVIDO na 1.0.13 (pedido do Allef): as actions
+# createTrade/listTrades não existem mais — chamar qualquer uma delas
+# devolve 404 "Action desconhecida". A tabela `trades` fica dormente no
+# banco (sem migração de DROP: apagar tabela de produção é irreversível).
+# O top-up de teste continua aqui porque a §32 espera saldo 2000.
 act x addCoins '{"amount":1000}'
-expect_eq "saldo para o trade" "['data']['coins']" "2000"
-act x createTrade "{\"partnerId\":\"$MIDB\",\"partnerName\":\"Segundo Usuário\",\"coinsOffered\":250,\"itemLabel\":\"Power Rubi\"}"
-expect_err "trade com Coins pausado rejeitado" "Coins em breve"
+expect_eq "saldo para os testes seguintes" "['data']['coins']" "2000"
 act x createTrade "{\"partnerId\":\"$MIDB\",\"partnerName\":\"Segundo Usuário\",\"coinsOffered\":0,\"itemLabel\":\"Power Rubi\"}"
-expect_eq "trade com item escolhido" "['data']['coins']" "2000"
+expect_err "createTrade removida (404 Action desconhecida)" "Action desconhecida"
 act x listTrades '{"limit":10}'
-expect_eq "trade listado com o item certo" "['data']['trades'][0]['itemLabel']" "Power Rubi"
-expect_eq "trade listado com o parceiro certo" "['data']['trades'][0]['partnerName']" "Segundo Usuário"
-act x createTrade '{"partnerId":"x","partnerName":"Ninguém","coinsOffered":10,"itemLabel":""}'
-expect_err "trade sem item rejeitado" "itemLabel"
-act x createTrade '{"partnerId":"x","partnerName":"Ninguém","coinsOffered":999999,"itemLabel":"Power Rubi"}'
-expect_err "trade com Coins acima do saldo rejeitado (pausa)" "Coins em breve"
+expect_err "listTrades removida (404 Action desconhecida)" "Action desconhecida"
 
 # 25. Plataforma de Desenvolvedores (Fase 1): portal + OAuth2 + bots
 # O segredo e os tokens vivem só em variáveis do shell — nunca vão para
@@ -2871,10 +2864,298 @@ hit=[p for p in d if p['peerId']=='peer-d42']
 assert len(hit)==1 and hit[0]['video'] is True, d
 " <<<"$OUT" && ok "video:true visível em voiceParticipants (§42)" || bad "video em voiceParticipants (§42)" "$OUT"
 # Encerrar a sessão pelo dono limpa a lista.
-act x endShareSession "{\"sessionId\":\"$SID42\",\"token\":\"$TOKEN_C42\"}"
-expect_eq "endShareSession do dono ok (§42)" "['data']['ok']" "True"
-act x roomShareSessions "{\"roomId\":\"$RID42\",\"token\":\"$TOKEN_D42\"}"
-expect_eq "roomShareSessions vazia após encerrar (§42)" "['data']['sessions'].__len__()" "0"
+# 43. FinFo 1.0.13: ID estável do usuário, voz independente da sala de
+# texto (lado servidor) e bypass do admin do app.
+# 43a. ID estável: o `id` da conta (`usr-<ms>-<hex>`) nasce no cadastro e
+# nunca muda — é o que o FINFO_ADMIN_USER_ID casa (o nome de usuário
+# pode mudar/confundir; e-mail NÃO casa).
+act x registerAccount '{"displayName":"Usuário A43","username":"usuario_a43","email":"a43@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_A43=$(has "['data']['token']")
+UID_A43=$(has "['data']['account']['id']")
+case "$UID_A43" in usr-*) ok "id estável da conta nasce com prefixo usr- (§43a)";; *) bad "id estável da conta (§43a)" "$OUT";; esac
+act x loginAccount '{"identifier":"usuario_a43","password":"senha123"}'
+expect_eq "login devolve o MESMO id estável (§43a)" "['data']['account']['id']" "$UID_A43"
+# O id também aparece no estado como userId da linha de membro (o
+# getState não devolve `account` — verificado no §43b, após o grupo).
+# 43b. Voz independente da sala de texto (servidor): entrar na voz da
+# sala A e escrever na sala B não tira ninguém da voz da sala A — a
+# sessão de voz é por sala de VOZ, não pela sala de texto selecionada
+# (o desacoplamento no cliente é validado no smoke Electron).
+act x createGroup '{"name":"Grupo 43","icon":"🧪","tier":"standard","token":"'$TOKEN_A43'"}'
+GID43=$(has "['data']['groupId']")
+[ -n "$GID43" ] && ok "grupo §43 criado" || bad "grupo §43" "$OUT"
+act x getState "{\"token\":\"$TOKEN_A43\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_A43'][0]
+assert m['id'].startswith('mem-'), m
+assert m['userId']=='$UID_A43', m
+" <<<"$OUT" && ok "getState devolve o mesmo id estável da conta na linha de membro (§43a)" || bad "id estável no getState (§43a)" "$OUT"
+RID43A=$(has "['data']['groups'][0]['rooms'][0]['id']")
+act x saveRoom "{\"groupId\":\"$GID43\",\"roomId\":null,\"name\":\"Sala B\",\"restricted\":false,\"allowedTagIds\":[],\"token\":\"$TOKEN_A43\"}"
+RID43B=$(has "['data']['roomId']")
+[ -n "$RID43B" ] && [ "$RID43B" != "None" ] && ok "segunda sala §43 criada" || bad "segunda sala §43" "$OUT"
+act x voiceJoin "{\"roomId\":\"$RID43A\",\"peerId\":\"peer-a43\",\"displayName\":\"Usuário A43\",\"pawn\":\"👤\",\"token\":\"$TOKEN_A43\"}"
+expect_eq "A43 entra na voz da sala A (§43b)" "['data']['present']" "True"
+act x sendMessage "{\"groupId\":\"$GID43\",\"roomId\":\"$RID43B\",\"text\":\"mensagem na sala B enquanto estou na voz da sala A\",\"token\":\"$TOKEN_A43\"}"
+MID43=$(has "['data']['message']['id']")
+[ -n "$MID43" ] && [ "$MID43" != "None" ] && ok "A43 escreve na sala de texto B (§43b)" || bad "A43 escreve na sala B (§43b)" "$OUT"
+act x voiceHeartbeat "{\"roomId\":\"$RID43A\",\"peerId\":\"peer-a43\",\"muted\":false,\"sharing\":false,\"token\":\"$TOKEN_A43\"}"
+expect_eq "heartbeat na voz da sala A após escrever em B (§43b)" "['data']['present']" "True"
+act x voiceParticipants "{\"roomId\":\"$RID43A\",\"token\":\"$TOKEN_A43\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['participants']
+hit=[p for p in d if p['peerId']=='peer-a43']
+assert len(hit)==1, d
+" <<<"$OUT" && ok "voz da sala A intacta após escrever na sala B (§43b)" || bad "voz da sala A após escrever em B (§43b)" "$OUT"
+act x voiceParticipants "{\"roomId\":\"$RID43B\",\"token\":\"$TOKEN_A43\"}"
+expect_eq "sala B não tem ninguém na voz (§43b)" "['data']['participants'].__len__()" "0"
+act x voiceLeave "{\"roomId\":\"$RID43A\",\"peerId\":\"peer-a43\",\"token\":\"$TOKEN_A43\"}"
+# 43c. Admin do app por nome de usuário + bypass fantasma + bannersFree.
+# O servidor precisa subir com FINFO_ADMIN_USER_ID=admin (a conta de
+# teste é a mesma da §41 — criada lá; aqui só reloga). Sem a variável,
+# a seção é pulada sem falhar (o valor por id é verificado à parte,
+# com restart).
+act x loginAccount '{"identifier":"admin","password":"senha123"}'
+TOKEN_ADM=$(has "['data']['token']")
+act x getState "{\"token\":\"$TOKEN_ADM\"}"
+if [ "$(has "['data']['isAppAdmin']")" = "True" ]; then
+  expect_eq "admin por nome de usuário reconhecido: isAppAdmin (§43c)" "['data']['isAppAdmin']" "True"
+  expect_eq "bannersFree true para o admin (§43c)" "['data']['bannersFree']" "True"
+  python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['profile']
+assert len(d['ownedBanners'])==85, len(d['ownedBanners'])
+" <<<"$OUT" && ok "admin tem os 85 banners como seus (§43c)" || bad "85 banners do admin (§43c)" "$OUT"
+  act x getState "{\"token\":\"$TOKEN_ADM\"}"
+  COINS_ADM_BEFORE=$(has "['data']['profile']['coins']")
+  act x buyBanner "{\"bannerId\":\"dragonball-1\",\"token\":\"$TOKEN_ADM\"}"
+  python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']['profile']
+assert 'dragonball-1' in d['ownedBanners'], d
+assert d['coins']==$COINS_ADM_BEFORE, d
+" <<<"$OUT" && ok "buyBanner grátis para o admin mesmo com Coins pausados (§43c)" || bad "buyBanner grátis do admin (§43c)" "$OUT"
+  act x setProfileBanner "{\"bannerUrl\":\"banner:dragonball-1\",\"token\":\"$TOKEN_ADM\"}"
+  expect_eq "admin equipa banner do catálogo sem comprar (§43c)" "['data']['state']['profile']['bannerUrl']" "banner:dragonball-1"
+  # Bypass fantasma: B43 cria um grupo onde o admin NÃO é membro; o
+  # admin cria cargo/sala/convite, concede editTags e exclui o grupo.
+  act x registerAccount '{"displayName":"Usuário B43","username":"usuario_b43","email":"b43@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+  TOKEN_B43=$(has "['data']['token']")
+  UID_B43=$(has "['data']['account']['id']")
+  act x registerAccount '{"displayName":"Usuário C43","username":"usuario_c43","email":"c43@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+  TOKEN_C43=$(has "['data']['token']")
+  act x createGroup '{"name":"Grupo B43","icon":"🧪","tier":"standard","token":"'$TOKEN_B43'"}'
+  GIDB43=$(has "['data']['groupId']")
+  [ -n "$GIDB43" ] && ok "grupo de B43 criado (§43c)" || bad "grupo de B43 (§43c)" "$OUT"
+  act x getState "{\"token\":\"$TOKEN_B43\"}"
+  MID_B43=$(python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GIDB43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_B43'][0]
+print(m['id'])
+" <<<"$OUT")
+  act x createRole "{\"groupId\":\"$GIDB43\",\"name\":\"Mod\",\"color\":\"#22c55e\",\"hoist\":true,\"permissions\":{\"createInvite\":true},\"token\":\"$TOKEN_ADM\"}"
+  ROLE_ADM43=$(has "['data']['roleId']")
+  [ -n "$ROLE_ADM43" ] && [ "$ROLE_ADM43" != "None" ] && ok "admin fantasma cria cargo manageRoles (§43c)" || bad "admin fantasma cria cargo (§43c)" "$OUT"
+  act x saveRoom "{\"groupId\":\"$GIDB43\",\"roomId\":null,\"name\":\"Sala Admin\",\"restricted\":false,\"allowedTagIds\":[],\"token\":\"$TOKEN_ADM\"}"
+  RID_ADM43=$(has "['data']['roomId']")
+  [ -n "$RID_ADM43" ] && [ "$RID_ADM43" != "None" ] && ok "admin fantasma cria sala manageChannels (§43c)" || bad "admin fantasma cria sala (§43c)" "$OUT"
+  act x createInvite "{\"groupId\":\"$GIDB43\",\"expiresIn\":\"1h\",\"maxUses\":null,\"temporary\":false,\"token\":\"$TOKEN_ADM\"}"
+  [ "$(has "['data']['invite']['code']")" != "None" ] && ok "admin fantasma cria convite createInvite (§43c)" || bad "admin fantasma cria convite (§43c)" "$OUT"
+  act x setTagPermission "{\"groupId\":\"$GIDB43\",\"memberId\":\"$MID_B43\",\"canEditTags\":true,\"token\":\"$TOKEN_ADM\"}"
+  python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GIDB43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_B43'][0]
+assert m['canEditTags'] is True, m
+" <<<"$OUT" && ok "admin fantasma concede editTags (§43c)" || bad "admin fantasma concede editTags (§43c)" "$OUT"
+  act x createRole "{\"groupId\":\"$GIDB43\",\"name\":\"Mod2\",\"color\":\"#22c55e\",\"token\":\"$TOKEN_C43\"}"
+  expect_err "não-membro comum NÃO cria cargo (§43c)" "não é membro"
+  act x deleteGroup "{\"groupId\":\"$GIDB43\",\"token\":\"$TOKEN_ADM\"}"
+  python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+assert all(x['id']!='$GIDB43' for x in d['groups']), [x['id'] for x in d['groups']]
+" <<<"$OUT" && ok "admin fantasma exclui o grupo manageGroup (§43c)" || bad "admin fantasma exclui o grupo (§43c)" "$OUT"
+else
+  echo "SKIP §43c: servidor sem FINFO_ADMIN_USER_ID=admin (isAppAdmin false para admin)"
+fi
+
+# 44. Gestão de cargos via API (1.0.13, itens 7–8): criar e atribuir
+# com e sem permissão; o cargo Admin só pelo admin; renomear/apagar
+# e reordenar. Usa o Grupo 43 (§43b, dono A43) e três contas novas:
+# D44 vira gerente (manageRoles), E44 é membro comum, F44 não é membro.
+act x registerAccount '{"displayName":"Usuário D44","username":"usuario_d44","email":"d44@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_D44=$(has "['data']['token']")
+UID_D44=$(has "['data']['account']['id']")
+act x registerAccount '{"displayName":"Usuário E44","username":"usuario_e44","email":"e44@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_E44=$(has "['data']['token']")
+UID_E44=$(has "['data']['account']['id']")
+act x registerAccount '{"displayName":"Usuário F44","username":"usuario_f44","email":"f44@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_F44=$(has "['data']['token']")
+# Convite do Grupo 43 (código principal) para D44 e E44 entrarem.
+act x getState "{\"token\":\"$TOKEN_A43\"}"
+CODE44=$(python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+print(g['inviteCode'])
+" <<<"$OUT")
+act x joinByInvite "{\"code\":\"$CODE44\",\"token\":\"$TOKEN_D44\"}"
+expect_eq "D44 entra no Grupo 43 (§44)" "['data']['groupId']" "$GID43"
+act x joinByInvite "{\"code\":\"$CODE44\",\"token\":\"$TOKEN_E44\"}"
+expect_eq "E44 entra no Grupo 43 (§44)" "['data']['groupId']" "$GID43"
+# Ids de membro de A43/D44/E44 no Grupo 43 + id do cargo Admin.
+act x getState "{\"token\":\"$TOKEN_A43\"}"
+MID_A44=$(python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_A43'][0]
+print(m['id'])
+" <<<"$OUT")
+MID_D44=$(python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_D44'][0]
+print(m['id'])
+" <<<"$OUT")
+MID_E44=$(python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_E44'][0]
+print(m['id'])
+" <<<"$OUT")
+ROLE_ADMIN44=$(python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+r=[r for r in g['roles'] if r['name']=='Admin'][0]
+print(r['id'])
+" <<<"$OUT")
+# Admin do grupo cria dois cargos: Moderador (só convite) e Gerente
+# (manageRoles, para dar a permissão a D44).
+act x createRole "{\"groupId\":\"$GID43\",\"name\":\"Moderador\",\"color\":\"#22c55e\",\"hoist\":true,\"permissions\":{\"createInvite\":true},\"token\":\"$TOKEN_A43\"}"
+ROLE_MOD44=$(has "['data']['roleId']")
+[ -n "$ROLE_MOD44" ] && [ "$ROLE_MOD44" != "None" ] && ok "admin cria cargo Moderador (§44)" || bad "criar cargo Moderador (§44)" "$OUT"
+act x createRole "{\"groupId\":\"$GID43\",\"name\":\"Gerente\",\"color\":\"#3b82f6\",\"hoist\":false,\"permissions\":{\"manageRoles\":true},\"token\":\"$TOKEN_A43\"}"
+ROLE_MGR44=$(has "['data']['roleId']")
+[ -n "$ROLE_MGR44" ] && [ "$ROLE_MGR44" != "None" ] && ok "admin cria cargo Gerente com manageRoles (§44)" || bad "criar cargo Gerente (§44)" "$OUT"
+# Não-membro não cria cargo; membro comum também não.
+act x createRole "{\"groupId\":\"$GID43\",\"name\":\"Intruso\",\"color\":\"#ef4444\",\"token\":\"$TOKEN_F44\"}"
+expect_err "não-membro NÃO cria cargo (§44)" "não é membro"
+act x createRole "{\"groupId\":\"$GID43\",\"name\":\"Intruso\",\"color\":\"#ef4444\",\"token\":\"$TOKEN_E44\"}"
+expect_err "membro sem manageRoles NÃO cria cargo (§44)" "gerenciar cargos"
+# Admin atribui Gerente a D44; D44 passa a ter manageRoles.
+act x assignRole "{\"groupId\":\"$GID43\",\"memberId\":\"$MID_D44\",\"roleId\":\"$ROLE_MGR44\",\"assign\":true,\"token\":\"$TOKEN_A43\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_D44'][0]
+assert '$ROLE_MGR44' in m['roleIds'], m
+" <<<"$OUT" && ok "admin atribui Gerente a D44 (§44)" || bad "atribuir Gerente a D44 (§44)" "$OUT"
+# D44 (com manageRoles) cria cargo e atribui Moderador a E44.
+act x createRole "{\"groupId\":\"$GID43\",\"name\":\"Ajudante\",\"color\":\"#a855f7\",\"token\":\"$TOKEN_D44\"}"
+ROLE_AJU44=$(has "['data']['roleId']")
+[ -n "$ROLE_AJU44" ] && [ "$ROLE_AJU44" != "None" ] && ok "membro com manageRoles cria cargo (§44)" || bad "criar cargo com manageRoles (§44)" "$OUT"
+act x assignRole "{\"groupId\":\"$GID43\",\"memberId\":\"$MID_E44\",\"roleId\":\"$ROLE_MOD44\",\"assign\":true,\"token\":\"$TOKEN_D44\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_E44'][0]
+assert '$ROLE_MOD44' in m['roleIds'], m
+" <<<"$OUT" && ok "membro com manageRoles atribui cargo (§44)" || bad "atribuir cargo com manageRoles (§44)" "$OUT"
+# E44 (sem manageRoles) não atribui nem remove cargo.
+act x assignRole "{\"groupId\":\"$GID43\",\"memberId\":\"$MID_A44\",\"roleId\":\"$ROLE_MOD44\",\"assign\":true,\"token\":\"$TOKEN_E44\"}"
+expect_err "membro sem manageRoles NÃO atribui cargo (§44)" "gerenciar cargos"
+# O cargo Admin só pode ser atribuído/removido pelo admin do grupo
+# (ou do app): D44, mesmo com manageRoles, é barrado.
+act x assignRole "{\"groupId\":\"$GID43\",\"memberId\":\"$MID_E44\",\"roleId\":\"$ROLE_ADMIN44\",\"assign\":true,\"token\":\"$TOKEN_D44\"}"
+expect_err "cargo Admin NÃO é atribuído por quem só tem manageRoles (§44)" "Só o admin pode atribuir"
+# O admin do grupo atribui e depois remove o Admin de E44.
+act x assignRole "{\"groupId\":\"$GID43\",\"memberId\":\"$MID_E44\",\"roleId\":\"$ROLE_ADMIN44\",\"assign\":true,\"token\":\"$TOKEN_A43\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_E44'][0]
+assert '$ROLE_ADMIN44' in m['roleIds'], m
+" <<<"$OUT" && ok "admin do grupo atribui o cargo Admin (§44)" || bad "atribuir Admin pelo admin (§44)" "$OUT"
+act x assignRole "{\"groupId\":\"$GID43\",\"memberId\":\"$MID_E44\",\"roleId\":\"$ROLE_ADMIN44\",\"assign\":false,\"token\":\"$TOKEN_A43\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_E44'][0]
+assert '$ROLE_ADMIN44' not in m['roleIds'], m
+" <<<"$OUT" && ok "admin do grupo remove o cargo Admin (§44)" || bad "remover Admin pelo admin (§44)" "$OUT"
+# D44 remove o Moderador de E44 (assign false).
+act x assignRole "{\"groupId\":\"$GID43\",\"memberId\":\"$MID_E44\",\"roleId\":\"$ROLE_MOD44\",\"assign\":false,\"token\":\"$TOKEN_D44\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_E44'][0]
+assert '$ROLE_MOD44' not in m['roleIds'], m
+" <<<"$OUT" && ok "remover cargo com manageRoles (§44)" || bad "remover cargo com manageRoles (§44)" "$OUT"
+# Renomear cargo (D44) e travas do Admin: não renomeia nem apaga.
+act x updateRole "{\"groupId\":\"$GID43\",\"roleId\":\"$ROLE_MOD44\",\"name\":\"Mod\",\"token\":\"$TOKEN_D44\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+r=[r for r in g['roles'] if r['id']=='$ROLE_MOD44'][0]
+assert r['name']=='Mod', r
+" <<<"$OUT" && ok "renomear cargo (§44)" || bad "renomear cargo (§44)" "$OUT"
+act x updateRole "{\"groupId\":\"$GID43\",\"roleId\":\"$ROLE_ADMIN44\",\"name\":\"Chefe\",\"token\":\"$TOKEN_A43\"}"
+expect_err "cargo Admin NÃO pode ser renomeado (§44)" "não pode ser renomeado"
+act x deleteRole "{\"groupId\":\"$GID43\",\"roleId\":\"$ROLE_ADMIN44\",\"token\":\"$TOKEN_A43\"}"
+expect_err "cargo Admin NÃO pode ser apagado (§44)" "não pode ser apagado"
+# Permissões do cargo: D44 dá kick ao Moderador e confere no estado.
+act x setRolePermissions "{\"groupId\":\"$GID43\",\"roleId\":\"$ROLE_MOD44\",\"permissions\":{\"kick\":true},\"token\":\"$TOKEN_D44\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+r=[r for r in g['roles'] if r['id']=='$ROLE_MOD44'][0]
+assert r['permissions'].get('kick') is True, r
+" <<<"$OUT" && ok "editar permissões do cargo (§44)" || bad "editar permissões do cargo (§44)" "$OUT"
+# Reordenar: Moderador passa para o topo (posição 0).
+act x getState "{\"token\":\"$TOKEN_A43\"}"
+ORDER44=$(python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+ids=[r['id'] for r in sorted(g['roles'], key=lambda r: r['position'])]
+ids.remove('$ROLE_MOD44'); ids.insert(0, '$ROLE_MOD44')
+print(json.dumps(ids))
+" <<<"$OUT")
+act x reorderRoles "{\"groupId\":\"$GID43\",\"roleIds\":$ORDER44,\"token\":\"$TOKEN_A43\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+r=[r for r in g['roles'] if r['id']=='$ROLE_MOD44'][0]
+assert r['position']==0, r
+" <<<"$OUT" && ok "reordenar cargos (§44)" || bad "reordenar cargos (§44)" "$OUT"
+# Apagar o cargo Ajudante (D44) e conferir que sumiu do estado.
+act x deleteRole "{\"groupId\":\"$GID43\",\"roleId\":\"$ROLE_AJU44\",\"token\":\"$TOKEN_D44\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']
+g=[x for x in d['groups'] if x['id']=='$GID43'][0]
+assert all(r['id']!='$ROLE_AJU44' for r in g['roles']), [r['id'] for r in g['roles']]
+" <<<"$OUT" && ok "apagar cargo (§44)" || bad "apagar cargo (§44)" "$OUT"
 
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"

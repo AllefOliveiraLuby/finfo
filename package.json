@@ -14,7 +14,7 @@
     "typescript": "5.6.3",
     "zod": "4.4.3"
   },
-  "description": "FinFo standalone — comunidades privadas com salas de texto e voz, Loja de Powers estilo xat, Coins e trade seguro. Servidor Bun + SQLite, cliente React 19, app de desktop Tauri.",
+  "description": "FinFo standalone — comunidades privadas com salas de texto e voz, Loja de Powers estilo xat, Coins e chat privado. Servidor Bun + SQLite, cliente React 19, app de desktop Tauri.",
   "devDependencies": {
     "@types/bun": "1.4.2",
     "@types/react": "19.2.14",
