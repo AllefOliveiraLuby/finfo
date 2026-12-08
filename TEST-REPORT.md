@@ -1,5 +1,15 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-08 10:30 — Correção de layout 1.0.10: cliente igualado à proposta FinFo Clean aprovada
+
+Allef apontou que o layout 1.0.9 no ar não estava igual à proposta. Comparação ponto a ponto (mockup × código) encontrou e corrigiu: temas Grafite (azul) e Nebula (roxo) removidos — só o tema escuro verde; acentos azuis/sky, emerald, violeta/fuchsia, âmbar e rosa funcionais trocados por verde #76B900/neutro (mantidos: âmbar semântico de avisos, rosa de mudo/erro, AO VIVO #E5484D); painéis contíguos sem gap (sidebar/membros #17191D, centro #1D2025); painel do usuário restaurado no rodapé da sidebar (avatar, nome, Online, mic/fone, engrenagem) + busca de salas; PiP agora dockado no fluxo (abaixo das mensagens, acima do compositor); fonte Manrope; compositor em caixa única #2A2E35; contagens de salas removidas; pílula de saldo na Loja; grupos de mensagens com 20px (mt-5); gradiente verde no cartão de perfil; mutação addCoins sem uso removida do cliente. Não divergências (intencionais, mantidas): Nameglow no chat (decisão Allef 2026-12-07 23:35), nomes dourados Supreme, cores de cargos nos nomes, avatar quadrado xat, camadas de powers, min-w 1180px desktop-first.
+
+- **Typecheck**: limpo (servidor + cliente).
+- **Build**: OK — bundle novo `index-hnqfc03n.js`.
+- **Bateria em servidor fresco + banco limpo: PASS=736 FAIL=0** (igual à baseline 1.0.9).
+- **Bump de versão**: `desktop-electron/package.json` e `package-lock.json` 1.0.9 → 1.0.10 (só o pacote raiz).
+- **ZIP de deploy reconstruído** nos dois caminhos, byte-idêntico.
+
 ## Atualização 2026-12-08 08:23 — Pacote 1.0.9 CONSOLIDADO: redesign clean, Cargos, Loja de Banners, cartão de usuário, convites estilo Discord, admin invisível, fotos com GIF (verificação pré-publicação, nada subido, nenhum deploy, nenhum banco apagado)
 
 Implementação em 5 frentes paralelas + integração do coordenador. Detalhes por frente nas entradas abaixo (08:00 servidor; 08:09–08:40 integração). Resumo do que entrou:
