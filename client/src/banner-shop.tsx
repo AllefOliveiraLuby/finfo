@@ -29,6 +29,9 @@
 // Compra: 5.000 Coins cada (= R$ 5). Enquanto COINS_PAUSED, os botões de
 // compra ficam desabilitados com "Em breve", no mesmo padrão da Loja de
 // Powers — os banners NÃO entram no grant dos 100 primeiros (só powers).
+// Exceção (1.0.11): o admin do app (FINFO_ADMIN_USER_ID, bannersFree no
+// estado) tem todos os 85 banners liberados de graça — o botão vira
+// "Liberado" e o servidor concede sem Coins e sem o bloqueio.
 // Equipar usa a action real do servidor (setProfileBanner, com posse
 // verificada); comprar usa buyBanner (posse por usuário em
 // owned_banners, devolvida em profile.ownedBanners no estado).
@@ -318,13 +321,16 @@ const BTN_PRIMARY =
 const BTN_GHOST =
   "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-3)] rounded-xl px-3 py-2 text-sm transition disabled:opacity-50 disabled:cursor-not-allowed";
 
-/** Botão comprar/equipar de um banner, no mesmo padrão da Loja de Powers. */
+/** Botão comprar/equipar de um banner, no mesmo padrão da Loja de Powers.
+    Para o admin do app (bannersFree) o botão de compra vira "Liberado" —
+    pegar grátis, sem preço e sem passar pelo bloqueio de Coins. */
 function BannerActionButton({
   banner,
   owned,
   equipped,
   coins,
   coinsPaused,
+  bannersFree,
   pending,
   onBuy,
   onEquip,
@@ -334,6 +340,7 @@ function BannerActionButton({
   equipped: boolean;
   coins: number;
   coinsPaused: boolean;
+  bannersFree: boolean;
   pending: boolean;
   onBuy: (id: string) => void;
   onEquip: (id: string) => void;
@@ -349,6 +356,13 @@ function BannerActionButton({
         } disabled:opacity-70`}
       >
         {equipped ? "✓ Banner Equipado" : pending ? "Equipando…" : "Equipar Banner"}
+      </button>
+    );
+  }
+  if (bannersFree) {
+    return (
+      <button type="button" onClick={() => onBuy(banner.id)} disabled={pending} className={`${BTN_PRIMARY} w-full`}>
+        {pending ? "Liberando…" : "👑 Liberado — pegar grátis"}
       </button>
     );
   }
@@ -373,6 +387,7 @@ export function BannerShop({
   equippedBannerId,
   coins,
   coinsPaused,
+  bannersFree,
   buyPending,
   equipPending,
   displayName,
@@ -384,6 +399,8 @@ export function BannerShop({
   equippedBannerId: string | null;
   coins: number;
   coinsPaused: boolean;
+  // Admin do app (1.0.11): todos os 85 banners liberados de graça.
+  bannersFree: boolean;
   buyPending: boolean;
   equipPending: boolean;
   displayName: string;
@@ -424,7 +441,12 @@ export function BannerShop({
             surge atrás do seu nome na lista de membros quando passam o mouse por cima — igualzinho ao efeito que você viu no Discord, mas com a sua
             franquia favorita. Toque num banner para ver a prévia no seu perfil antes de comprar.
           </p>
-          {coinsPaused ? (
+          {bannersFree ? (
+            <p className="text-sm mt-2">
+              <strong className="text-[#BFE97A]">👑 Liberado — admin:</strong>{" "}
+              <span className="text-[var(--dim)]">todos os {BANNER_COUNT} banners são seus, de graça. Equipe qualquer um.</span>
+            </p>
+          ) : coinsPaused ? (
             <p className="text-sm mt-2">
               <strong className="text-amber-300">Coins em breve:</strong>{" "}
               <span className="text-[var(--dim)]">as compras com Coins ainda não foram liberadas — as Coins serão pagas futuramente.</span>
@@ -540,9 +562,9 @@ export function BannerShop({
                         </div>
                         <div className="mt-auto flex items-center justify-between gap-2">
                           <span className="mono text-xs px-2.5 py-1 rounded-lg bg-white/5 border border-[var(--border)] text-amber-300 font-bold shrink-0">
-                            {owned ? "ADQUIRIDO" : `${BANNER_PRICE.toLocaleString("pt-BR")} 🪙`}
+                            {owned ? (bannersFree ? "👑 LIBERADO" : "ADQUIRIDO") : `${BANNER_PRICE.toLocaleString("pt-BR")} 🪙`}
                           </span>
-                          <span className="text-[11px] text-[var(--muted)]">≈ R$ {BANNER_PRICE_BRL}</span>
+                          <span className="text-[11px] text-[var(--muted)]">{bannersFree ? "Grátis" : `≈ R$ ${BANNER_PRICE_BRL}`}</span>
                         </div>
                         <BannerActionButton
                           banner={b}
@@ -550,6 +572,7 @@ export function BannerShop({
                           equipped={equipped}
                           coins={coins}
                           coinsPaused={coinsPaused}
+                          bannersFree={bannersFree}
                           pending={buyPending || equipPending}
                           onBuy={onBuy}
                           onEquip={onEquip}
@@ -604,11 +627,12 @@ export function BannerShop({
               equipped={equippedBannerId === preview.id}
               coins={coins}
               coinsPaused={coinsPaused}
+              bannersFree={bannersFree}
               pending={buyPending || equipPending}
               onBuy={onBuy}
               onEquip={onEquip}
             />
-            {coinsPaused && !ownedSet.has(preview.id) && (
+            {coinsPaused && !bannersFree && !ownedSet.has(preview.id) && (
               <p className="text-xs text-[var(--dim)] text-center">A compra libera quando as Coins chegarem — a prévia acima já mostra o resultado.</p>
             )}
           </div>

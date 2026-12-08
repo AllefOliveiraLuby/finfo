@@ -6151,6 +6151,8 @@ export function App() {
   // Compra (1.0.9): action real do servidor (buyBanner — 5.000 Coins,
   // posse por usuário em owned_banners). Enquanto COINS_PAUSED, o botão
   // nem dispara; o erro, se houver, aparece no toast padrão (onErr).
+  // Exceção (1.0.11): para o admin do app o servidor concede de graça,
+  // sem Coins e sem o bloqueio — o botão da loja vira "Liberado".
   // api.buyBanner é tipado pelo proxy genérico (api.ts) a partir da
   // action do servidor — sem cast.
   const buyBannerMut = useMutation({
@@ -6163,7 +6165,7 @@ export function App() {
         return next;
       });
       equipBannerMut.mutate(bannerId);
-      notify("🖼️ Banner comprado e equipado! Ele já aparece no topo do seu perfil.");
+      notify(state?.bannersFree ? "🖼️ Banner liberado e equipado! Ele já aparece no topo do seu perfil." : "🖼️ Banner comprado e equipado! Ele já aparece no topo do seu perfil.");
     },
     onError: onErr,
   });
@@ -9507,6 +9509,7 @@ export function App() {
           bannerShop={{
             ownedBanners,
             equippedBannerId,
+            bannersFree: state.bannersFree,
             onBuyBanner: (id) => buyBannerMut.mutate(id),
             onEquipBanner: (id) => equipBannerMut.mutate(id),
             buyBannerPending: buyBannerMut.isPending,
@@ -11891,6 +11894,8 @@ function PowersStore({
   bannerShop: {
     ownedBanners: string[];
     equippedBannerId: string | null;
+    // Admin do app (1.0.11): todos os 85 banners liberados de graça.
+    bannersFree: boolean;
     onBuyBanner: (id: string) => void;
     onEquipBanner: (id: string) => void;
     buyBannerPending: boolean;
@@ -12004,6 +12009,7 @@ function PowersStore({
             equippedBannerId={bannerShop.equippedBannerId}
             coins={coins}
             coinsPaused={COINS_PAUSED}
+            bannersFree={bannerShop.bannersFree}
             buyPending={bannerShop.buyBannerPending}
             equipPending={bannerShop.equipBannerPending}
             displayName={nickStudio.displayName}
