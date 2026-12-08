@@ -2202,6 +2202,94 @@ row = c.execute("select coins from profile").fetchone()
 print("profile coins:", row[0] if row else None)
 PYEOF
 
+# 37. Voz + transmissão 1.0.7 (Bug 1 e Bug 2): shares simultâneos,
+# sinais offer/ICE, rejoin limpo sem sinais velhos.
+# Setup próprio: G37 cria o grupo (admin), H37 entra pelo convite.
+act x registerAccount '{"displayName":"Usuário G37","username":"usuario_g37","email":"g37@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_G37=$(has "['data']['token']")
+[ -n "$TOKEN_G37" ] && [ "$TOKEN_G37" != "None" ] && ok "G37 registrado (§37)" || bad "G37 registrado (§37)" "$OUT"
+act x registerAccount '{"displayName":"Usuário H37","username":"usuario_h37","email":"h37@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_H37=$(has "['data']['token']")
+[ -n "$TOKEN_H37" ] && [ "$TOKEN_H37" != "None" ] && ok "H37 registrado (§37)" || bad "H37 registrado (§37)" "$OUT"
+act x createGroup '{"name":"Grupo 37","icon":"🧪","tier":"standard","token":"'$TOKEN_G37'"}'
+GID37=$(has "['data']['groupId']"); CODE37=$(has "['data']['inviteCode']")
+[ -n "$GID37" ] && ok "grupo §37 criado" || bad "grupo §37" "$OUT"
+act x joinByInvite "{\"code\":\"$CODE37\",\"token\":\"$TOKEN_H37\"}"
+expect_eq "H37 entra no grupo (§37)" "['data']['groupId']" "$GID37"
+act x getState "{\"token\":\"$TOKEN_G37\"}"
+RID37=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([r['id'] for g in d['data']['groups'] if g['id']=='$GID37' for r in g['rooms']][0])" <<<"$OUT" 2>/dev/null)
+[ -n "$RID37" ] && ok "sala §37: $RID37" || bad "sala §37" "$OUT"
+PEER_G="peer-g37"; PEER_H="peer-h37"
+# Os dois entram na voz.
+act x voiceJoin "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"displayName\":\"Usuário G37\",\"pawn\":\"🦊\",\"token\":\"$TOKEN_G37\"}"
+expect_eq "G37 entra na voz (§37)" "['data']['participants'].__len__()" "1"
+act x voiceJoin "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"displayName\":\"Usuário H37\",\"pawn\":\"🐺\",\"token\":\"$TOKEN_H37\"}"
+expect_eq "H37 entra na voz (§37): 2 na sala" "['data']['participants'].__len__()" "2"
+# Shares simultâneos (Bug 1): os dois marcam sharing=true e os dois
+# continuam sharing=true na presença — o servidor não restringe a um
+# único sharer por sala (a flag é por participante).
+act x voiceHeartbeat "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"muted\":false,\"sharing\":true,\"token\":\"$TOKEN_G37\"}"
+act x voiceHeartbeat "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"muted\":false,\"sharing\":true,\"token\":\"$TOKEN_H37\"}"
+act x voiceParticipants "{\"roomId\":\"$RID37\",\"token\":\"$TOKEN_G37\"}"
+python3 -c "
+import sys,json
+ps=json.load(sys.stdin)['data']['participants']
+assert len(ps)==2, ps
+assert all(p['sharing'] for p in ps), ps
+" <<<"$OUT" && ok "shares simultâneos: os dois sharing=true (§37)" || bad "shares simultâneos" "$OUT"
+# Sinais (Bug 2): offer de G para H chega no poll de H; ICE de H para G
+# chega no poll de G — o canal de sinalização entrega os dois sentidos.
+act x signalSend "{\"roomId\":\"$RID37\",\"fromPeer\":\"$PEER_G\",\"toPeer\":\"$PEER_H\",\"kind\":\"offer\",\"payload\":\"sdp-oferta-teste\",\"token\":\"$TOKEN_G37\"}"
+expect_eq "signalSend offer ok (§37)" "['data']['ok']" "True"
+act x signalPoll "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"sinceId\":0,\"token\":\"$TOKEN_H37\"}"
+python3 -c "
+import sys,json
+ss=json.load(sys.stdin)['data']['signals']
+assert len(ss)==1 and ss[0]['kind']=='offer' and ss[0]['payload']=='sdp-oferta-teste' and ss[0]['fromPeer']=='$PEER_G', ss
+" <<<"$OUT" && ok "H37 recebe a offer de G37 no poll (§37)" || bad "poll offer" "$OUT"
+act x signalSend "{\"roomId\":\"$RID37\",\"fromPeer\":\"$PEER_H\",\"toPeer\":\"$PEER_G\",\"kind\":\"ice\",\"payload\":\"ice-candidato-teste\",\"token\":\"$TOKEN_H37\"}"
+act x signalPoll "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"sinceId\":0,\"token\":\"$TOKEN_G37\"}"
+python3 -c "
+import sys,json
+ss=json.load(sys.stdin)['data']['signals']
+assert len(ss)==1 and ss[0]['kind']=='ice' and ss[0]['payload']=='ice-candidato-teste', ss
+" <<<"$OUT" && ok "G37 recebe o ICE de H37 no poll (§37)" || bad "poll ice" "$OUT"
+# Rejoin limpo (Bug 2): H sai — some da presença e os sinais de/para
+# ele somem; ao entrar de novo, a presença volta com 2 e o poll dele
+# vem vazio (sinais velhos apagados no voiceJoin, não reprocessados).
+act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"token\":\"$TOKEN_H37\"}"
+expect_eq "H37 sai da voz (§37)" "['data']['ok']" "True"
+act x voiceParticipants "{\"roomId\":\"$RID37\",\"token\":\"$TOKEN_G37\"}"
+expect_eq "só G37 na voz após a saída (§37)" "['data']['participants'].__len__()" "1"
+act x signalPoll "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"sinceId\":0,\"token\":\"$TOKEN_G37\"}"
+python3 -c "
+import sys,json
+ss=json.load(sys.stdin)['data']['signals']
+assert ss==[], ss
+" <<<"$OUT" && ok "sinais de H37 apagados na saída (§37)" || bad "sinais após leave" "$OUT"
+act x voiceJoin "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"displayName\":\"Usuário H37\",\"pawn\":\"🐺\",\"token\":\"$TOKEN_H37\"}"
+expect_eq "H37 volta à voz (§37): 2 na sala" "['data']['participants'].__len__()" "2"
+act x signalPoll "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"sinceId\":0,\"token\":\"$TOKEN_H37\"}"
+python3 -c "
+import sys,json
+ss=json.load(sys.stdin)['data']['signals']
+assert ss==[], ss
+" <<<"$OUT" && ok "poll de H37 vazio após o rejoin (§37)" || bad "poll após rejoin" "$OUT"
+# Sharing é por participante e sobrevive ao rejoin quando re-anunciado
+# (o heartbeat do cliente reenvia o estado a cada 4 s): G para de
+# transmitir e H continua transmitindo.
+act x voiceHeartbeat "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"muted\":false,\"sharing\":true,\"token\":\"$TOKEN_H37\"}"
+act x voiceHeartbeat "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"muted\":false,\"sharing\":false,\"token\":\"$TOKEN_G37\"}"
+act x voiceParticipants "{\"roomId\":\"$RID37\",\"token\":\"$TOKEN_G37\"}"
+python3 -c "
+import sys,json
+ps={p['peerId']: p for p in json.load(sys.stdin)['data']['participants']}
+assert ps['$PEER_G']['sharing'] is False, ps
+assert ps['$PEER_H']['sharing'] is True, ps
+" <<<"$OUT" && ok "sharing independente por participante (§37)" || bad "sharing independente" "$OUT"
+act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_G\",\"token\":\"$TOKEN_G37\"}"
+act x voiceLeave "{\"roomId\":\"$RID37\",\"peerId\":\"$PEER_H\",\"token\":\"$TOKEN_H37\"}"
+
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
