@@ -2424,11 +2424,12 @@ import sys,json
 g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
 me=[m for m in g['members'] if m['userId']=='$UID_B39'][0]
 assert '$ROLE_MOD' in me['roleIds'] and '$ROLE_MOD' in me['tagIds'], me
-# VIP para todos (1.0.14): B39 já tem o VIP (posição 1) desde a entrada,
-# e o VIP fica acima do Mod (posição 2) — a cor mais alta é o âmbar do
-# VIP, não o verde do Mod. O reorderRoles abaixo inverte a hierarquia.
-assert me['highestRoleColor']=='#f59e0b', me
-" <<<"$OUT" && ok "assignRole: B39 com Mod, cor mais alta é o VIP #f59e0b (§39)" || bad "assignRole/cor mais alta" "$OUT"
+# VIP sem cor no nome (1.0.15): B39 já tem o VIP (posição 1) desde a entrada,
+# mas o VIP é selo universal e não pinta o nome — a cor mais alta é o verde
+# do Mod (posição 2). O reorderRoles abaixo inverte a hierarquia (o VIP
+# continua sem pintar o nome).
+assert me['highestRoleColor']=='#22c55e', me
+" <<<"$OUT" && ok "assignRole: B39 com Mod, cor mais alta é o Mod #22c55e (VIP não pinta o nome) (§39)" || bad "assignRole/cor mais alta" "$OUT"
 # Permissão por cargo: B39 com createInvite cria convite; sem ela, não.
 act x createInvite "{\"groupId\":\"$GID39\",\"expiresIn\":\"1h\",\"maxUses\":null,\"temporary\":false,\"token\":\"$TOKEN_B39\"}"
 INV_B39=$(has "['data']['invite']['code']")
@@ -2469,8 +2470,9 @@ import sys,json
 g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
 assert sorted(r['name'] for r in g['roles'])==['Admin','VIP'], g['roles']
 me=[m for m in g['members'] if m['userId']=='$UID_B39'][0]
-# VIP para todos (1.0.14): apagar o Mod deixa B39 só com o VIP.
-assert me['roleIds']==['$VIP39'] and me['highestRoleColor']=='#f59e0b', me
+# VIP sem cor no nome (1.0.15): apagar o Mod deixa B39 só com o VIP, e
+# só com o VIP o nome não tem cor de cargo (null) — o selo VIP continua.
+assert me['roleIds']==['$VIP39'] and me['highestRoleColor'] is None, me
 " <<<"$OUT" && ok "deleteRole remove o cargo e as atribuições (§39)" || bad "deleteRole" "$OUT"
 # Compat da API antiga de tags (cria/atribui/apaga; Admin protegida).
 act x createTag "{\"groupId\":\"$GID39\",\"name\":\"Legado\",\"color\":\"emerald\",\"token\":\"$TOKEN_A39\"}"
@@ -3302,7 +3304,9 @@ g=[x for x in d['groups'] if x['id']=='$GID47'][0]
 vip=[r for r in g['roles'] if r['name']=='VIP'][0]
 me=[m for m in g['members'] if m.get('isSelf')]
 assert me and vip['id'] in me[0]['roleIds'], me
-assert me[0]['highestRoleColor']=='#f59e0b', me[0]
+# VIP sem cor no nome (1.0.15): quem entra só com o VIP não tem cor de
+# cargo no nome (null) — o selo VIP continua no cartão e na lista.
+assert me[0]['highestRoleColor'] is None, me[0]
 " <<<"$OUT" && ok "quem entra por convite já nasce com o cargo VIP (§47)" || bad "joiner com VIP (§47)" "$OUT"
 
 # 48. Imagem do grupo até 5 MB (1.0.14): updateGroup aceita data URL de
