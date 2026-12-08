@@ -28,6 +28,7 @@
 // - Sem LiveKit configurado no servidor, nada disso roda: o cliente usa o
 //   caminho P2P de antes, sem mudar nada para o usuário.
 import {
+  AudioPresets,
   ConnectionQuality,
   Room,
   RoomEvent,
@@ -237,7 +238,19 @@ export class ScreenShareSession {
         // Áudio do sistema junto (Chrome/Edge/WebView2 no Windows). O
         // navegador pergunta junto com a escolha da tela; no Firefox o
         // áudio do sistema não é capturado.
-        audio: true,
+        //
+        // Qualidade do áudio da tela (1.0.13 — estava abafado): o áudio
+        // do sistema NUNCA passa pelo pipeline de voz — sem AGC, sem
+        // supressão de ruído e sem cancelamento de eco (esses
+        // processadores são para microfone e deixam música e efeitos
+        // abafados/cortados). Captura em estéreo (channelCount 2): o
+        // som do jogo/vídeo chega com os dois canais.
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 2,
+        },
         resolution: VideoPresets.h1080,
         contentHint: "motion",
       },
@@ -247,6 +260,14 @@ export class ScreenShareSession {
         simulcast: codec === "h264" || codec === "vp8",
         videoEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 },
         screenShareEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 },
+        // Áudio da tela em estéreo com bitrate alto (1.0.13): o preset
+        // padrão do LiveKit é `music` (Opus 48 kbps, mono, com DTX —
+        // feito para voz, corta música/efeitos e soa abafado). O
+        // musicHighQualityStereo sobe para Opus 128 kbps em estéreo; sem
+        // DTX/RED a transmissão é contínua, sem cortes entre sons.
+        audioPreset: AudioPresets.musicHighQualityStereo,
+        dtx: false,
+        red: false,
       },
     );
     this.screenPublication = pub ?? null;

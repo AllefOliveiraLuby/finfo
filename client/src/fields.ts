@@ -29,9 +29,7 @@ export const FIELDS = {
   joinByInvite: { code: { name: "code", minLength: 1, maxLength: 40, required: true } },
   saveRoom: { name: { name: "name", minLength: 1, maxLength: 60, required: true } },
   createTag: { name: { name: "name", minLength: 1, maxLength: 30, required: true } },
-  createTrade: {
-    coinsOffered: { name: "coinsOffered", type: "number", step: 1, min: 0, max: 1000000, required: true },
-  },
+  createRole: { name: { name: "name", minLength: 1, maxLength: 30, required: true } },
   loginAccount: {
     identifier: { name: "identifier", minLength: 1, maxLength: 120, required: true },
     password: { name: "password", minLength: 1, maxLength: 72, required: true },

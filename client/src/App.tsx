@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FIELDS } from "./fields";
 import type { Actions } from "../../server/src/actions";
@@ -80,8 +80,8 @@ type AccountInfo = NonNullable<ApiResponse<typeof api, "getSession">["account"]>
 const SESSION_KEY = "tracfe_session_token";
 
 // Coins pausados: as Coins serão um recurso pago futuramente; por
-// enquanto NENHUM gasto com Coins pode acontecer (loja, Grupo Supremo,
-// trade com Coins). O bloqueio de verdade é no servidor (COINS_PAUSED
+// enquanto NENHUM gasto com Coins pode acontecer (loja, Grupo Supremo).
+// O bloqueio de verdade é no servidor (COINS_PAUSED
 // em server/src/actions.ts); aqui os botões ficam desabilitados com
 // "Em breve". Para liberar, virar os dois para false juntos.
 const COINS_PAUSED = true;
@@ -2609,7 +2609,23 @@ function useVoice(
         // mesmo stream do vídeo, para o outro lado saber que é áudio
         // de tela — e não microfone.
         const at = stream.getAudioTracks()[0];
-        if (at) entry.screenAudioSender = entry.pc.addTrack(at, stream);
+        if (at) {
+          entry.screenAudioSender = entry.pc.addTrack(at, stream);
+          // Bitrate alto para o áudio da tela (1.0.13): o Opus padrão
+          // do WebRTC fica em ~32 kbps e soa abafado — 256 kbps deixa
+          // música e efeitos limpos. Estéreo total no P2P exigiria
+          // stereo=1 no SDP (não feito aqui); o SFU já entrega estéreo.
+          const audioSender = entry.screenAudioSender;
+          queueMicrotask(() => {
+            try {
+              const params = audioSender.getParameters();
+              params.encodings = [{ maxBitrate: 256000 }];
+              void audioSender.setParameters(params);
+            } catch {
+              /* best-effort */
+            }
+          });
+        }
         entry.screenAttached = true;
       }
     }
@@ -3648,7 +3664,15 @@ function useVoice(
         // Áudio do sistema junto (o navegador pergunta junto com a
         // escolha da tela; no desktop o seletor próprio tem o checkbox).
         // Sem faixa de áudio, quem assiste não ouve nada da tela.
-        audio: true,
+        // Qualidade (1.0.13 — estava abafado): igual ao SFU, o áudio da
+        // tela nunca passa pelo pipeline de voz — sem AGC, sem supressão
+        // de ruído e sem cancelamento de eco, em estéreo.
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 2,
+        },
       });
       const vt = stream.getVideoTracks()[0];
       if (!vt) throw new Error("no video track");
@@ -3825,7 +3849,15 @@ function useVoice(
           height: { max: tier.height },
           frameRate: { max: tier.fps },
         },
-        audio: true,
+        // Áudio da tela sem processamento de voz (1.0.13), igual ao
+        // início da transmissão — sem isto a troca de fonte voltava a
+        // capturar com os padrões do navegador (abafado).
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 2,
+        },
       });
       const vt = stream.getVideoTracks()[0];
       if (!vt) throw new Error("no video track");
@@ -3846,6 +3878,19 @@ function useVoice(
           void entry.screenAudioSender.replaceTrack(at).catch(() => undefined);
         } else if (at) {
           entry.screenAudioSender = entry.pc.addTrack(at, stream);
+          // Bitrate alto para o áudio da tela (1.0.13), igual ao
+          // attachMedia — sem isto a troca de fonte voltava ao Opus
+          // padrão abafado.
+          const audioSender = entry.screenAudioSender;
+          queueMicrotask(() => {
+            try {
+              const params = audioSender.getParameters();
+              params.encodings = [{ maxBitrate: 256000 }];
+              void audioSender.setParameters(params);
+            } catch {
+              /* best-effort */
+            }
+          });
         }
       }
       vt.onended = () => stopShareInternal();
@@ -4955,7 +5000,15 @@ export function App() {
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [view, setView] = useState<"arena" | "sanctuary" | "voice">("arena");
-  const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags" | "trade">(null);
+  // Aba da Loja (1.0.13): Powers ou Banners Animados. Vive no App para o
+  // cartão de perfil abrir a loja direto na aba de banners ("Trocar
+  // banner") — antes a aba era interna da loja e sempre abria em Powers.
+  const [shopTab, setShopTab] = useState<"powers" | "banners">("powers");
+  const openShop = useCallback((tab: "powers" | "banners") => {
+    setShopTab(tab);
+    setView("sanctuary");
+  }, []);
+  const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags">(null);
   // Configurações do sistema (estilo Discord): janela com categorias na
   // lateral esquerda (Minha Conta, Voz e Vídeo, Aparência) e o conteúdo à
   // direita. Aberta pela engrenagem ⚙️ do trilho esquerdo (e pelo nome
@@ -5083,7 +5136,6 @@ export function App() {
   const [invitePrefill, setInvitePrefill] = useState("");
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [pvTarget, setPvTarget] = useState<Member | null>(null);
-  const [tradeTarget, setTradeTarget] = useState<Member | null>(null);
   const [stageExpanded, setStageExpanded] = useState(false);
   // Palco minimizado: a tela vira um PiP flutuante no canto do chat, e o
   // chat volta a ocupar a tela toda. Lembra? Não — é por sessão, volta ao
@@ -5152,6 +5204,12 @@ export function App() {
   // Perfil estilo xat (Parte 1): cartão do membro ao clicar no nome dele
   // (lista de membros, autor no chat, voz). null = fechado.
   const [profileMember, setProfileMember] = useState<Member | null>(null);
+  // Cartão de hover da lista de membros (1.0.13, item 4): o membro sob o
+  // mouse + a posição do popover, perto da linha. O atraso de abertura e
+  // a folga de fechamento vivem nos refs abaixo.
+  const [hoverMember, setHoverMember] = useState<{ member: Member; x: number; y: number } | null>(null);
+  const hoverOpenTimerRef = useRef<number | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
   // Seletor de smilies/powers estilo Discord (Parte 1): botão 😀 na linha
   // do input abre o popup; a aba Powers reaproveita o painel antigo.
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
@@ -5167,7 +5225,6 @@ export function App() {
   const [roomMenu, setRoomMenu] = useState<{ x: number; y: number; room: Group["rooms"][number]; group: Group } | null>(null);
   const [folderMenu, setFolderMenu] = useState<{ x: number; y: number; folderId: string; folderName: string } | null>(null);
   const [categoryMenu, setCategoryMenu] = useState<{ x: number; y: number; groupId: string; categoryId: string; categoryName: string } | null>(null);
-  const [verifyMember, setVerifyMember] = useState<{ member: Member; self: boolean } | null>(null);
   const [noteEditor, setNoteEditor] = useState<Member | null>(null);
   const [friendNickEditor, setFriendNickEditor] = useState<Member | null>(null);
   const [serverNickEditor, setServerNickEditor] = useState<{ member: Member; groupId: string } | null>(null);
@@ -5329,9 +5386,12 @@ export function App() {
   // Permissões no grupo (Partes 3 e 4): admin = quem tem a tag "Admin"
   // do grupo; editar tags = admin ou permissão concedida pelo admin.
   // Tudo calculado do estado — o servidor revalida em cada ação.
+  // 1.0.13: o admin do app (state.isAppAdmin, FINFO_ADMIN_USER_ID) é
+  // admin em TODOS os grupos — o bypass do servidor vale nas actions,
+  // e a UI precisa mostrar os controles em vez de escondê-los.
   const selfMember = group?.members.find((m) => m.isSelf) ?? null;
   const adminTagId = group?.tags.find((t) => t.name === "Admin")?.id ?? null;
-  const amAdmin = Boolean(selfMember && adminTagId && selfMember.tagIds.includes(adminTagId));
+  const amAdmin = Boolean(state?.isAppAdmin) || Boolean(selfMember && adminTagId && selfMember.tagIds.includes(adminTagId));
   const canEditTags = amAdmin || Boolean(selfMember?.canEditTags);
 
   // Fecha o menu de contexto do chat com Esc (o clique fora fecha pelo
@@ -5377,7 +5437,9 @@ export function App() {
   // hook depois de um return condicional quebra a ordem dos hooks entre
   // o render de "Carregando" e o render com estado).
   // quem transmite sem entrar na voz aparece na grade da view de voz.
-  const shareRoomId = voice.voiceRoomId ?? room?.id ?? null;
+  // 1.0.13: a sala é a da voz, senão a assistida, senão a de texto —
+  // trocar de sala de texto não muda de qual sala vêm as sessões.
+  const shareRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? room?.id ?? null;
   const [shareSessions, setShareSessions] = useState<{ sessionId: string; peerId: string; displayName: string; kind: string; userId: string }[]>([]);
   useEffect(() => {
     if (!shareRoomId || !sessionToken) return;
@@ -5628,13 +5690,20 @@ export function App() {
     queryFn: () => api.listServerReports({ token: sessionToken ?? "", groupId: serverSettingsGroup?.id ?? "" }),
     enabled: Boolean(serverSettingsGroup) && Boolean(serverSettingsGroup?.isAdmin),
   });
+  // Sala de contexto da voz (1.0.13): a voz ativa, senão a sala
+  // assistida, senão a sala de texto atual. Texto e voz são
+  // independentes (regra do Allef: "sala de texto e voz são
+  // individuais, n são linkadas") — trocar de sala de texto NÃO muda
+  // quem está na voz, quem transmite nem o palco: a presença, os
+  // transmissores e a live fechada "só para mim" seguem a sala DA VOZ.
+  const voiceContextRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? room?.id ?? null;
   const presenceQuery = useQuery({
-    queryKey: ["voice-participants", room?.id],
-    queryFn: () => api.voiceParticipants({ roomId: room?.id ?? "", token: sessionToken ?? "" }),
-    enabled: Boolean(room) && !inThisRoomVoice,
+    queryKey: ["voice-participants", voiceContextRoomId],
+    queryFn: () => api.voiceParticipants({ roomId: voiceContextRoomId ?? "", token: sessionToken ?? "" }),
+    enabled: Boolean(voiceContextRoomId) && !voice.voiceRoomId,
     refetchInterval: 3000,
   });
-  const roomParticipants: Participant[] = inThisRoomVoice ? voice.participants : (presenceQuery.data?.participants ?? []);
+  const roomParticipants: Participant[] = voice.voiceRoomId ? voice.participants : (presenceQuery.data?.participants ?? []);
   // Quem transmite NESTA sala (todos, não só o primeiro — 1.0.7): a lista
   // alimenta as abas do palco e decide se a live fechada "só para mim"
   // era a única no ar. A transmissão de quem tem o vídeo desativado
@@ -5650,7 +5719,7 @@ export function App() {
   // só para mim.
   const visibleRemoteScreens = voice.remoteScreens.filter(
     (s) =>
-      !(closedScreen && room && closedScreen.roomId === room.id && closedScreen.peerId === s.peerId) &&
+      !(closedScreen && voiceContextRoomId && closedScreen.roomId === voiceContextRoomId && closedScreen.peerId === s.peerId) &&
       !roomParticipants.some((p) => p.peerId === s.peerId && p.userId && voice.isVideoHidden(p.userId)),
   );
   // A tela exibida no palco/PiP: a selecionada nas abas, se ainda visível;
@@ -5662,7 +5731,7 @@ export function App() {
   // Fechei a live só para mim: o palco some só quando NÃO há outra tela
   // visível (antes, fechar a live de um escondia a de todos).
   const screenClosedForMe = Boolean(
-    !voice.sharing && closedScreen && room && closedScreen.roomId === room.id && voice.remoteScreens.length > 0 && visibleRemoteScreens.length === 0,
+    !voice.sharing && closedScreen && voiceContextRoomId && closedScreen.roomId === voiceContextRoomId && voice.remoteScreens.length > 0 && visibleRemoteScreens.length === 0,
   );
   const stageActive = (voice.sharing || visibleRemoteScreens.length > 0 || voice.spectating) && !screenClosedForMe;
 
@@ -5673,19 +5742,23 @@ export function App() {
     if (voice.sharing || !room) return;
     const sharerId = displayedRemoteScreen?.peerId ?? remoteSharer?.peerId;
     if (!sharerId) return;
-    setClosedScreen({ peerId: sharerId, roomId: room.id });
+    // 1.0.13: a live fechada é registrada na sala DA VOZ/assistida, não
+    // na de texto — trocar de sala de texto não a faz reaparecer.
+    setClosedScreen({ peerId: sharerId, roomId: voice.voiceRoomId ?? voice.spectateRoomId ?? room.id });
     setStageMinimized(false);
     if (voice.spectating) voice.stopWatching();
-  }, [voice.sharing, voice.spectating, voice.stopWatching, displayedRemoteScreen, remoteSharer, room]);
+  }, [voice.sharing, voice.spectating, voice.stopWatching, voice.voiceRoomId, voice.spectateRoomId, displayedRemoteScreen, remoteSharer, room]);
 
   // Voltar a assistir: na voz a tela já está fluindo pela conexão (o
   // palco só remonta e o vídeo/áudio voltam); fora da voz, abre a
-  // conexão de espectador de novo.
+  // conexão de espectador de novo — na sala assistida (ou na sala da
+  // live fechada, se já parei de assistir), não na de texto.
   const watchScreenAgain = useCallback(() => {
-    if (!room) return;
+    const targetRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? closedScreen?.roomId ?? room?.id;
+    if (!targetRoomId) return;
     setClosedScreen(null);
-    if (!voice.voiceRoomId) void voice.watchScreen(room.id);
-  }, [room, voice.voiceRoomId, voice.watchScreen]);
+    if (!voice.voiceRoomId) void voice.watchScreen(targetRoomId);
+  }, [room, voice.voiceRoomId, voice.spectateRoomId, voice.watchScreen, closedScreen]);
 
   // A live que eu fechei acabou: esquece o registro, para a próxima live
   // aparecer sozinha (como no Discord). Só quando o transmissor fechado
@@ -5700,36 +5773,30 @@ export function App() {
     if (!stillThere) setClosedScreen(null);
   }, [closedScreen, remoteSharers, voice.remoteScreens]);
 
-  // Sair da sala (trocar de sala/grupo ou ir para Amigos) encerra o modo
-  // espectador: a tela assistida pertence àquela sala. Mas a volta é
-  // automática: quem estava assistindo e só trocou de aba volta a ver a
-  // transmissão sem precisar clicar em "Assistir à tela" de novo — antes
-  // a tela ficava preta no retorno (o palco mostrava só o placeholder).
-  // O retorno só vale para a MESMA sala; fechar a live para si
-  // (closedScreen) ou entrar na voz cancela o retorno.
+  // Sair para Amigos encerra o modo espectador: a tela assistida some
+  // com a view de grupo. Mas a volta é automática: quem estava
+  // assistindo e só trocou de aba volta a ver a transmissão sem precisar
+  // clicar em "Assistir à tela" de novo. O retorno vale para a sala
+  // ASSISTIDA (spectateRoomId) — e trocar de sala de TEXTO nunca para
+  // de assistir (1.0.13): a transmissão pertence à sala de voz, não à
+  // de texto. Fechar a live para si (closedScreen) ou entrar na voz
+  // cancela o retorno.
   const spectateReturnRef = useRef<{ roomId: string } | null>(null);
-  const prevRoomIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (navMode !== "group") {
-      if (voice.spectating && room?.id) spectateReturnRef.current = { roomId: room.id };
-      voice.stopWatching();
-      return;
-    }
-    if (prevRoomIdRef.current && prevRoomIdRef.current !== room?.id) {
-      if (voice.spectating) spectateReturnRef.current = { roomId: prevRoomIdRef.current };
+      if (voice.spectating && voice.spectateRoomId) spectateReturnRef.current = { roomId: voice.spectateRoomId };
       voice.stopWatching();
     }
-    prevRoomIdRef.current = room?.id;
-  }, [navMode, room?.id, voice.stopWatching, voice.spectating]);
+  }, [navMode, voice.stopWatching, voice.spectating, voice.spectateRoomId]);
 
-  // Voltou para a sala onde assistia: retoma a transmissão sozinho.
+  // Voltou para o grupo onde assistia: retoma a transmissão sozinho.
   // remoteSharers é dependência porque a presença demora um pouco para
   // mostrar quem transmite depois do retorno — sem ele, o efeito não
   // reage quando o palco volta a existir.
   useEffect(() => {
     const target = spectateReturnRef.current;
     if (!target) return;
-    if (navMode !== "group" || !room || room.id !== target.roomId) return;
+    if (navMode !== "group") return;
     if (voice.voiceRoomId || voice.spectating) {
       spectateReturnRef.current = null;
       return;
@@ -5740,8 +5807,8 @@ export function App() {
     }
     if (remoteSharers.length === 0) return;
     spectateReturnRef.current = null;
-    void voice.watchScreen(room.id);
-  }, [navMode, room?.id, voice.voiceRoomId, voice.spectating, remoteSharers, screenClosedForMe, voice.watchScreen]);
+    void voice.watchScreen(target.roomId);
+  }, [navMode, voice.voiceRoomId, voice.spectating, remoteSharers, screenClosedForMe, voice.watchScreen]);
 
   // Quem transmitia parou e não há mais tela: o espectador sai sozinho,
   // sem deixar o palco preso no "Aguardando transmissão…".
@@ -6104,6 +6171,17 @@ export function App() {
     toast: "Tag apagada.",
   });
   const setTagPermissionForMut = makeMut("setTagPermission");
+  // Cargos com groupId explícito (1.0.13, item 8 — gestão de cargos em
+  // Config. do servidor; as actions já existiam desde a 1.0.9).
+  const createRoleForMut = makeMut("createRole", {
+    toast: "Cargo criado!",
+  });
+  const updateRoleForMut = makeMut("updateRole");
+  const deleteRoleForMut = makeMut("deleteRole", {
+    toast: "Cargo apagado.",
+  });
+  const reorderRolesForMut = makeMut("reorderRoles");
+  const setRolePermissionsForMut = makeMut("setRolePermissions");
 
   // --- Menu da sala (1.0.6) ---
   const setRoomCategoryMut = makeMut("setRoomCategory");
@@ -6313,6 +6391,15 @@ export function App() {
   const setTagPermissionMut = useMutation({
     mutationFn: (args: { memberId: string; canEditTags: boolean }) =>
       api.setTagPermission({ groupId: group?.id ?? "", ...args, token: sessionToken ?? "" }),
+    onSuccess: (res) => applyState(res.state),
+    onError: onErr,
+  });
+
+  // Atribuir/remover cargo de um membro (1.0.13, item 7 — submenu
+  // "Cargos" do menu de botão direito do usuário).
+  const assignRoleMut = useMutation({
+    mutationFn: (args: { groupId: string; memberId: string; roleId: string; assign: boolean }) =>
+      api.assignRole({ ...args, token: sessionToken ?? "" }),
     onSuccess: (res) => applyState(res.state),
     onError: onErr,
   });
@@ -6663,11 +6750,22 @@ export function App() {
   // --- Helpers dos menus de botão direito (1.0.6) ---
   const blockedIds = new Set(state?.blockedUserIds ?? []);
   const ignoredIds = new Set(state?.ignoredUserIds ?? []);
-  const isAdminOf = useCallback((g: Group | undefined): boolean => Boolean(g?.isAdmin), []);
+  // 1.0.13: o admin do app é admin em todos os grupos (ver amAdmin).
+  const isAdminOf = useCallback((g: Group | undefined): boolean => Boolean(state?.isAppAdmin) || Boolean(g?.isAdmin), [state?.isAppAdmin]);
   const canEditTagsOf = useCallback((g: Group | undefined): boolean => {
-    if (!g) return false;
-    return Boolean(g.isAdmin) || Boolean(g.members.find((m) => m.isSelf)?.canEditTags);
-  }, []);
+    if (!g) return Boolean(state?.isAppAdmin);
+    return Boolean(state?.isAppAdmin) || Boolean(g.isAdmin) || Boolean(g.members.find((m) => m.isSelf)?.canEditTags);
+  }, [state?.isAppAdmin]);
+  // Gerenciar cargos (1.0.13, item 7): admin do app ou do grupo passa
+  // sempre; senão, precisa da permissão manageRoles em algum cargo meu.
+  // O servidor reforça (requirePermission + requireAdminForTag).
+  const canManageRolesOf = useCallback((g: Group | undefined): boolean => {
+    if (!g) return Boolean(state?.isAppAdmin);
+    if (state?.isAppAdmin || g.isAdmin) return true;
+    const me = g.members.find((m) => m.isSelf);
+    if (!me) return false;
+    return g.roles.some((r) => me.roleIds.includes(r.id) && r.permissions["manageRoles"] === true);
+  }, [state?.isAppAdmin]);
   const groupHasUnread = useCallback((g: Group): boolean => g.rooms.some((r) => r.unread && !r.muted), []);
   const isGroupMuted = useCallback((g: Group): boolean => {
     const until = g.mySettings?.mutedUntil ?? null;
@@ -6695,13 +6793,13 @@ export function App() {
   const voiceRoomOfMember = useCallback(
     (m: Member): string | null => {
       const inCurrent = roomParticipants.some((p) => (m.userId && p.userId === m.userId) || p.displayName === m.name);
-      if (inCurrent) return voice.voiceRoomId ?? room?.id ?? null;
+      if (inCurrent) return voice.voiceRoomId ?? voice.spectateRoomId ?? room?.id ?? null;
       for (const r of group?.rooms ?? []) {
         if (r.voice.some((o) => (m.userId && o.userId === m.userId) || o.displayName === m.name)) return r.id;
       }
       return null;
     },
-    [roomParticipants, voice.voiceRoomId, room?.id, group],
+    [roomParticipants, voice.voiceRoomId, voice.spectateRoomId, room?.id, group],
   );
   const openUserMenu = useCallback(
     (member: Member, x: number, y: number, groupId: string | null) => {
@@ -6709,6 +6807,63 @@ export function App() {
     },
     [voiceRoomOfMember],
   );
+  // Cartão de hover da lista de membros (1.0.13, item 4): abre com
+  // pequeno atraso (450 ms) para não piscar a cada passada do mouse, e
+  // fecha com folga (200 ms) para dar tempo de atravessar da linha até
+  // o cartão. Entrar no cartão cancela o fechamento; sair dele fecha.
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+  const clearHoverCard = useCallback(() => {
+    clearHoverTimers();
+    setHoverMember(null);
+  }, [clearHoverTimers]);
+  const scheduleHoverCard = useCallback(
+    (m: Member, anchor: HTMLElement) => {
+      if (hoverCloseTimerRef.current) {
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
+      if (hoverMember?.member.id === m.id) return;
+      if (hoverOpenTimerRef.current) window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = window.setTimeout(() => {
+        hoverOpenTimerRef.current = null;
+        const r = anchor.getBoundingClientRect();
+        const w = 320;
+        // A lista de membros fica à direita: o cartão abre à esquerda
+        // da linha; sem espaço, abre à direita.
+        let x = r.left - w - 8;
+        if (x < 8) x = Math.min(r.right + 8, window.innerWidth - w - 8);
+        const y = Math.max(8, Math.min(r.top, window.innerHeight - 440));
+        setHoverMember({ member: m, x, y });
+      }, 450);
+    },
+    [hoverMember],
+  );
+  const scheduleHoverClose = useCallback(() => {
+    if (hoverOpenTimerRef.current) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current) return;
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHoverMember(null);
+    }, 200);
+  }, []);
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
   const openServerSettings = useCallback((g: Group) => {
     setServerSettingsGroup(g);
     setServerSettingsName(g.name);
@@ -6893,29 +7048,6 @@ export function App() {
   const powersQuery = useQuery({
     queryKey: ["powers-catalog"],
     queryFn: () => api.getPowersCatalog({}),
-  });
-
-  const tradesQuery = useQuery({
-    queryKey: ["trades"],
-    queryFn: () => api.listTrades({ limit: 10 }),
-    enabled: modal === "trade",
-  });
-
-  const tradeMut = useMutation({
-    mutationFn: (args: { coinsOffered: number; itemLabel: string }) =>
-      api.createTrade({
-        partnerId: tradeTarget?.id ?? "",
-        partnerName: tradeTarget?.name ?? "",
-        coinsOffered: args.coinsOffered,
-        itemLabel: args.itemLabel,
-      }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["state"] });
-      void queryClient.invalidateQueries({ queryKey: ["trades"] });
-      setModal(null);
-      notify("🤝 Trade seguro concluído com sucesso!");
-    },
-    onError: onErr,
   });
 
   const selectGroup = (g: Group) => {
@@ -7267,9 +7399,11 @@ export function App() {
   const spectateRoomName = groups.flatMap((g) => g.rooms).find((r) => r.id === voice.spectateRoomId)?.name;
   const stageRoomName = otherRoomName ?? spectateRoomName ?? room?.name ?? "";
 
-  // Sala da view "Voz & Tela" (1.0.12): a voz ativa, senão a sala de
-  // texto atual; participantes = voz ao vivo ou retrato do servidor.
-  const voiceViewRoomId = voice.voiceRoomId ?? room?.id ?? "";
+  // Sala da view "Voz & Tela" (1.0.12): a voz ativa, senão a sala
+  // assistida, senão a sala de texto atual; participantes = voz ao vivo
+  // ou retrato do servidor. 1.0.13: assistindo sem voz, a view é da sala
+  // assistida — trocar a sala de texto não muda a view.
+  const voiceViewRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? room?.id ?? "";
   const voiceGridParticipants = voice.voiceRoomId
     ? voice.participants
     : (group.rooms.find((r) => r.id === voiceViewRoomId)?.voice ?? []);
@@ -7359,7 +7493,7 @@ export function App() {
     return sections;
   })();
   // Linha de membro enxuta: peão + nome + tags pequenas; ações (editar,
-  // tags, PV, trade) aparecem no hover/foco, não o tempo todo.
+  // tags, PV) aparecem no hover/foco, não o tempo todo.
   const renderMemberRow = (m: (typeof group.members)[number], inVoice: boolean) => {
     const mMagic = m.isSelf ? profile.equippedMagic : m.magic;
     const mDisplay = displayNameOf(m);
@@ -7373,6 +7507,8 @@ export function App() {
       <div
         key={m.id}
         className="group relative px-2 py-1.5 rounded-lg hover:bg-white/5 overflow-hidden"
+        onMouseEnter={(e) => scheduleHoverCard(m, e.currentTarget)}
+        onMouseLeave={() => scheduleHoverClose()}
         onContextMenu={(e) => {
           e.preventDefault();
           openUserMenu(m, e.clientX, e.clientY, group.id);
@@ -7397,7 +7533,7 @@ export function App() {
         )}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <button type="button" onClick={() => setProfileMember(m)} title={`Ver perfil de ${mDisplay}`} className="min-w-0 flex-1 overflow-hidden hover:underline underline-offset-2 text-left">
+            <button type="button" onClick={() => { clearHoverCard(); setProfileMember(m); }} title={`Ver perfil de ${mDisplay}`} className="min-w-0 flex-1 overflow-hidden hover:underline underline-offset-2 text-left">
               {/* Nome com tema (1.0.9): glow/cor/gradiente do nick, senão
                   classe do power equipado, senão cor do cargo mais alto. */}
               <MemberName
@@ -7476,18 +7612,6 @@ export function App() {
               )}
               <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
                 💬
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setTradeTarget(m);
-                  setModal("trade");
-                }}
-                title="Trade Seguro"
-                aria-label={`Trade seguro com ${m.name}`}
-                className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10"
-              >
-                🤝
               </button>
             </>
           )}
@@ -7961,7 +8085,7 @@ export function App() {
                       ) : remoteSharer && !voice.voiceRoomId ? (
                         <>
                           <p className="text-xs text-[var(--dim)] mt-1">Assista sem entrar na voz.</p>
-                          <button type="button" onClick={() => void voice.watchScreen(room.id)} className="mt-3 px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold">
+                          <button type="button" onClick={() => voiceContextRoomId && void voice.watchScreen(voiceContextRoomId)} className="mt-3 px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold">
                             ▶ Assistir à tela
                           </button>
                         </>
@@ -8782,8 +8906,8 @@ export function App() {
                   <span className="flex items-center gap-1 text-[11px] text-[#76B900] font-semibold shrink-0">
                     <span className="w-2 h-2 rounded-full bg-[#76B900] animate-pulse" /> Na voz
                   </span>
-                ) : roomParticipants.length > 0 ? (
-                  <span className="text-[11px] text-[var(--dim)] shrink-0">🎙️ {roomParticipants.length} na voz</span>
+                ) : (room?.voice.length ?? 0) > 0 ? (
+                  <span className="text-[11px] text-[var(--dim)] shrink-0">🎙️ {room?.voice.length} na voz</span>
                 ) : null}
                 <div className="ml-auto flex items-center gap-1 shrink-0">
                   <button
@@ -9246,7 +9370,9 @@ export function App() {
                                   return author ? (
                                     <button
                                       type="button"
-                                      onClick={() => setProfileMember(author)}
+                                      onClick={() => { clearHoverCard(); setProfileMember(author); }}
+                                      onMouseEnter={(e) => scheduleHoverCard(author, e.currentTarget)}
+                                      onMouseLeave={() => scheduleHoverClose()}
                                       onContextMenu={(e) => {
                                         e.preventDefault();
                                         e.stopPropagation();
@@ -9877,6 +10003,8 @@ export function App() {
             buyBannerPending: buyBannerMut.isPending,
             equipBannerPending: equipBannerMut.isPending,
           }}
+          shopTab={shopTab}
+          onShopTab={setShopTab}
           nickStudio={{
             displayName: account.displayName,
             pawn: state.groups[0]?.members.find((m) => m.isSelf)?.pawn ?? "👑",
@@ -9901,16 +10029,6 @@ export function App() {
               <span className="text-xs font-bold truncate">PV: {pvTarget.name}</span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setTradeTarget(pvTarget);
-                  setModal("trade");
-                }}
-                className="text-[11px] px-2 py-0.5 rounded bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/30"
-              >
-                🤝 Trade
-              </button>
               <button type="button" onClick={() => setPvTarget(null)} aria-label="Fechar chat privado" className="text-[var(--dim)] hover:text-white text-sm px-1">
                 ✕
               </button>
@@ -10361,7 +10479,11 @@ export function App() {
           onClose={() => setProfileMember(null)}
           onOpenShop={() => {
             setProfileMember(null);
-            setView("sanctuary");
+            openShop("powers");
+          }}
+          onOpenBannerShop={() => {
+            setProfileMember(null);
+            openShop("banners");
           }}
           onOpenPv={(m) => {
             setProfileMember(null);
@@ -10371,12 +10493,6 @@ export function App() {
             const target = profileMember;
             setProfileMember(null);
             void startCallFlow(target);
-          }}
-          onTrade={() => {
-            const target = profileMember;
-            setProfileMember(null);
-            setTradeTarget(target);
-            setModal("trade");
           }}
           onEditAvatar={() => {
             setProfileMember(null);
@@ -10388,16 +10504,51 @@ export function App() {
         />
       )}
 
-      {modal === "trade" && tradeTarget && (
-        <Modal title={`🤝 Trade Seguro com ${tradeTarget.name}`} onClose={() => setModal(null)}>
-          <TradeForm
-            key={tradeTarget.id}
-            coins={profile.coins}
-            trades={tradesQuery.data?.trades ?? []}
-            onCancel={() => setModal(null)}
-            onConfirm={(coinsOffered, itemLabel) => tradeMut.mutate({ coinsOffered, itemLabel })}
-          />
-        </Modal>
+      {/* Cartão de hover da lista de membros (1.0.13, item 4): aparece
+          perto da linha, com atraso; fica aberto enquanto o mouse
+          estiver sobre ele; o clique abre o perfil completo. */}
+      {hoverMember && (
+        <MemberHoverCard
+          member={hoverMember.member}
+          group={group}
+          isSelf={hoverMember.member.isSelf}
+          statusText={hoverMember.member.isSelf ? (profile?.statusText ?? null) : null}
+          nickCode={hoverMember.member.isSelf ? (profile?.nickCode ?? null) : null}
+          pawnFx={profile?.pawnFx ?? null}
+          avatarUrl={profile?.avatarUrl ?? null}
+          onOpenShop={() => {
+            clearHoverCard();
+            openShop("powers");
+          }}
+          onOpenBannerShop={() => {
+            clearHoverCard();
+            openShop("banners");
+          }}
+          onOpenPv={(m) => {
+            clearHoverCard();
+            openPv(m);
+          }}
+          onStartCall={() => {
+            const target = hoverMember.member;
+            clearHoverCard();
+            void startCallFlow(target);
+          }}
+          onEditAvatar={() => {
+            clearHoverCard();
+            openSettings("account");
+          }}
+          bannerUrl={profile?.bannerUrl ?? null}
+          about={profile?.about ?? null}
+          x={hoverMember.x}
+          y={hoverMember.y}
+          onMouseEnter={cancelHoverClose}
+          onMouseLeave={() => setHoverMember(null)}
+          onProfile={() => {
+            const target = hoverMember.member;
+            clearHoverCard();
+            setProfileMember(target);
+          }}
+        />
       )}
 
       {settingsOpen && (
@@ -10488,6 +10639,17 @@ export function App() {
               videoHidden={m.userId ? voice.isVideoHidden(m.userId) : false}
               isBlocked={m.userId ? blockedIds.has(m.userId) : false}
               isIgnored={m.userId ? ignoredIds.has(m.userId) : false}
+              roles={(menuGroup?.roles ?? []).map((r) => ({ id: r.id, name: r.name, color: r.color, position: r.position }))}
+              memberRoleIds={m.roleIds}
+              canManageRoles={canManageRolesOf(menuGroup)}
+              onToggleRole={(roleId) => {
+                assignRoleMut.mutate({
+                  groupId: menuGroup?.id ?? "",
+                  memberId: m.id,
+                  roleId,
+                  assign: !m.roleIds.includes(roleId),
+                });
+              }}
               onClose={close}
               onRequestStream={() => {
                 void requestStreamFor(m, userMenu.groupId, userMenu.voiceRoomId);
@@ -10530,10 +10692,6 @@ export function App() {
               }}
               onToggleVideoHidden={() => {
                 if (m.userId) voice.toggleHiddenVideo(m.userId);
-              }}
-              onShowVerification={() => {
-                setVerifyMember({ member: m, self: isSelfMenu });
-                close();
               }}
               onEditServerNickname={() => {
                 setServerNickEditor({ member: m, groupId: menuGroup?.id ?? "" });
@@ -10582,6 +10740,15 @@ export function App() {
                 if (menuGroup) openServerProfile(menuGroup);
                 close();
               }}
+              onCopyId={
+                m.userId
+                  ? () => {
+                      void navigator.clipboard?.writeText(m.userId as string).catch(() => undefined);
+                      notify("ID do usuário copiado.");
+                      close();
+                    }
+                  : undefined
+              }
             />
           );
         })()}
@@ -10814,29 +10981,6 @@ export function App() {
       )}
 
       {/* ===== Modais dos menus de botão direito (1.0.6) ===== */}
-      {verifyMember && (
-        <Modal title={verifyMember.self ? "🔐 Meu Código de Verificação" : `🔐 Código de Verificação de ${displayNameOf(verifyMember.member)}`} onClose={() => setVerifyMember(null)}>
-          <p className="text-center text-3xl font-black tracking-[0.3em] mono py-3">
-            {verifyMember.self ? (state?.myVerificationCode ?? "—") : (verifyMember.member.verificationCode ?? "—")}
-          </p>
-          <p className="text-xs text-[var(--dim)] leading-relaxed">
-            Compare este código com o que a pessoa vê no perfil dela. Se os códigos forem iguais, você está falando com a pessoa certa.
-          </p>
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={() => {
-                const code = verifyMember.self ? state?.myVerificationCode : verifyMember.member.verificationCode;
-                if (code) void copyText(code, notify);
-              }}
-              className={btnPrimary}
-            >
-              📋 Copiar código
-            </button>
-          </div>
-        </Modal>
-      )}
-
       {noteEditor && (
         <Modal title={`📝 Nota sobre ${displayNameOf(noteEditor)}`} onClose={() => setNoteEditor(null)}>
           <form
@@ -11081,6 +11225,20 @@ export function App() {
                     onToggle={(memberId, tagId) => toggleTagForMut.mutate({ groupId: g.id, memberId, tagId })}
                     onDeleteTag={(tagId) => deleteTagForMut.mutate({ groupId: g.id, tagId })}
                     onSetTagPermission={(memberId, can) => setTagPermissionForMut.mutate({ groupId: g.id, memberId, canEditTags: can })}
+                  />
+                </section>
+                {/* Cargos (1.0.13, item 8): criar, listar, editar,
+                    excluir e reordenar os cargos do servidor. */}
+                <section className="space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Cargos</p>
+                  <RoleManager
+                    group={g}
+                    canManage={canManageRolesOf(g)}
+                    onCreate={(args) => createRoleForMut.mutate({ groupId: g.id, ...args })}
+                    onUpdate={(args) => updateRoleForMut.mutate({ groupId: g.id, ...args })}
+                    onDelete={(roleId) => deleteRoleForMut.mutate({ groupId: g.id, roleId })}
+                    onReorder={(roleIds) => reorderRolesForMut.mutate({ groupId: g.id, roleIds })}
+                    onSetPermissions={(roleId, permissions) => setRolePermissionsForMut.mutate({ groupId: g.id, roleId, permissions })}
                   />
                 </section>
                 {admin && (
@@ -11604,6 +11762,20 @@ export function App() {
                     📋 Copiar texto
                   </button>
                 )}
+                {/* ID estável da mensagem (1.0.13, item 5): camuflado no
+                    menu, estilo Discord ("Copiar ID"). */}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(String(ctxMsg.id)).catch(() => undefined);
+                    notify("ID da mensagem copiado.");
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  🆔 Copiar ID da mensagem
+                </button>
                 <button
                   type="button"
                   role="menuitem"
@@ -12158,7 +12330,7 @@ function NickStudio({
             <div className="space-y-2">
               <label className="block text-xs text-[var(--dim)] space-y-1">
                 <span>💬 Status — aparece abaixo do seu nome na lista (power Status{ownedSet.has("statusglow") ? " + Statusglow" : ""}{ownedSet.has("statuscolor") ? " + Statuscolor" : ""}{ownedSet.has("statusfx") ? " + Statusfx" : ""})</span>
-                <input {...FIELDS.updateNickStyle.statusText} value={status} onChange={(e) => setStatus(e.target.value)} type="text" placeholder="Ex: negociando na Arena de Trade ⚖️" aria-label="Texto de status abaixo do nome" className={inputCls} />
+                <input {...FIELDS.updateNickStyle.statusText} value={status} onChange={(e) => setStatus(e.target.value)} type="text" placeholder="Ex: jogando com os amigos 🎮" aria-label="Texto de status abaixo do nome" className={inputCls} />
               </label>
               <div className="flex items-center gap-3 flex-wrap text-xs text-[var(--dim)]">
                 <label className="flex items-center gap-1.5">
@@ -12338,6 +12510,8 @@ function PowersStore({
   notify,
   nickStudio,
   bannerShop,
+  shopTab,
+  onShopTab,
 }: {
   powers: PowerItem[];
   sources: PowerSource[];
@@ -12353,6 +12527,10 @@ function PowersStore({
   buyAllPending: boolean;
   onCreateSupreme: () => void;
   notify: (m: string) => void;
+  // Aba da loja (1.0.9): Powers ou Banners Animados. Controlada pelo
+  // App (1.0.13) para o cartão de perfil abrir direto nos Banners.
+  shopTab: "powers" | "banners";
+  onShopTab: (tab: "powers" | "banners") => void;
   nickStudio: {
     displayName: string;
     pawn: string;
@@ -12378,8 +12556,6 @@ function PowersStore({
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("Todas");
   const [onlyOwned, setOnlyOwned] = useState(false);
-  // Aba da loja (1.0.9): Powers ou Banners Animados.
-  const [shopTab, setShopTab] = useState<"powers" | "banners">("powers");
   // Painéis pesados começam recolhidos (Task 3): um toggle abre cada um.
   // O estado é lembrado; o conteúdo fica montado (hidden) para não perder
   // o rascunho ao recolher.
@@ -12460,7 +12636,7 @@ function PowersStore({
             type="button"
             role="tab"
             aria-selected={shopTab === "powers"}
-            onClick={() => setShopTab("powers")}
+            onClick={() => onShopTab("powers")}
             className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "powers" ? "bg-[var(--border)] text-white" : "text-[var(--dim)] hover:text-white"}`}
           >
             ⚡ Powers
@@ -12469,7 +12645,7 @@ function PowersStore({
             type="button"
             role="tab"
             aria-selected={shopTab === "banners"}
-            onClick={() => setShopTab("banners")}
+            onClick={() => onShopTab("banners")}
             className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "banners" ? "bg-[var(--border)] text-white" : "text-[var(--dim)] hover:text-white"}`}
           >
             🖼️ Banners Animados
@@ -13080,13 +13256,13 @@ function InviteForm({ prefill, onCancel, onSubmit }: { prefill: string; onCancel
       <p className="text-xs text-[var(--dim)]">Insira o código de convite recebido do administrador do grupo.</p>
       <div>
         <label htmlFor="invite-code" className="block text-xs text-[var(--dim)] mb-1">Código de convite</label>
-        <input id="invite-code" {...FIELDS.joinByInvite.code} value={code} onChange={(e) => setCode(e.target.value)} type="text" placeholder="Ex: FNF-TRADE-77" className={`${inputCls} mono uppercase`} />
+        <input id="invite-code" {...FIELDS.joinByInvite.code} value={code} onChange={(e) => setCode(e.target.value)} type="text" placeholder="Ex: FNF-AMIGO-77" className={`${inputCls} mono uppercase`} />
         {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
       </div>
       <div className="space-y-1.5">
         <div className="text-[11px] text-[var(--dim)]">Convites dos grupos da Cidadela:</div>
         <div className="flex flex-wrap gap-1.5">
-          {["FNF-TRADE-77", "FNF-VIP-00"].map((c) => (
+          {["FNF-AMIGO-77", "FNF-VIP-00"].map((c) => (
             <button key={c} type="button" onClick={() => setCode(c)} className="mono text-[11px] px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-[var(--border)]">
               {c}
             </button>
@@ -13350,6 +13526,246 @@ function TagManager({
   );
 }
 
+// ---------------------------------------------------------------------------
+// Gestão de cargos (1.0.13, item 8): criar, listar, editar, excluir e
+// reordenar os cargos do servidor, com permissões do modelo 1.0.9.
+// As actions já existiam no servidor (createRole/updateRole/deleteRole/
+// reorderRoles/setRolePermissions); aqui só faltava a interface.
+// ---------------------------------------------------------------------------
+const ROLE_PERMISSION_LABELS: { key: string; label: string }[] = [
+  { key: "createInvite", label: "Criar convites" },
+  { key: "manageRoles", label: "Gerenciar cargos" },
+  { key: "manageChannels", label: "Gerenciar salas e categorias" },
+  { key: "kick", label: "Expulsar membros" },
+  { key: "moveMembers", label: "Mover membros na voz" },
+  { key: "manageGroup", label: "Gerenciar o grupo" },
+  { key: "editTags", label: "Editar tags (legado)" },
+];
+
+type RoleRow = Group["roles"][number];
+
+function RoleManager({
+  group,
+  canManage,
+  onCreate,
+  onUpdate,
+  onDelete,
+  onReorder,
+  onSetPermissions,
+}: {
+  group: Group;
+  canManage: boolean;
+  onCreate: (args: { name: string; color: string; hoist: boolean; permissions: Record<string, boolean> }) => void;
+  onUpdate: (args: { roleId: string; name?: string; color?: string; hoist?: boolean }) => void;
+  onDelete: (roleId: string) => void;
+  onReorder: (roleIds: string[]) => void;
+  onSetPermissions: (roleId: string, permissions: Record<string, boolean>) => void;
+}) {
+  const [name, setName] = useState("");
+  const [color, setColor] = useState("#76B900");
+  const [hoist, setHoist] = useState(false);
+  const [permissions, setPermissions] = useState<Record<string, boolean>>({});
+  const [error, setError] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editColor, setEditColor] = useState("#76B900");
+  const [editHoist, setEditHoist] = useState(false);
+  const [editPermissions, setEditPermissions] = useState<Record<string, boolean>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const sorted = [...group.roles].sort((a, b) => a.position - b.position);
+  const memberCount = (roleId: string) => group.members.filter((m) => m.roleIds.includes(roleId)).length;
+  const startEdit = (r: RoleRow) => {
+    setEditingId(r.id);
+    setEditName(r.name);
+    setEditColor(r.color);
+    setEditHoist(r.hoist);
+    setEditPermissions({ ...r.permissions });
+    setConfirmDeleteId(null);
+  };
+  const move = (idx: number, dir: -1 | 1) => {
+    const next = [...sorted];
+    const j = idx + dir;
+    if (j < 0 || j >= next.length) return;
+    const tmp = next[idx]!;
+    next[idx] = next[j]!;
+    next[j] = tmp;
+    onReorder(next.map((r) => r.id));
+  };
+  return (
+    <div className="space-y-4">
+      {canManage ? (
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            if (!name.trim()) {
+              setError("Digite o nome do novo cargo.");
+              return;
+            }
+            if (!/^#[0-9a-fA-F]{6}$/.test(color)) {
+              setError("A cor precisa ser hex (#rrggbb).");
+              return;
+            }
+            setError("");
+            onCreate({ name: name.trim(), color: color.toLowerCase(), hoist, permissions });
+            setName("");
+            setColor("#76B900");
+            setHoist(false);
+            setPermissions({});
+          }}
+          className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              {...FIELDS.createRole.name}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              type="text"
+              placeholder="Nome do novo cargo (ex: Moderador)"
+              aria-label="Nome do novo cargo"
+              className="flex-1 min-w-[180px] bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
+            />
+            <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+              Cor
+              <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Cor do novo cargo" className="w-8 h-8 rounded cursor-pointer bg-transparent" />
+              <span className="mono text-[11px]">{color}</span>
+            </label>
+            <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
+              <input type="checkbox" checked={hoist} onChange={(e) => setHoist(e.target.checked)} />
+              Exibir separadamente
+            </label>
+            <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`}>+ Criar cargo</button>
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1">
+            {ROLE_PERMISSION_LABELS.map((p) => (
+              <label key={p.key} className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={permissions[p.key] === true}
+                  onChange={(e) => setPermissions((v) => ({ ...v, [p.key]: e.target.checked }))}
+                />
+                {p.label}
+              </label>
+            ))}
+          </div>
+          {error && <p className="text-xs text-rose-300">{error}</p>}
+        </form>
+      ) : (
+        <p className="text-xs text-[var(--dim)] p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+          Só o admin ou quem tem a permissão de gerenciar cargos pode criar ou editar cargos — você pode ver os cargos do grupo abaixo.
+        </p>
+      )}
+
+      <div className="space-y-1.5">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Cargos do grupo (o de cima é o mais alto)</p>
+        {sorted.map((r, idx) => {
+          const isAdminRole = r.name === "Admin";
+          const editing = editingId === r.id;
+          return (
+            <div key={r.id} className="p-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="w-3 h-3 rounded-full shrink-0" style={{ background: r.color }} aria-hidden="true" />
+                <span className="text-sm font-bold" style={{ color: r.color }}>{r.name}</span>
+                {r.hoist && <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)]">exibido separadamente</span>}
+                <span className="text-[11px] text-[var(--dim)]">
+                  {memberCount(r.id)} {memberCount(r.id) === 1 ? "membro" : "membros"}
+                </span>
+                <span className="flex-1" />
+                {canManage && (
+                  <span className="flex items-center gap-1">
+                    <button type="button" onClick={() => move(idx, -1)} disabled={idx === 0} aria-label={`Subir o cargo ${r.name}`} title="Subir na hierarquia" className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↑</button>
+                    <button type="button" onClick={() => move(idx, 1)} disabled={idx === sorted.length - 1} aria-label={`Descer o cargo ${r.name}`} title="Descer na hierarquia" className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↓</button>
+                    <button type="button" onClick={() => (editing ? setEditingId(null) : startEdit(r))} className="px-2 py-0.5 rounded text-xs hover:bg-white/10">
+                      {editing ? "Fechar" : "Editar"}
+                    </button>
+                    {!isAdminRole &&
+                      (confirmDeleteId === r.id ? (
+                        <span className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              onDelete(r.id);
+                            }}
+                            aria-label={`Confirmar apagar o cargo ${r.name}`}
+                            className="text-rose-300 font-bold text-xs hover:text-rose-200"
+                          >
+                            Apagar?
+                          </button>
+                          <button type="button" onClick={() => setConfirmDeleteId(null)} aria-label="Cancelar apagar cargo" className="text-xs hover:text-white">
+                            ✕
+                          </button>
+                        </span>
+                      ) : (
+                        <button type="button" onClick={() => setConfirmDeleteId(r.id)} aria-label={`Apagar o cargo ${r.name}`} title="Apagar cargo" className="px-1.5 py-0.5 rounded text-xs text-rose-300 hover:bg-rose-500/15">
+                          🗑️
+                        </button>
+                      ))}
+                  </span>
+                )}
+              </div>
+              {editing && (
+                <form
+                  onSubmit={(e: FormEvent) => {
+                    e.preventDefault();
+                    if (!isAdminRole && !editName.trim()) return;
+                    if (!/^#[0-9a-fA-F]{6}$/.test(editColor)) return;
+                    if (!isAdminRole && editName.trim() !== r.name) onUpdate({ roleId: r.id, name: editName.trim() });
+                    if (editColor.toLowerCase() !== r.color.toLowerCase()) onUpdate({ roleId: r.id, color: editColor.toLowerCase() });
+                    if (editHoist !== r.hoist) onUpdate({ roleId: r.id, hoist: editHoist });
+                    if (!isAdminRole) onSetPermissions(r.id, editPermissions);
+                    setEditingId(null);
+                  }}
+                  className="pt-2 border-t border-[var(--border)] space-y-2"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      type="text"
+                      maxLength={30}
+                      disabled={isAdminRole}
+                      title={isAdminRole ? "O cargo Admin não pode ser renomeado." : undefined}
+                      aria-label="Nome do cargo"
+                      className="flex-1 min-w-[160px] bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none disabled:opacity-50"
+                    />
+                    <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+                      Cor
+                      <input type="color" value={editColor} onChange={(e) => setEditColor(e.target.value)} aria-label="Cor do cargo" className="w-8 h-8 rounded cursor-pointer bg-transparent" />
+                      <span className="mono text-[11px]">{editColor}</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
+                      <input type="checkbox" checked={editHoist} onChange={(e) => setEditHoist(e.target.checked)} />
+                      Exibir separadamente
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1">
+                    {ROLE_PERMISSION_LABELS.map((p) => (
+                      <label key={p.key} className={`flex items-center gap-1.5 text-xs ${isAdminRole ? "text-[var(--muted)]" : "text-[var(--dim)] cursor-pointer"}`}>
+                        <input
+                          type="checkbox"
+                          checked={isAdminRole ? true : editPermissions[p.key] === true}
+                          disabled={isAdminRole}
+                          onChange={(e) => setEditPermissions((v) => ({ ...v, [p.key]: e.target.checked }))}
+                        />
+                        {p.label}
+                      </label>
+                    ))}
+                  </div>
+                  {isAdminRole && <p className="text-[11px] text-[var(--muted)]">O cargo Admin já tem todas as permissões e não pode ser renomeado nem apagado.</p>}
+                  <div className="flex justify-end gap-2">
+                    <button type="button" onClick={() => setEditingId(null)} className={btnGhost}>Cancelar</button>
+                    <button type="submit" className={btnPrimary}>Salvar cargo</button>
+                  </div>
+                </form>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 // Perfil estilo xat (Parte 1): cartão ao clicar no nome de uma pessoa —
 // avatar, nome com os efeitos do nick, status, tags e a lista de powers
 // que ela tem (ícone + nome). Os powers do FinFo são da conta (a loja é
@@ -13536,6 +13952,42 @@ function GroupInvitesSection({ groupId, token, notify }: { groupId: string; toke
   );
 }
 
+// ID estável camuflado (1.0.13, item 5): texto pequeno e apagado, com
+// "✓ copiado" discreto ao clicar. O ID existe e pode ser copiado, mas
+// não grita na interface — estilo Discord ("Copiar ID"). `prefix` vazio
+// mostra só o id (para linhas que já têm o rótulo).
+function CopyId({ id, prefix }: { id: string; prefix?: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+  return (
+    <button
+      type="button"
+      onClick={async (e) => {
+        e.stopPropagation();
+        try {
+          await navigator.clipboard?.writeText(id);
+        } catch {
+          /* sem clipboard: nada a fazer */
+        }
+        setCopied(true);
+        if (timerRef.current) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+      }}
+      title="Copiar ID"
+      className="text-[10px] leading-tight text-zinc-500 hover:text-zinc-300 truncate text-left"
+    >
+      {prefix === "" ? id : `${prefix ?? "ID"}: ${id}`}
+      {copied ? " ✓ copiado" : ""}
+    </button>
+  );
+}
+
 function MemberProfileCard({
   member,
   group,
@@ -13551,9 +14003,9 @@ function MemberProfileCard({
   onAddFriend,
   onClose,
   onOpenShop,
+  onOpenBannerShop,
   onOpenPv,
   onStartCall,
-  onTrade,
   onEditAvatar,
   coins,
   bannerUrl,
@@ -13574,11 +14026,11 @@ function MemberProfileCard({
   onAddFriend: () => void;
   onClose: () => void;
   onOpenShop: () => void;
+  /** Abre a Loja direto na aba de Banners Animados (1.0.13). */
+  onOpenBannerShop: () => void;
   onOpenPv: (m: Member) => void;
   /** Liga para a pessoa (chamada 1:1, startCallFlow do App). */
   onStartCall: () => void;
-  /** Abre o Trade seguro com a pessoa (1.0.12, mockup Clean). */
-  onTrade: () => void;
   /** Só para o próprio perfil: abre Minha Conta no seletor de avatar. */
   onEditAvatar: () => void;
   /** Coins da conta — só o próprio perfil mostra (o servidor ainda não
@@ -13671,6 +14123,13 @@ function MemberProfileCard({
             @{member.baseName}
             {member.friendNickname && member.friendNickname !== member.name && ` · Nome no servidor: ${member.name}`}
           </p>
+          {/* ID estável da conta (1.0.13, item 5): camuflado, clicável
+              para copiar — é o valor que o FINFO_ADMIN_USER_ID casa. */}
+          {member.userId && (
+            <div className="mt-0.5">
+              <CopyId id={member.userId} />
+            </div>
+          )}
           {isSelf && statusText ? (
             <p className="text-xs text-[var(--dim)] italic truncate mt-0.5">
               <StyledStatus raw={statusText} />
@@ -13815,14 +14274,14 @@ function MemberProfileCard({
               📞 Ligar
             </button>
           )}
-          {!isSelf && (
-            <button type="button" onClick={onTrade} className={btnGhost} title={`Trade seguro com ${displayName}`}>
-              🤝 Trade seguro
-            </button>
-          )}
           {isSelf && (
             <button type="button" onClick={onEditAvatar} className={btnGhost}>
               🖼️ Trocar avatar
+            </button>
+          )}
+          {isSelf && (
+            <button type="button" onClick={onOpenBannerShop} className={btnGhost} title="Escolher um banner animado para o seu perfil">
+              🎞️ Trocar banner
             </button>
           )}
           <button type="button" onClick={onOpenShop} className={isSelf ? btnPrimary : btnGhost}>
@@ -13835,90 +14294,188 @@ function MemberProfileCard({
   );
 }
 
-function TradeForm({
-  coins,
-  trades,
-  onCancel,
-  onConfirm,
+// Cartão de hover da lista de membros (1.0.13, item 4 — estilo
+// Discord): aparece ao passar o mouse sobre um usuário, perto da linha,
+// com pequeno atraso; permanece aberto enquanto o mouse estiver sobre o
+// cartão; clicar no cartão abre o perfil completo. Compacto: banner
+// animado, avatar, selos, "sobre mim", cargos e os botões de ação.
+function MemberHoverCard({
+  member,
+  group,
+  isSelf,
+  statusText,
+  nickCode,
+  pawnFx,
+  avatarUrl,
+  onOpenShop,
+  onOpenBannerShop,
+  onOpenPv,
+  onStartCall,
+  onEditAvatar,
+  bannerUrl,
+  about,
+  x,
+  y,
+  onMouseEnter,
+  onMouseLeave,
+  onProfile,
 }: {
-  coins: number;
-  trades: { id: number; partnerName: string; coinsOffered: number; itemLabel: string; status: string; when: string }[];
-  onCancel: () => void;
-  onConfirm: (coinsOffered: number, itemLabel: string) => void;
+  member: Member;
+  group: Group;
+  isSelf: boolean;
+  statusText: string | null;
+  nickCode: string | null;
+  pawnFx: string | null;
+  avatarUrl: string | null;
+  onOpenShop: () => void;
+  onOpenBannerShop: () => void;
+  onOpenPv: (m: Member) => void;
+  onStartCall: () => void;
+  onEditAvatar: () => void;
+  bannerUrl: string | null;
+  about: string | null;
+  x: number;
+  y: number;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+  onProfile: () => void;
 }) {
-  // Coins pausados: o trade continua só com item — o campo de Coins fica
-  // travado em 0 ("Em breve") e o servidor rejeita qualquer valor > 0.
-  const [offer, setOffer] = useState(COINS_PAUSED ? 0 : 250);
-  const [itemLabel, setItemLabel] = useState("Power Prisma");
-  const [error, setError] = useState("");
+  const displayName = member.friendNickname ?? member.name;
+  const memberBannerId = isSelf
+    ? bannerUrl
+    : ((member as { bannerId?: string | null }).bannerId ?? (member as { bannerUrl?: string | null }).bannerUrl ?? null);
+  const memberAbout = isSelf ? about : ((member as { about?: string | null }).about ?? null);
+  const isTurbo = (member as { turbo?: boolean | null }).turbo === true;
+  const stop = (e: ReactMouseEvent) => e.stopPropagation();
   return (
-    <form
-      onSubmit={(e: FormEvent) => {
-        e.preventDefault();
-        if (!itemLabel.trim()) {
-          setError("Diga o que você quer receber no Trade (ex.: Power Prisma).");
-          return;
-        }
-        if (offer > coins) {
-          setError("Coins insuficientes para o Trade.");
-          return;
-        }
-        onConfirm(offer, itemLabel.trim().slice(0, 80));
-      }}
-      className="space-y-4"
+    <div
+      className="fixed z-50 w-[320px] rounded-2xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl overflow-hidden cursor-pointer"
+      style={{ left: x, top: y }}
+      role="dialog"
+      aria-label={`Perfil de ${displayName}`}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onClick={onProfile}
     >
-      <div className="grid grid-cols-2 gap-3">
-        <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
-          <div className="text-xs font-bold text-[var(--dim)]">Sua Oferta</div>
-          <label htmlFor="trade-coins" className="block text-[11px] text-[var(--dim)]">Coins a enviar (saldo: {coins.toLocaleString("pt-BR")}):</label>
-          <input
-            id="trade-coins"
-            {...FIELDS.createTrade.coinsOffered}
-            type="number"
-            value={offer}
-            disabled={COINS_PAUSED}
-            title={COINS_PAUSED ? COINS_PAUSED_LABEL : undefined}
-            onChange={(e) => setOffer(Number(e.target.value) || 0)}
-            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs mono outline-none disabled:opacity-50"
-          />
-          {COINS_PAUSED && <p className="text-[11px] text-amber-300">Coins em breve — o trade continua só com item.</p>}
-          {error && <p className="text-xs text-rose-300">{error}</p>}
-        </div>
-        <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
-          <div className="text-xs font-bold text-[var(--dim)]">Oferta Recebida</div>
-          <label htmlFor="trade-item" className="block text-[11px] text-[var(--dim)]">O que você recebe no Trade:</label>
-          <input
-            id="trade-item"
-            type="text"
-            maxLength={80}
-            value={itemLabel}
-            onChange={(e) => setItemLabel(e.target.value)}
-            placeholder="Ex.: Power Prisma"
-            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
-          />
-          <div className="text-[11px] text-[var(--accent)]">✓ Verificado pelo sistema</div>
-        </div>
+      <div className="relative h-20 shrink-0">
+        {memberBannerId ? (
+          <ProfileBanner bannerId={memberBannerId} className="absolute inset-0 w-full h-full object-cover" />
+        ) : (
+          <div className="absolute inset-0" style={{ backgroundImage: "linear-gradient(90deg,#2E3D12,#76B900)" }} aria-hidden="true" />
+        )}
       </div>
-      {trades.length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Trades recentes</div>
-          {trades.map((t) => (
-            <div key={t.id} className="text-xs flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/30 border border-[var(--border)]">
-              <span>
-                🤝 {t.partnerName} · {t.itemLabel}
+      <div className="p-4 pt-0 space-y-3">
+        <div className="flex items-end justify-between gap-2 -mt-6 relative">
+          <div className="relative shrink-0">
+            {isSelf ? (
+              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} big />
+            ) : (
+              <span className="w-12 h-12 rounded-2xl bg-[var(--surface-3)] border-4 border-[var(--surface-2)] flex items-center justify-center text-2xl shrink-0">{member.pawn}</span>
+            )}
+            <span
+              className={`absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full border-[3px] border-[var(--surface-2)] ${member.presence || isSelf ? "bg-[var(--accent)]" : "bg-zinc-500"}`}
+              title={member.presence ? `Jogando ${member.presence.name}` : isSelf ? "Online" : "Offline"}
+            />
+          </div>
+          <div className="flex items-center gap-1.5 pb-0.5 flex-wrap justify-end">
+            {isTurbo && (
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/30" title="FinFo Turbo">
+                ⚡ TURBO
               </span>
-              <span className="mono text-[var(--dim)]">
-                {t.coinsOffered} 🪙 · {t.when}
+            )}
+            {group.isSupreme && (
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#76B900] text-[#0F1600] border border-[#76B900]" title="Grupo Supremo">
+                👑 SUPREMO
               </span>
+            )}
+          </div>
+        </div>
+        <div className="min-w-0">
+          <div className="text-base font-bold truncate">
+            <MemberName
+              user={{
+                name: displayName,
+                nickCode: isSelf ? nickCode : ((member as { nickCode?: string | null }).nickCode ?? null),
+                magic: member.magic,
+                highestRoleColor: member.highestRoleColor,
+                tagColor: (group.roles ?? []).find((r) => member.roleIds.includes(r.id))?.color ?? highestRoleOf(member, group.tags)?.color ?? null,
+                isSupreme: group.isSupreme,
+                lifetimeActive: true,
+              }}
+            />
+          </div>
+          <p className="text-[11px] text-[var(--dim)] truncate">
+            @{member.baseName}
+            {member.friendNickname && member.friendNickname !== member.name && ` · Nome no servidor: ${member.name}`}
+          </p>
+          {member.userId && (
+            <div className="mt-0.5">
+              <CopyId id={member.userId} />
             </div>
-          ))}
+          )}
+          {isSelf && statusText ? (
+            <p className="text-[11px] text-[var(--dim)] italic truncate mt-0.5">
+              <StyledStatus raw={statusText} />
+            </p>
+          ) : member.presence ? (
+            <p className="text-[11px] text-[#BFE97A]/90 truncate mt-0.5">🎮 Jogando {member.presence.name}</p>
+          ) : null}
         </div>
-      )}
-      <div className="flex justify-end gap-2">
-        <button type="button" onClick={onCancel} className={btnGhost}>Cancelar</button>
-        <button type="submit" className={btnPrimary}>Confirmar Troca</button>
+        {memberAbout && (
+          <div className="p-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)]">Sobre mim</p>
+            <p className="text-[13px] mt-0.5 break-words line-clamp-3">{memberAbout}</p>
+          </div>
+        )}
+        {member.tagIds.length > 0 && (
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] mb-1">Cargos</p>
+            <div className="flex flex-wrap gap-1.5">
+              {member.tagIds.map((tid) => {
+                const t = group.tags.find((x) => x.id === tid);
+                if (!t) return null;
+                const hex = roleColorHex(t.color);
+                return (
+                  <span
+                    key={tid}
+                    className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full border font-semibold"
+                    style={hex ? { color: hex, borderColor: `${hex}55`, backgroundColor: `${hex}1a` } : undefined}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: hex ?? "#38bdf8" }} aria-hidden="true" />
+                    {t.name}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+        <div className="grid grid-cols-2 gap-2" onClick={stop}>
+          {!isSelf && (
+            <button type="button" onClick={() => onOpenPv(member)} className={btnPrimary}>
+              💬 Mensagem
+            </button>
+          )}
+          {!isSelf && (
+            <button type="button" onClick={onStartCall} className={btnGhost} title={`Ligar para ${displayName}`}>
+              📞 Ligar
+            </button>
+          )}
+          {isSelf && (
+            <button type="button" onClick={onEditAvatar} className={btnGhost}>
+              🖼️ Trocar avatar
+            </button>
+          )}
+          {isSelf && (
+            <button type="button" onClick={onOpenBannerShop} className={btnGhost} title="Escolher um banner animado para o seu perfil">
+              🎞️ Trocar banner
+            </button>
+          )}
+          <button type="button" onClick={onOpenShop} className={isSelf ? btnPrimary : btnGhost}>
+            ⚡ Loja de Powers
+          </button>
+        </div>
       </div>
-    </form>
+    </div>
   );
 }
 
@@ -15238,7 +15795,7 @@ function PrivacyPanel({
           <p className="text-sm font-semibold">Exportar meus dados</p>
           <p className="text-xs text-[var(--dim)] mt-0.5">
             Baixa um arquivo .json com os seus dados: conta, grupos em que você está, mensagens que você enviou,
-            conversas privadas, amigos e trades. Ninguém mais aparece além do necessário (só o nome do outro
+            conversas privadas e amigos. Ninguém mais aparece além do necessário (só o nome do outro
             participante do privado). Avatar, nick, tema, Coins e powers não entram na exportação: nesta versão
             eles são compartilhados entre todas as contas.
           </p>
@@ -15286,7 +15843,7 @@ function PrivacyPanel({
             <p className="text-sm font-bold text-red-200">Tem certeza? Esta ação não pode ser desfeita.</p>
             <p className="text-xs text-[var(--dim)]">O que acontece ao excluir:</p>
             <ul className="text-xs text-[var(--dim)] list-disc pl-5 space-y-1">
-              <li>Apagados: sua conta, suas sessões, suas amizades, seus trades pendentes, suas mensagens no privado, suas reações e suas linhas de membro nos grupos.</li>
+              <li>Apagados: sua conta, suas sessões, suas amizades, suas mensagens no privado, suas reações e suas linhas de membro nos grupos.</li>
               <li>Anonimizados: suas mensagens nos grupos passam a mostrar “Usuário excluído” — o conteúdo fica como histórico do grupo, sem identificar você.</li>
               <li>Os grupos que você criou continuam com os outros membros (ou vazios, se você era o único membro).</li>
               <li>Não apagados: avatar, nick, tema, Coins e powers — nesta versão eles são compartilhados entre todas as contas e não pertencem só a você.</li>
@@ -15482,6 +16039,14 @@ function AccountPanel({
             <dd className="font-semibold truncate">{value}</dd>
           </div>
         ))}
+        {/* ID estável da conta (1.0.13, item 5): camuflado, clicável
+            para copiar — é o valor que o FINFO_ADMIN_USER_ID casa. */}
+        <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-black/30 border border-[var(--border)] text-xs">
+          <dt className="text-[var(--dim)]">ID da conta</dt>
+          <dd className="min-w-0">
+            <CopyId id={account.id} prefix="" />
+          </dd>
+        </div>
       </dl>
 
       {account.provider === "password" ? (

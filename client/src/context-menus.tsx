@@ -194,7 +194,6 @@ export type MenuMember = {
   name: string;
   userId: string | null;
   friendNickname?: string | null;
-  verificationCode?: string | null;
   note?: string | null;
 };
 
@@ -208,6 +207,9 @@ export type MenuActivity = {
 export type MenuGroupRef = { id: string; name: string; icon: string };
 
 export type MenuVoiceRoomRef = { id: string; name: string };
+
+/** Cargo do servidor para o submenu "Cargos" (1.0.13, item 7). */
+export type MenuRole = { id: string; name: string; color: string; position: number };
 
 // ---------------------------------------------------------------------------
 // Menu de usuário
@@ -243,7 +245,6 @@ export function UserContextMenu({
   onToggleUserMute,
   onToggleSoundMute,
   onToggleVideoHidden,
-  onShowVerification,
   onEditServerNickname,
   onLaunchActivity,
   onOpenDevPortal,
@@ -254,6 +255,11 @@ export function UserContextMenu({
   onToggleBlock,
   onMoveVoice,
   onEditServerProfile,
+  onCopyId,
+  roles,
+  memberRoleIds,
+  canManageRoles,
+  onToggleRole,
 }: {
   x: number;
   y: number;
@@ -287,7 +293,6 @@ export function UserContextMenu({
   onToggleUserMute: () => void;
   onToggleSoundMute: () => void;
   onToggleVideoHidden: () => void;
-  onShowVerification: () => void;
   onEditServerNickname: () => void;
   onLaunchActivity: (a: MenuActivity) => void;
   onOpenDevPortal: () => void;
@@ -298,6 +303,16 @@ export function UserContextMenu({
   onToggleBlock: () => void;
   onMoveVoice: (roomId: string | null) => void;
   onEditServerProfile: () => void;
+  /** Copia o ID estável da conta (1.0.13, item 5); sem conta, ausente. */
+  onCopyId?: () => void;
+  /** Cargos do servidor, ordenados por posição (1.0.13, item 7). */
+  roles: MenuRole[];
+  /** Cargos que o membro já tem. */
+  memberRoleIds: string[];
+  /** Posso gerenciar cargos (manageRoles ou admin). */
+  canManageRoles: boolean;
+  /** Marca/desmarca um cargo no membro. */
+  onToggleRole: (roleId: string) => void;
 }) {
   const displayName = member.friendNickname ?? member.name;
   const firstName = displayName.split(" ")[0];
@@ -307,8 +322,14 @@ export function UserContextMenu({
       {isSelf ? (
         <>
           <CtxItem onClick={onProfile}>👤 Perfil</CtxItem>
-          <CtxItem onClick={onShowVerification}>🔐 Ver Código de Verificação</CtxItem>
           <CtxItem onClick={onEditServerProfile}>✏️ Editar perfil por servidor</CtxItem>
+          {/* ID estável da conta (1.0.13, item 5): copiar, estilo Discord. */}
+          {onCopyId && (
+            <>
+              <CtxSep />
+              <CtxItem onClick={onCopyId}>🆔 Copiar meu ID</CtxItem>
+            </>
+          )}
         </>
       ) : (
         <>
@@ -331,10 +352,46 @@ export function UserContextMenu({
           <CtxCheck checked={videoHidden} onToggle={onToggleVideoHidden}>
             📵 Desativar vídeo
           </CtxCheck>
-          <CtxCaption>Oculta a transmissão de tela desta pessoa para você (não há câmera no FinFo).</CtxCaption>
+          <CtxCaption>Oculta a câmera e a transmissão de tela desta pessoa para você.</CtxCaption>
           <CtxSep />
-          <CtxItem onClick={onShowVerification}>🔐 Ver Código de Verificação</CtxItem>
           {isAdmin && <CtxItem onClick={onEditServerNickname}>✏️ Alterar apelido</CtxItem>}
+          {/* Cargos (1.0.13, item 7): marcar/desmarcar os cargos do membro.
+              Só aparece para quem gerencia cargos; o cargo Admin só pode
+              ser atribuído/removido pelo admin do grupo ou do app (o
+              servidor reforça — ver requireAdminForTag). */}
+          {canManageRoles && (
+            <CtxSub label="🏷️ Cargos" openLeft={openLeft}>
+              {roles.length === 0 ? (
+                <CtxCaption>Nenhum cargo neste servidor.</CtxCaption>
+              ) : (
+                [...roles]
+                  .sort((a, b) => a.position - b.position)
+                  .map((r) => {
+                    const has = memberRoleIds.includes(r.id);
+                    const locked = r.name === "Admin" && !isAdmin;
+                    const label = (
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: r.color }} aria-hidden="true" />
+                        <span className="truncate">{r.name}</span>
+                        {locked && <span className="text-[11px] text-[var(--dim)] shrink-0">· só o admin</span>}
+                      </span>
+                    );
+                    return locked ? (
+                      <CtxItem key={r.id} disabled onClick={() => undefined}>
+                        <span className="flex items-center gap-2">
+                          <span className="w-4 text-center text-[11px] shrink-0">{has ? "✓" : ""}</span>
+                          {label}
+                        </span>
+                      </CtxItem>
+                    ) : (
+                      <CtxCheck key={r.id} checked={has} onToggle={() => onToggleRole(r.id)}>
+                        {label}
+                      </CtxCheck>
+                    );
+                  })
+              )}
+            </CtxSub>
+          )}
           <CtxSub label="🎮 Apps" openLeft={openLeft}>
             {activities.length === 0 ? (
               <>
@@ -386,6 +443,13 @@ export function UserContextMenu({
           <CtxItem danger onClick={onToggleBlock}>
             {isBlocked ? "🔓 Desbloquear" : "🚫 Bloquear"}
           </CtxItem>
+          {/* ID estável da conta (1.0.13, item 5): copiar, estilo Discord. */}
+          {onCopyId && (
+            <>
+              <CtxSep />
+              <CtxItem onClick={onCopyId}>🆔 Copiar ID do usuário</CtxItem>
+            </>
+          )}
         </>
       )}
     </ContextMenuShell>
