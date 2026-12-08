@@ -21,6 +21,7 @@ win:
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  perMachine: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: FinFo
