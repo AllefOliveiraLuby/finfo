@@ -1,6 +1,10 @@
 // FinFo schema: user accounts + sessions, private groups, tags, members,
 // linked text+voice rooms, persistent chat, magics/coins economy, private
-// chat, trades and WebRTC voice presence + signaling.
+// chat and WebRTC voice presence + signaling.
+// (O sistema de trade seguro foi removido na 1.0.13: a tabela `trades`
+// continua existindo no banco — dormente, sem código que a leia ou
+// escreva — porque apagar tabela de produção é irreversível; a migração
+// 0002 que a criou nunca é editada.)
 
 import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
@@ -287,16 +291,6 @@ export const typingIndicators = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.roomId, t.userId] })],
 );
-
-export const trades = sqliteTable("trades", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  partnerId: text("partner_id").notNull(),
-  partnerName: text("partner_name").notNull(),
-  coinsOffered: integer("coins_offered").notNull(),
-  itemLabel: text("item_label").notNull(),
-  status: text("status").notNull().default("concluido"),
-  createdAt: integer("created_at").notNull(),
-});
 
 export const voiceParticipants = sqliteTable(
   "voice_participants",

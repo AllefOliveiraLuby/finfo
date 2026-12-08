@@ -181,11 +181,17 @@ export async function isGroupAdmin(userId: string, groupId: string): Promise<boo
 
 // ---------------------------------------------------------------------------
 // Admin do app (1.0.9 — "admin invisível"): a conta do Allef, identificada
-// pela variável de ambiente FINFO_ADMIN_USER_ID. Aceita o id da conta ou
-// o username (o id é um `usr-...` aleatório; o username é mais fácil de
-// configurar na RTCloud). Sem a variável, o recurso fica desligado.
-// A resolução é por chamada (sem cache): o usuário pode ser criado
-// depois do servidor subir e passar a ser reconhecido.
+// pela variável de ambiente FINFO_ADMIN_USER_ID.
+// Casa, nesta ordem (1.0.13):
+//   1. pelo ID ESTÁVEL da conta (o `id` da tabela users, `usr-<ms>-<hex>`,
+//      gerado na criação e nunca muda) — é o valor canônico: o nome de
+//      usuário pode mudar/confundir, o id não;
+//   2. pelo nome de usuário (username, minúsculo — o que o login mostra
+//      com @, ex. `allef.oliveira.s`).
+// E-mail NÃO casa: FINFO_ADMIN_USER_ID com e-mail não reconhece ninguém.
+// Sem a variável, o recurso fica desligado. A resolução é por chamada
+// (sem cache): o usuário pode ser criado depois do servidor subir e
+// passar a ser reconhecido.
 // ---------------------------------------------------------------------------
 export async function appAdminUserId(): Promise<string | null> {
   const raw = (process.env.FINFO_ADMIN_USER_ID ?? "").trim();

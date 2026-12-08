@@ -603,6 +603,12 @@ const stateResponse = z.object({
   // que pede o estado é o admin (FINFO_ADMIN_USER_ID). O cliente mostra
   // "Liberado" na Loja de Banners e todos os 85 banners como seus.
   bannersFree: z.boolean(),
+  // Admin do app (1.0.13): true quando a conta que pede o estado é o
+  // admin (FINFO_ADMIN_USER_ID, por id estável ou nome de usuário). O
+  // cliente libera a UI de administração em todos os grupos — o bypass
+  // do servidor já vale nas actions; sem este campo o cliente
+  // esconderia os botões de admin de quem é admin.
+  isAppAdmin: z.boolean(),
   // LGPD: true quando a conta logada ainda não registrou data de
   // nascimento + aceite da política/termos — o cliente bloqueia a
   // entrada no app e mostra a tela de aceite (primeiro login via Google
@@ -645,9 +651,9 @@ const stateResponse = z.object({
 type StateResponse = z.infer<typeof stateResponse>;
 
 // Coins pausados: as Coins serão um recurso pago futuramente; por
-// enquanto nenhum gasto com Coins pode acontecer (loja, Grupo Supremo,
-// trade com Coins). O bloqueio é no servidor — o cliente só desabilita
-// os botões. Para liberar, trocar para false quando as Coins lançarem.
+// enquanto nenhum gasto com Coins pode acontecer (loja, Grupo Supremo).
+// O bloqueio é no servidor — o cliente só desabilita os botões. Para
+// liberar, trocar para false quando as Coins lançarem.
 // O top-up de teste (addCoins) continua funcionando no servidor para os
 // testes automatizados; o botão "+1k" no cliente está desabilitado.
 export const COINS_PAUSED = true;
@@ -1376,6 +1382,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     collections,
     powersFree,
     bannersFree: viewerIsAppAdmin,
+    isAppAdmin: viewerIsAppAdmin,
     needsLgpdConsent: needsLgpdConsent(lgpdUser),
     lgpd: {
       policyVersion: LGPD_POLICY_VERSION,
@@ -1660,6 +1667,9 @@ async function upsertGroupSettings(
 
 // Só o admin do grupo, com a mensagem de erro da ação que chamou.
 async function requireGroupAdmin(userId: string, groupId: string, action: string): Promise<MemberRow> {
+  // 1.0.13: o admin do app passa sempre (mesmo fantasma, sem linha de
+  // membro) — ver o comentário do bypass acima de appAdminMemberRow.
+  if (await isAppAdmin(userId)) return appAdminMemberRow(userId, groupId);
   const member = await requireGroupMember(userId, groupId);
   if (!(await isGroupAdmin(userId, groupId))) {
     throw new Error(`Só o admin do grupo pode ${action}.`);
@@ -1733,12 +1743,47 @@ async function requireTagEditor(userId: string, groupId: string): Promise<Member
   return requirePermission(userId, groupId, "editTags", "editar tags");
 }
 
+// ---------------------------------------------------------------------------
+// Admin do app (1.0.13): o bypass vale em TODAS as checagens de permissão
+// — manageRoles, editTags, manageChannels, kick, moveMembers, manageGroup
+// e createInvite — mesmo quando o admin não é membro do grupo (fantasma,
+// ghostView) ou não tem o cargo Admin. O reconhecimento é por
+// FINFO_ADMIN_USER_ID, que casa com o ID estável da conta (usr-...) ou
+// com o nome de usuário (ver dev-platform.ts / appAdminUserId).
+// A linha sintética (`ghost-<userId>`) nunca é persistida: nenhum
+// chamador usa o id devolvido por estes helpers para escrever — o único
+// uso é o transferAdmin, cujo delete por memberId fantasma não casa com
+// nenhuma linha real.
+// ---------------------------------------------------------------------------
+async function appAdminMemberRow(userId: string, groupId: string): Promise<MemberRow> {
+  const member = (
+    await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
+  )[0];
+  if (member) return member;
+  const user = (await db.select().from(schema.users).where(eq(schema.users.id, userId)))[0];
+  return {
+    groupId,
+    id: `ghost-${userId}`,
+    name: user?.displayName ?? "Admin",
+    pawn: "👑",
+    magic: null,
+    isSelf: 0,
+    sort: 0,
+    canEditTags: 1,
+    userId,
+    temporary: 0,
+  };
+}
+
 // O cargo "Admin" só é atribuído/removido por quem é admin: ele é o que
 // define quem manda no grupo, então nem quem tem a permissão de cargos
 // pode mexer nele.
 async function requireAdminForTag(userId: string, groupId: string, tagId: string): Promise<void> {
   const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, groupId), eq(schema.roles.id, tagId))))[0];
-  if (role?.name === "Admin" && !(await isGroupAdmin(userId, groupId))) {
+  if (role?.name === "Admin" && !(await isGroupAdmin(userId, groupId)) && !(await isAppAdmin(userId))) {
     throw new Error("Só o admin pode atribuir ou remover o cargo Admin.");
   }
 }
@@ -1857,6 +1902,9 @@ async function requirePermission(
   perm: RolePermission,
   actionLabel: string,
 ): Promise<MemberRow> {
+  // 1.0.13: o admin do app passa sempre (mesmo fantasma, sem linha de
+  // membro) — ver o comentário do bypass acima de appAdminMemberRow.
+  if (await isAppAdmin(userId)) return appAdminMemberRow(userId, groupId);
   const member = await requireGroupMember(userId, groupId);
   if (await isGroupAdmin(userId, groupId)) return member;
   const perms = await memberPermissions(userId, groupId);
@@ -2528,7 +2576,7 @@ export const Actions = {
   // LGPD: exportação e exclusão dos próprios dados
   // -------------------------------------------------------------------------
   exportMyData: defineAction({
-    description: "Returns a JSON export with ONLY the signed-in account's own per-user data (account, consent record, group memberships, group messages sent, private chats, friends, trades). Avatar, nick, theme, Coins and powers are NOT included: they live in global tables shared by all accounts (single profile row, owned_magics without a user id) and are flagged as shared data in the export instead. Other users appear only by display name where strictly needed (e.g. the other participant of a private chat). Never includes third-party e-mails or password hashes.",
+    description: "Returns a JSON export with ONLY the signed-in account's own per-user data (account, consent record, group memberships, group messages sent, private chats, friends). Avatar, nick, theme, Coins and powers are NOT included: they live in global tables shared by all accounts (single profile row, owned_magics without a user id) and are flagged as shared data in the export instead. Other users appear only by display name where strictly needed (e.g. the other participant of a private chat). Never includes third-party e-mails or password hashes.",
     request: z.object({ token: z.string().min(1).max(200) }),
     response: z.object({
       exportedAt: z.string(),
@@ -2577,16 +2625,6 @@ export const Actions = {
         }),
       ),
       friends: z.array(z.object({ userId: z.string(), displayName: z.string(), username: z.string() })),
-      trades: z.array(
-        z.object({
-          id: z.number(),
-          partnerName: z.string(),
-          coinsOffered: z.number(),
-          itemLabel: z.string(),
-          status: z.string(),
-          createdAt: z.string(),
-        }),
-      ),
       // Menus de contexto (1.0.6): notas, apelidos de amigo, bloqueios,
       // perfis por servidor, configurações de grupo/sala, leitura,
       // eventos e RSVPs, pastas, denúncias, chamadas e notificações.
@@ -2776,22 +2814,6 @@ export const Actions = {
         })
         .filter((f): f is NonNullable<typeof f> => f !== null);
 
-      // A tabela trades não tem coluna de dono: só dá para identificar
-      // os trades em que a conta é a contraparte (partnerId = id de
-      // conta ou de membro dela).
-      const tradeRows = await db
-        .select()
-        .from(schema.trades)
-        .where(or(eq(schema.trades.partnerId, user.id), inArray(schema.trades.partnerId, ownMemberIds.length > 0 ? ownMemberIds : ["__none__"])));
-      const trades = tradeRows.map((t) => ({
-        id: t.id,
-        partnerName: t.partnerName,
-        coinsOffered: t.coinsOffered,
-        itemLabel: t.itemLabel,
-        status: t.status,
-        createdAt: new Date(t.createdAt).toISOString(),
-      }));
-
       // Menus de contexto (1.0.6): só as linhas DESTA conta.
       const [
         noteRows,
@@ -2952,7 +2974,6 @@ export const Actions = {
         groupMessages,
         privateMessages,
         friends,
-        trades,
         notes,
         friendNicknames,
         blocks,
@@ -2971,7 +2992,7 @@ export const Actions = {
   }),
 
   deleteMyAccount: defineAction({
-    description: "Permanently deletes the signed-in account (requires confirm: true). Deletes the account, sessions, friendships, pending trades where the account is a party, member rows/tags, private messages, the account's reactions and OAuth tokens. Group messages are ANONYMIZED (author becomes 'Usuário excluído', content kept as group history). Groups the account created are NOT deleted (they stay with the other members, or empty if it was the only member).",
+    description: "Permanently deletes the signed-in account (requires confirm: true). Deletes the account, sessions, friendships, member rows/tags, private messages, the account's reactions and OAuth tokens. Group messages are ANONYMIZED (author becomes 'Usuário excluído', content kept as group history). Groups the account created are NOT deleted (they stay with the other members, or empty if it was the only member).",
     request: z.object({ token: z.string().min(1).max(200), confirm: z.boolean() }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -3035,16 +3056,9 @@ export const Actions = {
       setPresence(user.id, null);
       // 5. Amizades (pedidos e aceitas, nos dois sentidos).
       await db.delete(schema.friendships).where(or(eq(schema.friendships.requesterId, user.id), eq(schema.friendships.addresseeId, user.id)));
-      // 6. Trades pendentes em que a conta é contraparte (partnerId =
-      // id de conta ou de membro). A tabela não tem coluna de dono, então
-      // só a contraparte é identificável; trades concluídos ("concluido")
-      // ficam como histórico — o status é o que separa pendente de feito.
-      await db.delete(schema.trades).where(
-        and(
-          or(eq(schema.trades.partnerId, user.id), inArray(schema.trades.partnerId, ownMemberIds.length > 0 ? ownMemberIds : ["__none__"])),
-          ne(schema.trades.status, "concluido"),
-        ),
-      );
+      // 6. (removido na 1.0.13 com o sistema de trade: a tabela trades
+      // fica dormente no banco — sem ação que a escreva, não há nada
+      // para limpar aqui; linhas antigas ficam como histórico órfão.)
       // 7. Cargos e linhas de membro da conta em todos os grupos.
       if (ownMemberIds.length > 0) {
         await db.delete(schema.memberRoles).where(inArray(schema.memberRoles.memberId, ownMemberIds));
@@ -3816,7 +3830,7 @@ export const Actions = {
         maxUses: null,
         uses: 0,
         temporary: 0,
-        canCreateBy: (await isGroupAdmin(user.id, args.groupId)) ? "admin" : "role",
+        canCreateBy: (await isGroupAdmin(user.id, args.groupId)) || (await isAppAdmin(user.id)) ? "admin" : "role",
       });
             return { inviteCode: code };
     },
@@ -3841,7 +3855,7 @@ export const Actions = {
       const now = Date.now();
       const ttl = INVITE_EXPIRY_MS[args.expiresIn] ?? null;
       const inviteId = `inv-${Date.now()}-${randomHex(4)}`;
-      const canCreateBy = (await isGroupAdmin(user.id, args.groupId)) ? "admin" : "role";
+      const canCreateBy = (await isGroupAdmin(user.id, args.groupId)) || (await isAppAdmin(user.id)) ? "admin" : "role";
       await db.insert(schema.groupInvites).values({
         id: inviteId,
         groupId: args.groupId,
@@ -3964,7 +3978,7 @@ export const Actions = {
           maxUses: null,
           uses: 0,
           temporary: 0,
-          canCreateBy: (await isGroupAdmin(user.id, args.groupId)) ? "admin" : "role",
+          canCreateBy: (await isGroupAdmin(user.id, args.groupId)) || (await isAppAdmin(user.id)) ? "admin" : "role",
         });
         return { ok: true as const, inviteCode: code };
       }
@@ -4061,8 +4075,12 @@ export const Actions = {
             const user = await requireUser(ctx, args.token);
       const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId)))[0];
       if (!group) throw new Error("Grupo não encontrado.");
-      await requireGroupMember(user.id, args.groupId);
-      if (!(await isGroupAdmin(user.id, args.groupId))) {
+      // 1.0.13: o admin do app exclui qualquer grupo, mesmo fantasma
+      // (sem linha de membro) — o bypass vale aqui como nas demais
+      // checagens de permissão.
+      const isAppAdminUser = await isAppAdmin(user.id);
+      if (!isAppAdminUser) await requireGroupMember(user.id, args.groupId);
+      if (!(await isGroupAdmin(user.id, args.groupId)) && !isAppAdminUser) {
         throw new Error("Só o admin do grupo pode excluir o grupo.");
       }
       // Avisa quem está conectado no grupo antes de apagar (o cliente
@@ -4336,8 +4354,11 @@ export const Actions = {
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireGroupMember(user.id, args.groupId);
-      if (!(await isGroupAdmin(user.id, args.groupId))) {
+      // 1.0.13: o admin do app concede a permissão em qualquer grupo,
+      // mesmo fantasma — mesmo bypass das demais checagens.
+      const isAppAdminUser = await isAppAdmin(user.id);
+      if (!isAppAdminUser) await requireGroupMember(user.id, args.groupId);
+      if (!(await isGroupAdmin(user.id, args.groupId)) && !isAppAdminUser) {
         throw new Error("Só o admin do grupo pode conceder a permissão de editar tags.");
       }
       const target = (
@@ -5036,74 +5057,6 @@ export const Actions = {
         ),
       );
       return { ok: true as const };
-    },
-  }),
-
-  createTrade: defineAction({
-    description: "Confirms a safe trade: deducts the offered coins and records the completed trade with the partner.",
-    request: z.object({
-      partnerId: z.string().min(1),
-      partnerName: z.string().min(1).max(80),
-      coinsOffered: z.number().int().min(0).max(1000000),
-      itemLabel: z.string().min(1).max(80),
-    }),
-    response: z.object({ tradeId: z.number(), coins: z.number() }),
-    async handler(ctx, args) {
-      // Trade com Coins gasta Coins: pausado junto com a loja. Trade só
-      // com item (coinsOffered 0) continua funcionando.
-      if (args.coinsOffered > 0) assertCoinsAvailable();
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      if (args.coinsOffered > prof.coins) throw new Error("Coins insuficientes para o Trade.");
-      const coins = prof.coins - args.coinsOffered;
-      await db.update(schema.profile).set({ coins }).where(eq(schema.profile.id, 1));
-      const inserted = await db
-        .insert(schema.trades)
-        .values({
-          partnerId: args.partnerId,
-          partnerName: args.partnerName,
-          coinsOffered: args.coinsOffered,
-          itemLabel: args.itemLabel,
-          status: "concluido",
-          createdAt: Date.now(),
-        })
-        .returning({ id: schema.trades.id });
-      const row = inserted[0];
-      if (!row) throw new Error("Falha ao registrar o trade.");
-            return { tradeId: row.id, coins };
-    },
-  }),
-
-  listTrades: defineAction({
-    description: "Lists completed safe trades, newest first.",
-    request: z.object({ limit: z.number().int().positive().max(50).default(10) }),
-    response: z.object({
-      trades: z.array(
-        z.object({
-          id: z.number(),
-          partnerName: z.string(),
-          coinsOffered: z.number(),
-          itemLabel: z.string(),
-          status: z.string(),
-          when: z.string(),
-        }),
-      ),
-    }),
-    async handler(ctx, args) {
-            const rows = await db.select().from(schema.trades).orderBy(asc(schema.trades.id));
-      return {
-        trades: rows
-          .slice(-args.limit)
-          .reverse()
-          .map((r) => ({
-            id: r.id,
-            partnerName: r.partnerName,
-            coinsOffered: r.coinsOffered,
-            itemLabel: r.itemLabel,
-            status: r.status,
-            when: new Date(r.createdAt).toLocaleString("pt-BR"),
-          })),
-      };
     },
   }),
 
@@ -5855,7 +5808,7 @@ export const Actions = {
       const app = await db.select().from(schema.devApps).where(eq(schema.devApps.id, args.appId));
       if (!app[0]) throw new Error("Aplicação não encontrada.");
       const isOwner = app[0].ownerUserId === user.id;
-      const isAdmin = await isGroupAdmin(user.id, args.groupId);
+      const isAdmin = (await isGroupAdmin(user.id, args.groupId)) || (await isAppAdmin(user.id));
       if (!isOwner && !isAdmin) {
         throw new Error("Só o dono da aplicação ou um admin do grupo pode remover o bot.");
       }
@@ -6598,7 +6551,7 @@ export const Actions = {
           .where(and(eq(schema.groupEvents.groupId, args.groupId), eq(schema.groupEvents.id, args.eventId)))
       )[0];
       if (!event) throw new Error("Evento não encontrado neste grupo.");
-      if (event.createdBy !== me.id && !(await isGroupAdmin(me.id, args.groupId))) {
+      if (event.createdBy !== me.id && !(await isGroupAdmin(me.id, args.groupId)) && !(await isAppAdmin(me.id))) {
         throw new Error("Só quem criou o evento ou o admin pode apagá-lo.");
       }
       await db.delete(schema.eventRsvps).where(eq(schema.eventRsvps.eventId, args.eventId));
