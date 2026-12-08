@@ -37,6 +37,13 @@ export const users = sqliteTable("users", {
   // texto livre (máx. 200 chars, validado na action).
   bannerUrl: text("banner_url"),
   about: text("about"),
+  // Avatar POR CONTA (1.0.15 — migração 0025): o avatar vivia só na
+  // linha global `profile` (compartilhada — quem trocava por último
+  // vencia para todo mundo) e no avatar por servidor
+  // (`member_profiles.avatar_url`). Agora cada conta tem o seu, e é ele
+  // que os outros usuários veem na lista, no chat e nos amigos. Sem
+  // foto, o cliente mostra um avatar padrão determinístico por id.
+  avatarUrl: text("avatar_url"),
 });
 
 export const sessions = sqliteTable("sessions", {

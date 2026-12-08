@@ -463,6 +463,10 @@ const memberShape = z.object({
   // da conta dona da linha; null sem banner ou em linha sem dono). O
   // cliente usa para o fundo animado da linha na lista de membros.
   bannerUrl: z.string().nullable(),
+  // Foto do membro (1.0.15): avatar por servidor (member_profiles,
+  // quando existir) senão o avatar da conta (users.avatar_url); null
+  // sem foto — o cliente mostra um avatar padrão por usuário.
+  avatarUrl: z.string().nullable(),
   // Powers liberados para os 100 primeiros (migração 0016): true quando
   // a conta dona da linha está entre as 100 primeiras criadas. O card
   // de perfil mostra o selo "Liberado — primeiros 100" para qualquer
@@ -1080,7 +1084,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       .groupBy(schema.messages.roomId),
     // Banner/"sobre mim" por usuário (migração 0022) e banners possuídos
     // pela conta que pede o estado (tabela owned_banners).
-    db.select({ id: schema.users.id, bannerUrl: schema.users.bannerUrl, about: schema.users.about }).from(schema.users),
+    db.select({ id: schema.users.id, bannerUrl: schema.users.bannerUrl, about: schema.users.about, avatarUrl: schema.users.avatarUrl }).from(schema.users),
     currentUserId
       ? db.select().from(schema.ownedBanners).where(eq(schema.ownedBanners.userId, currentUserId))
       : Promise.resolve([] as (typeof schema.ownedBanners.$inferSelect)[]),
@@ -1140,6 +1144,9 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // Banner/"sobre mim" por usuário (migração 0022): banner e about de
   // cada conta, para o perfil próprio e o banner de cada membro.
   const userBannerById = new Map(userBannerRows.map((u) => [u.id, u]));
+  // Avatar da conta por usuário (1.0.15): fallback quando não há avatar
+  // por servidor (member_profiles.avatar_url) para a linha.
+  const userAvatarById = new Map(userBannerRows.map((u) => [u.id, u.avatarUrl ?? null]));
   // Banners (1.0.14): todos os 85 do catálogo, liberados de graça
   // para TODOS os usuários — a posse é virtual (ver
   // effectiveOwnedBanners); as linhas de owned_banners só registram
@@ -1201,6 +1208,13 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // da conta que pede o estado — nunca mais da linha global profile
   // (que fica como legado sem uso). Sem sessão: null / lista vazia.
   const myUserBanner = currentUserId ? userBannerById.get(currentUserId) : undefined;
+  // Foto POR USUÁRIO (1.0.15, migração 0025): só a linha users.avatar_url
+  // da conta que pede o estado — nunca mais a linha global profile
+  // (mesmo precedente da 0022 para banner/"sobre mim"): a linha global
+  // não pode ser atribuída a nenhuma conta — quem trocava a foto por
+  // último vencia para todo mundo. Conta sem foto própria → null (o
+  // cliente mostra o avatar padrão determinístico).
+  const myUserAvatar = currentUserId ? userAvatarById.get(currentUserId) : undefined;
   const profile: StateResponse["profile"] = !currentUserId
     ? { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null, bannerUrl: null, about: null, ownedBanners: [] }
     : prof
@@ -1212,7 +1226,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
           nickCode: prof.nickCode,
           statusText: prof.statusText,
           pawnFx: prof.pawnFx,
-          avatarUrl: prof.avatarUrl,
+          avatarUrl: myUserAvatar ?? null,
           bannerUrl: myUserBanner?.bannerUrl ?? null,
           about: myUserBanner?.about ?? null,
           ownedBanners: myOwnedBanners,
@@ -1285,6 +1299,9 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
             // Banner do perfil do membro (migração 0022): o banner da
             // conta dona da linha; null sem banner ou sem dono.
             bannerUrl: m.userId ? (userBannerById.get(m.userId)?.bannerUrl ?? null) : null,
+            // Foto do membro (1.0.15): avatar por servidor vence, senão
+            // o avatar da conta; null sem foto ou sem dono.
+            avatarUrl: m.userId ? (serverProfileByKey.get(`${g.id}:${m.userId}`)?.avatarUrl ?? userAvatarById.get(m.userId) ?? null) : null,
             // Rich Presence (Fase 4, em memória): a linha de bot (userId
             // null) nunca tem presença na v1.
             presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
@@ -2029,6 +2046,10 @@ function highestRoleColor(
   for (const id of roleIds) {
     const r = rolesById.get(id);
     if (!r) continue;
+    // VIP universal (1.0.14, `tag-vip-<grupo>`): todo mundo tem VIP, então
+    // ele não pode pintar o nome — senão todos os nomes ficam âmbar. O
+    // selo VIP continua existindo; só a cor do nome o ignora.
+    if (id.startsWith("tag-vip-")) continue;
     if (!best || r.position < best.position) best = r;
   }
   return best ? best.color : null;
@@ -2565,6 +2586,9 @@ export const Actions = {
         // começa sem banner e sem texto.
         bannerUrl: null,
         about: null,
+        // Avatar por conta (1.0.15, migração 0025): conta nova começa
+        // sem foto — o cliente mostra o avatar padrão por id.
+        avatarUrl: null,
       };
       await db.insert(schema.users).values(user);
       return startAuthSession(user);
@@ -2735,7 +2759,7 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
-      friends: z.array(z.object({ userId: z.string(), displayName: z.string(), username: z.string() })),
+      friends: z.array(z.object({ userId: z.string(), displayName: z.string(), username: z.string(), avatarUrl: z.string().nullable() })),
       // Menus de contexto (1.0.6): notas, apelidos de amigo, bloqueios,
       // perfis por servidor, configurações de grupo/sala, leitura,
       // eventos e RSVPs, pastas, denúncias, chamadas e notificações.
@@ -2921,7 +2945,7 @@ export const Actions = {
         .map((f) => {
           const otherId = f.requesterId === user.id ? f.addresseeId : f.requesterId;
           const other = userRows.find((u) => u.id === otherId);
-          return other ? { userId: other.id, displayName: other.displayName, username: other.username } : null;
+          return other ? { userId: other.id, displayName: other.displayName, username: other.username, avatarUrl: other.avatarUrl ?? null } : null;
         })
         .filter((f): f is NonNullable<typeof f> => f !== null);
 
@@ -4723,6 +4747,9 @@ export const Actions = {
         })
         .where(eq(schema.profile.id, 1));
       const me = args.token ? await userForToken(ctx, args.token) : null;
+      // Avatar por conta (1.0.15, migração 0025): grava também em
+      // users.avatar_url, para os outros usuários verem a foto.
+      if (me) await db.update(schema.users).set({ avatarUrl: args.avatarUrl || null }).where(eq(schema.users.id, me.id));
             return { state: await loadState(ctx, me?.id ?? null) };
     },
   }),
@@ -4745,6 +4772,9 @@ export const Actions = {
         .set({ avatarUrl: args.avatarUrl || null })
         .where(eq(schema.profile.id, 1));
       const me = args.token ? await userForToken(ctx, args.token) : null;
+      // Avatar por conta (1.0.15, migração 0025): grava também em
+      // users.avatar_url, para os outros usuários verem a foto.
+      if (me) await db.update(schema.users).set({ avatarUrl: args.avatarUrl || null }).where(eq(schema.users.id, me.id));
             return { state: await loadState(ctx, me?.id ?? null) };
     },
   }),
@@ -5054,7 +5084,7 @@ export const Actions = {
     request: z.object({ token: z.string().min(1).max(200) }),
     response: z.object({
       friends: z.array(
-        z.object({ userId: z.string(), displayName: z.string(), username: z.string(), online: z.boolean(), inVoice: z.boolean() }),
+        z.object({ userId: z.string(), displayName: z.string(), username: z.string(), online: z.boolean(), inVoice: z.boolean(), avatarUrl: z.string().nullable() }),
       ),
     }),
     async handler(ctx, args) {
@@ -5085,6 +5115,7 @@ export const Actions = {
           username: u.username,
           online: onlineIds.has(u.id),
           inVoice: inVoiceNames.has(u.displayName),
+          avatarUrl: u.avatarUrl ?? null,
         }));
       friends.sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName, "pt-BR"));
       return { friends };

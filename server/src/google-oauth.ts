@@ -276,6 +276,9 @@ export async function exchangeCodeForSession(
       // começa sem banner e sem texto.
       bannerUrl: null,
       about: null,
+      // Avatar por conta (1.0.15, migração 0025): conta nova começa
+      // sem foto — o cliente mostra o avatar padrão por id.
+      avatarUrl: null,
     };
     await db.insert(schema.users).values(user);
   }
