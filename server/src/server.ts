@@ -406,6 +406,11 @@ const server = Bun.serve<{ connId: string }>({
           .where(and(eq(schema.members.groupId, voiceRoom.groupId), eq(schema.members.userId, user.id)));
         if (!memberRows[0]) return json({ error: "Você não é membro deste grupo." }, 403);
         if (wantsPublish) {
+          // 1.0.12: publicar exige presença fresca na voz com aquele
+          // peerId OU uma sessão de compartilhamento fresca criada pelo
+          // próprio usuário (startShareSession) — o direito continua
+          // amarrado a uma sessão explícita e verificada, nunca a um
+          // canPublish genérico; sem nenhuma das duas, 403.
           const peerRows = await db
             .select()
             .from(schema.voiceParticipants)
@@ -417,8 +422,21 @@ const server = Bun.serve<{ connId: string }>({
                 gt(schema.voiceParticipants.lastSeen, Date.now() - 25_000),
               ),
             );
-          if (!peerRows[0]) {
-            return json({ error: "Entre na voz com este peer para transmitir tela." }, 403);
+          const shareRows = peerRows[0]
+            ? []
+            : await db
+                .select()
+                .from(schema.shareSessions)
+                .where(
+                  and(
+                    eq(schema.shareSessions.roomId, roomId),
+                    eq(schema.shareSessions.peerId, peerId),
+                    eq(schema.shareSessions.userId, user.id),
+                    gt(schema.shareSessions.lastSeen, Date.now() - 25_000),
+                  ),
+                );
+          if (!peerRows[0] && !shareRows[0]) {
+            return json({ error: "Entre na voz com este peer ou inicie uma sessão de compartilhamento para transmitir." }, 403);
           }
         }
         const jwt = await mintLiveKitToken({

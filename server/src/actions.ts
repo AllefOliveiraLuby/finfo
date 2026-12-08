@@ -485,6 +485,8 @@ const voiceOccupantShape = z.object({
   pawn: z.string(),
   muted: z.boolean(),
   sharing: z.boolean(),
+  // Câmera ligada (1.0.12).
+  video: z.boolean(),
   // Conta dona do peer (null em linhas antigas sem user_id).
   userId: z.string().nullable(),
 });
@@ -1101,13 +1103,13 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // Ocupantes da voz por sala (só os frescos — lastSeen dentro da janela
   // de 25s; o heartbeat do useVoice mantém o lastSeen atualizado).
   const voiceCutoff = Date.now() - VOICE_STALE_MS;
-  const voiceByRoom = new Map<string, { peerId: string; displayName: string; pawn: string; muted: boolean; sharing: boolean; userId: string | null }[]>();
+  const voiceByRoom = new Map<string, { peerId: string; displayName: string; pawn: string; muted: boolean; sharing: boolean; video: boolean; userId: string | null }[]>();
   for (const v of voiceRows) {
     if (v.lastSeen < voiceCutoff) continue;
     // Admin invisível não aparece na voz dos grupos que não criou.
     if (isHiddenInGroup(roomGroupById.get(v.roomId) ?? "", v.userId ?? null)) continue;
     const list = voiceByRoom.get(v.roomId) ?? [];
-    list.push({ peerId: v.peerId, displayName: v.displayName, pawn: v.pawn, muted: v.muted === 1, sharing: v.sharing === 1, userId: v.userId ?? null });
+    list.push({ peerId: v.peerId, displayName: v.displayName, pawn: v.pawn, muted: v.muted === 1, sharing: v.sharing === 1, video: v.video === 1, userId: v.userId ?? null });
     voiceByRoom.set(v.roomId, list);
   }
 
@@ -2254,8 +2256,22 @@ async function freshParticipants(ctx: Ctx, roomId: string) {
       pawn: r.pawn,
       muted: r.muted === 1,
       sharing: r.sharing === 1,
+      video: r.video === 1,
       userId: r.userId ?? null,
     }));
+}
+
+// Sessões de compartilhamento frescas de uma sala (last_seen < 25 s).
+async function freshShareSessions(roomId: string) {
+  const cutoff = Date.now() - VOICE_STALE_MS;
+  const rows = await db
+    .select()
+    .from(schema.shareSessions)
+    .where(eq(schema.shareSessions.roomId, roomId))
+    .orderBy(asc(schema.shareSessions.displayName));
+  return rows
+    .filter((r) => r.lastSeen >= cutoff)
+    .map((r) => ({ sessionId: r.id, peerId: r.peerId, displayName: r.displayName, kind: r.kind, userId: r.userId }));
 }
 
 const participantShape = z.object({
@@ -2264,6 +2280,7 @@ const participantShape = z.object({
   pawn: z.string(),
   muted: z.boolean(),
   sharing: z.boolean(),
+  video: z.boolean(),
   userId: z.string().nullable(),
 });
 const participantsResponse = z.object({ participants: z.array(participantShape), present: z.boolean() });
@@ -3691,7 +3708,7 @@ export const Actions = {
         senderName: "Sistema FinFo",
         pawn: "✨",
         magic: "neon",
-        text: `Grupo privado "${args.name}" criado! Convite exclusivo: ${code}`,
+        text: `Grupo privado "${args.name}" criado! Chame seus amigos com o convite do grupo (veja o código atual no diálogo de convite).`,
         createdAt: stamp,
       });
       // Gateway (Fase 3): as conexões do criador passam a ver o grupo
@@ -5129,13 +5146,13 @@ export const Actions = {
         );
       await db
         .insert(schema.voiceParticipants)
-        .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, lastSeen: now, userId: user.id })
+        .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, video: 0, lastSeen: now, userId: user.id })
         .onConflictDoUpdate({
           target: [schema.voiceParticipants.roomId, schema.voiceParticipants.peerId],
           // Rejoin zera mudo/transmissão: a sessão anterior pode ter
           // crashado transmitindo e a flag fantasma ficava até o
           // primeiro heartbeat corrigir (até 4 s de selo errado).
-          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now, userId: user.id, muted: 0, sharing: 0 },
+          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now, userId: user.id, muted: 0, sharing: 0, video: 0 },
         });
       return { participants: await freshParticipants(ctx, args.roomId), present: true };
     },
@@ -5148,6 +5165,8 @@ export const Actions = {
       peerId: z.string().min(1).max(80),
       muted: z.boolean(),
       sharing: z.boolean(),
+      // Câmera ligada (1.0.12): opcional para compat com clientes antigos.
+      video: z.boolean().optional(),
       token: z.string().min(1).max(200),
     }),
     response: participantsResponse,
@@ -5164,7 +5183,7 @@ export const Actions = {
       if (row) {
         await db
           .update(schema.voiceParticipants)
-          .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0, userId: user.id })
+          .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0, video: args.video ? 1 : 0, userId: user.id })
           .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
       }
       return { participants: await freshParticipants(ctx, args.roomId), present: row !== null };
@@ -5223,6 +5242,81 @@ export const Actions = {
         .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.userId, user.id)));
       const present = mine.some((r) => r.lastSeen >= Date.now() - VOICE_STALE_MS);
       return { participants: await freshParticipants(ctx, args.roomId), present };
+    },
+  }),
+
+  // Sessões de compartilhamento sem voz (1.0.12): transmitir tela ou
+  // vídeo sem entrar na voz. O direito de publicar no SFU continua
+  // amarrado a uma sessão explícita e verificada — a sessão é criada
+  // pelo próprio usuário (user_id + peer_id gravados), só o dono pode
+  // renová-la/encerrá-la, e /livekit/token só minta canPublish quando
+  // há sessão fresca (last_seen < 25 s) com aquele room/peer/usuário.
+  // Sem sessão (e sem presença na voz), o token sai só de assinatura.
+  // Uma sessão por (sala, usuário): recriar substitui a anterior.
+  startShareSession: defineAction({
+    description: "Starts an explicit screen/video share session in a voice room without joining voice. Only group members; the session is owned by the caller (user + peer) and is what authorizes a publish token — never a generic canPublish.",
+    request: z.object({
+      roomId: z.string().min(1),
+      peerId: z.string().min(1).max(80),
+      kind: z.enum(["screen", "video"]),
+      displayName: z.string().min(1).max(80),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ sessionId: z.string(), sessions: z.array(z.object({ sessionId: z.string(), peerId: z.string(), displayName: z.string(), kind: z.string(), userId: z.string() })) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requireVoiceAccess(user.id, args.roomId);
+      // O peerId não pode ser o de outro usuário na voz desta sala.
+      const peerRow = await ownVoicePeerRow(args.roomId, args.peerId);
+      assertOwnPeer(peerRow, user.id);
+      const now = Date.now();
+      const sessionId = `share-${now}-${Math.random().toString(36).slice(2, 8)}`;
+      // Uma sessão por usuário/sala: a anterior (se houver) é substituída.
+      await db.delete(schema.shareSessions).where(and(eq(schema.shareSessions.roomId, args.roomId), eq(schema.shareSessions.userId, user.id)));
+      await db.insert(schema.shareSessions).values({
+        id: sessionId, roomId: args.roomId, userId: user.id, peerId: args.peerId,
+        kind: args.kind, displayName: args.displayName, createdAt: now, lastSeen: now,
+      });
+      return { sessionId, sessions: await freshShareSessions(args.roomId) };
+    },
+  }),
+
+  shareHeartbeat: defineAction({
+    description: "Keeps a share session alive (owner only). Returns whether the session is still active.",
+    request: z.object({ sessionId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ active: z.boolean() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      const rows = await db.select().from(schema.shareSessions).where(eq(schema.shareSessions.id, args.sessionId));
+      const row = rows[0];
+      if (!row || row.userId !== user.id) return { active: false };
+      await db.update(schema.shareSessions).set({ lastSeen: Date.now() }).where(eq(schema.shareSessions.id, args.sessionId));
+      return { active: true };
+    },
+  }),
+
+  endShareSession: defineAction({
+    description: "Ends a share session (owner only).",
+    request: z.object({ sessionId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const user = await requireUser(ctx, args.token);
+      const rows = await db.select().from(schema.shareSessions).where(eq(schema.shareSessions.id, args.sessionId));
+      const row = rows[0];
+      if (row && row.userId !== user.id) throw new Error("Só o dono da sessão pode encerrá-la.");
+      await db.delete(schema.shareSessions).where(eq(schema.shareSessions.id, args.sessionId));
+      return { ok: true as const };
+    },
+  }),
+
+  roomShareSessions: defineAction({
+    description: "Lists active (fresh) share sessions in a voice room, including sharers who are not in voice. Only group members.",
+    request: z.object({ roomId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ sessions: z.array(z.object({ sessionId: z.string(), peerId: z.string(), displayName: z.string(), kind: z.string(), userId: z.string() })) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requireVoiceAccess(user.id, args.roomId);
+      return { sessions: await freshShareSessions(args.roomId) };
     },
   }),
 

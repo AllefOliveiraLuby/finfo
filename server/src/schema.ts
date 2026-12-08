@@ -307,12 +307,33 @@ export const voiceParticipants = sqliteTable(
     pawn: text("pawn").notNull().default("👤"),
     muted: integer("muted").notNull().default(0),
     sharing: integer("sharing").notNull().default(0),
+    // Câmera ligada (1.0.12): 1 enquanto o peer publica vídeo.
+    video: integer("video").notNull().default(0),
     lastSeen: integer("last_seen").notNull(),
     // Conta dona do peer (migração 0019): NULL nas linhas antigas, que
     // o heartbeat preenche quando o dono volta à voz.
     userId: text("user_id"),
   },
   (t) => [primaryKey({ columns: [t.roomId, t.peerId] })],
+);
+
+// Sessão de compartilhamento sem voz (1.0.12): o direito de publicar
+// tela/vídeo no SFU sem estar na voz é uma sessão explícita criada pelo
+// próprio usuário, com dono (user_id + peer_id) checado no servidor —
+// nunca um canPublish genérico. Expira sem heartbeat (last_seen).
+export const shareSessions = sqliteTable(
+  "share_sessions",
+  {
+    id: text("id").primaryKey(),
+    roomId: text("room_id").notNull(),
+    userId: text("user_id").notNull(),
+    peerId: text("peer_id").notNull(),
+    kind: text("kind").notNull(),
+    displayName: text("display_name").notNull(),
+    createdAt: integer("created_at").notNull(),
+    lastSeen: integer("last_seen").notNull(),
+  },
+  (t) => [index("share_sessions_room_idx").on(t.roomId)],
 );
 
 export const voiceSignals = sqliteTable(
