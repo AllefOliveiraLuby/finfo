@@ -2806,6 +2806,76 @@ expect_err "buyBanner do admin com formato inválido rejeitado (§41)" "Banner i
 act x buyBanner "{\"bannerId\":\"dragonball-1\",\"token\":\"$TOKEN_A40\"}"
 expect_err "buyBanner de usuário comum segue bloqueado (§41)" "Coins em breve"
 
+# 42. Sessões de compartilhamento sem voz + vídeo na voz (1.0.12).
+act x registerAccount '{"displayName":"Dona42","username":"dona42","email":"dona42@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_C42=$(has "['data']['token']")
+act x registerAccount '{"displayName":"Membro42","username":"membro42","email":"membro42@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_D42=$(has "['data']['token']")
+act x registerAccount '{"displayName":"Fora42","username":"fora42","email":"fora42@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_E42=$(has "['data']['token']")
+[ -n "$TOKEN_C42" ] && [ -n "$TOKEN_D42" ] && [ -n "$TOKEN_E42" ] && ok "contas §42 criadas" || bad "contas §42" "$OUT"
+act x createGroup '{"name":"Grupo 42","icon":"🎙️","tier":"standard","token":"'$TOKEN_C42'"}'
+GID42=$(has "['data']['groupId']"); CODE42=$(has "['data']['inviteCode']")
+[ -n "$GID42" ] && ok "grupo §42 criado ($CODE42)" || bad "grupo §42" "$OUT"
+act x getState '{"token":"'$TOKEN_C42'"}'
+RID42=$(python3 -c "import sys,json; d=json.load(sys.stdin)['data']; print([g for g in d['groups'] if g['id']=='$GID42'][0]['rooms'][0]['id'])" <<<"$OUT")
+[ -n "$RID42" ] && ok "sala §42 localizada" || bad "sala §42" "$OUT"
+# 12a: a mensagem de sistema de criação do grupo NÃO traz o código do
+# convite (o código regenerado deixava a mensagem com o código antigo).
+act x listMessages "{\"roomId\":\"$RID42\",\"limit\":200,\"token\":\"$TOKEN_C42\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['messages']
+assert len(d) >= 1, d
+assert not any('$CODE42' in (m.get('text') or '') for m in d), d
+assert 'FNF-' not in (d[0].get('text') or ''), d[0]
+" <<<"$OUT" && ok "mensagem de criação sem código de convite (§42/12a)" || bad "mensagem de criação traz código (§42/12a)" "$OUT"
+# D42 entra no grupo pelo convite.
+act x joinByInvite "{\"code\":\"$CODE42\",\"token\":\"$TOKEN_D42\"}"
+expect_eq "D42 entra no grupo §42" "['data']['groupId']" "$GID42"
+# startShareSession do dono (sem voz) é aceito e devolve a sessão.
+act x startShareSession "{\"roomId\":\"$RID42\",\"peerId\":\"peer-c42\",\"kind\":\"screen\",\"displayName\":\"Dona42\",\"token\":\"$TOKEN_C42\"}"
+SID42=$(has "['data']['sessionId']")
+[ -n "$SID42" ] && [ "$SID42" != "None" ] && ok "startShareSession aceito sem voz (§42)" || bad "startShareSession (§42)" "$OUT"
+act x roomShareSessions "{\"roomId\":\"$RID42\",\"token\":\"$TOKEN_D42\"}"
+expect_eq "roomShareSessions lista 1 sessão (§42)" "['data']['sessions'].__len__()" "1"
+expect_eq "sessão é de tela, do dono (§42)" "['data']['sessions'][0]['kind']" "screen"
+# Heartbeat do dono mantém a sessão; de terceiro não renova nem vaza.
+act x shareHeartbeat "{\"sessionId\":\"$SID42\",\"token\":\"$TOKEN_C42\"}"
+expect_eq "shareHeartbeat do dono ativo (§42)" "['data']['active']" "True"
+act x shareHeartbeat "{\"sessionId\":\"$SID42\",\"token\":\"$TOKEN_D42\"}"
+expect_eq "shareHeartbeat de terceiro inativo (§42)" "['data']['active']" "False"
+# Encerrar por terceiro é rejeitado; por não-membro, nem criar pode.
+act x endShareSession "{\"sessionId\":\"$SID42\",\"token\":\"$TOKEN_D42\"}"
+expect_err "endShareSession de terceiro rejeitado (§42)" "Só o dono"
+act x startShareSession "{\"roomId\":\"$RID42\",\"peerId\":\"peer-e42\",\"kind\":\"screen\",\"displayName\":\"Fora42\",\"token\":\"$TOKEN_E42\"}"
+expect_err "startShareSession de não-membro rejeitado (§42)" "não é membro"
+# /livekit/token sem SFU configurado: 503, sem vazar token de publicação.
+OUT=$(curl -s -X POST "$BASE/livekit/token" -H 'content-type: application/json' -d "{\"token\":\"$TOKEN_C42\",\"roomId\":\"$RID42\",\"peerId\":\"peer-c42\",\"publish\":true}")
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+assert 'error' in d, d
+" <<<"$OUT" && ok "/livekit/token sem SFU rejeita publish (§42)" || bad "/livekit/token sem SFU (§42)" "$OUT"
+# Vídeo na voz: D42 entra na voz, heartbeat com video:true, e o flag
+# aparece em voiceParticipants (o que a grade da view de voz lê).
+act x voiceJoin "{\"roomId\":\"$RID42\",\"peerId\":\"peer-d42\",\"displayName\":\"Membro42\",\"pawn\":\"👤\",\"token\":\"$TOKEN_D42\"}"
+expect_eq "D42 entra na voz §42" "['data']['present']" "True"
+act x voiceHeartbeat "{\"roomId\":\"$RID42\",\"peerId\":\"peer-d42\",\"muted\":false,\"sharing\":false,\"video\":true,\"token\":\"$TOKEN_D42\"}"
+expect_eq "voiceHeartbeat com video aceito (§42)" "['data']['present']" "True"
+act x voiceParticipants "{\"roomId\":\"$RID42\",\"token\":\"$TOKEN_C42\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['participants']
+hit=[p for p in d if p['peerId']=='peer-d42']
+assert len(hit)==1 and hit[0]['video'] is True, d
+" <<<"$OUT" && ok "video:true visível em voiceParticipants (§42)" || bad "video em voiceParticipants (§42)" "$OUT"
+# Encerrar a sessão pelo dono limpa a lista.
+act x endShareSession "{\"sessionId\":\"$SID42\",\"token\":\"$TOKEN_C42\"}"
+expect_eq "endShareSession do dono ok (§42)" "['data']['ok']" "True"
+act x roomShareSessions "{\"roomId\":\"$RID42\",\"token\":\"$TOKEN_D42\"}"
+expect_eq "roomShareSessions vazia após encerrar (§42)" "['data']['sessions'].__len__()" "0"
+
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
