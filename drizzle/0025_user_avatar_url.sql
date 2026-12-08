@@ -1,0 +1,11 @@
+-- Avatar por conta (1.0.15): cada conta tem seu avatar em
+-- `users.avatar_url`. Antes o avatar vivia só na linha global `profile`
+-- (compartilhada — quem trocava por último vencia para todo mundo) e no
+-- avatar por servidor `member_profiles.avatar_url`, então a foto de um
+-- usuário nunca chegava aos outros na lista, no chat e nos amigos.
+-- Sem migração de dados: o avatar global não dá para atribuir a uma
+-- conta (é de quem trocou por último), então as contas existentes
+-- começam sem foto — o cliente mostra o avatar padrão determinístico
+-- por id — e o próximo setAvatar/updateNickStyle grava o avatar da
+-- conta aqui. O avatar por servidor continua vencendo quando existir.
+ALTER TABLE `users` ADD COLUMN `avatar_url` text;
