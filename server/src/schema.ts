@@ -2,7 +2,7 @@
 // linked text+voice rooms, persistent chat, magics/coins economy, private
 // chat, trades and WebRTC voice presence + signaling.
 
-import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const users = sqliteTable("users", {
   id: text("id").primaryKey(),
@@ -211,15 +211,21 @@ export const voiceParticipants = sqliteTable(
   (t) => [primaryKey({ columns: [t.roomId, t.peerId] })],
 );
 
-export const voiceSignals = sqliteTable("voice_signals", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  roomId: text("room_id").notNull(),
-  fromPeer: text("from_peer").notNull(),
-  toPeer: text("to_peer").notNull(),
-  kind: text("kind").notNull(),
-  payload: text("payload").notNull(),
-  createdAt: integer("created_at").notNull(),
-});
+export const voiceSignals = sqliteTable(
+  "voice_signals",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    roomId: text("room_id").notNull(),
+    fromPeer: text("from_peer").notNull(),
+    toPeer: text("to_peer").notNull(),
+    kind: text("kind").notNull(),
+    payload: text("payload").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  // 1.0.7.1 (migração 0020): o poll filtra por (room_id, to_peer, id)
+  // a cada 1,2 s por usuário em voz — sem índice era full table scan.
+  (t) => [index("voice_signals_room_to_idx").on(t.roomId, t.toPeer, t.id)],
+);
 
 // Amizades entre contas: pedido pendente vira amizade aceita; uma linha
 // por par (quem pediu, quem recebeu) — nunca duplicada nem com si mesmo.

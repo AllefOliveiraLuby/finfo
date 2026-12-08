@@ -1716,7 +1716,24 @@ const participantShape = z.object({
   sharing: z.boolean(),
   userId: z.string().nullable(),
 });
-const participantsResponse = z.object({ participants: z.array(participantShape) });
+const participantsResponse = z.object({ participants: z.array(participantShape), present: z.boolean() });
+
+// 1.0.7.1 — vínculo peer ↔ conta: um peerId só pode ser usado por quem
+// é dono da linha de presença. Linhas legadas com userId NULL (pré-0019)
+// são órfãs e podem ser assumidas por quem entrar com aquele peerId.
+async function ownVoicePeerRow(roomId: string, peerId: string) {
+  const rows = await db
+    .select()
+    .from(schema.voiceParticipants)
+    .where(and(eq(schema.voiceParticipants.roomId, roomId), eq(schema.voiceParticipants.peerId, peerId)));
+  return rows[0] ?? null;
+}
+
+function assertOwnPeer(row: { userId: string | null } | null, userId: string): void {
+  if (row && row.userId !== null && row.userId !== userId) {
+    throw new Error("Este peer pertence a outro usuário.");
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Seed: the user's prototype initial data, imported verbatim, exactly once
@@ -1746,6 +1763,25 @@ const MAX_IMAGE_DATA_URL = 2_800_000; // ~2 MB de imagem em base64
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
 export function validChatImage(image: string | null | undefined): image is string {
   return typeof image === "string" && image.length <= MAX_IMAGE_DATA_URL && IMAGE_DATA_URL_RE.test(image);
+}
+
+// 1.0.7.1: chamada 1:1 em "ringing" expira após 60 s sem resposta — sem
+// isso o startCall reutilizava a chamada morta e nunca re-notificava.
+// Expirar também descarta o convite pendente da chamada.
+async function expireStaleRinging(callId: string): Promise<void> {
+  const call = (await db.select().from(schema.calls).where(eq(schema.calls.id, callId)))[0];
+  if (!call || call.status !== "ringing") return;
+  if (Date.now() - call.createdAt <= 60_000) return;
+  await db.update(schema.calls).set({ status: "ended", endedAt: Date.now() }).where(eq(schema.calls.id, callId));
+  await db
+    .update(schema.notifications)
+    .set({ status: "dismissed", readAt: Date.now() })
+    .where(
+      and(
+        eq(schema.notifications.kind, "call-invite"),
+        like(schema.notifications.payload, `%"callId":"${callId}"%`),
+      ),
+    );
 }
 
 export const Actions = {
@@ -4023,21 +4059,37 @@ export const Actions = {
             const user = await requireUser(ctx, args.token);
       await requireVoiceAccess(user.id, args.roomId);
       const now = Date.now();
+      // 1.0.7.1: o peerId pertence a quem já tem a linha — outro usuário
+      // não pode roubar a identidade do peer nem herdar seus sinais.
+      const existingRow = await ownVoicePeerRow(args.roomId, args.peerId);
+      assertOwnPeer(existingRow, user.id);
+      // Rejoin limpo: apagar os sinais antigos ANTES de inserir a
+      // presença — na ordem inversa, uma oferta enviada na janela entre
+      // o insert e o delete era apagada e o remetente achava que tinha
+      // sido entregue (o watchdog do cliente mitigava, mas a race era
+      // do servidor). Só sinais WebRTC são apagados: um sinal de
+      // controle (move/disconnect) que chegou junto com o move precisa
+      // sobreviver ao rejoin, senão o alvo nunca recebe a ordem.
+      await db
+        .delete(schema.voiceSignals)
+        .where(
+          and(
+            eq(schema.voiceSignals.roomId, args.roomId),
+            eq(schema.voiceSignals.toPeer, args.peerId),
+            inArray(schema.voiceSignals.kind, ["offer", "answer", "ice"]),
+          ),
+        );
       await db
         .insert(schema.voiceParticipants)
         .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, lastSeen: now, userId: user.id })
         .onConflictDoUpdate({
           target: [schema.voiceParticipants.roomId, schema.voiceParticipants.peerId],
-          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now, userId: user.id },
+          // Rejoin zera mudo/transmissão: a sessão anterior pode ter
+          // crashado transmitindo e a flag fantasma ficava até o
+          // primeiro heartbeat corrigir (até 4 s de selo errado).
+          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now, userId: user.id, muted: 0, sharing: 0 },
         });
-      // Rejoin limpo: sinais antigos endereçados a este peer (de uma
-      // sessão anterior — ex. se o voiceLeave falhou na saída) não podem
-      // ser reprocessados com o cursor zerado: uma oferta velha faria o
-      // peer novo responder com SDP de sessão morta e travar mudo.
-      await db
-        .delete(schema.voiceSignals)
-        .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId)));
-      return { participants: await freshParticipants(ctx, args.roomId) };
+      return { participants: await freshParticipants(ctx, args.roomId), present: true };
     },
   }),
 
@@ -4054,11 +4106,20 @@ export const Actions = {
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
       await requireVoiceAccess(user.id, args.roomId);
-      await db
-        .update(schema.voiceParticipants)
-        .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0, userId: user.id })
-        .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
-      return { participants: await freshParticipants(ctx, args.roomId) };
+      // 1.0.7.1: o heartbeat só vale para o próprio peer — sem isso
+      // qualquer membro mantinha um fantasma de outro usuário vivo (ou
+      // desligava os flags dele). Se a linha sumiu (expulso, chamada
+      // encerrada, move), o cliente recebe present:false e sai da UI da
+      // voz em vez de virar zumbi com o microfone aberto.
+      const row = await ownVoicePeerRow(args.roomId, args.peerId);
+      assertOwnPeer(row, user.id);
+      if (row) {
+        await db
+          .update(schema.voiceParticipants)
+          .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0, userId: user.id })
+          .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
+      }
+      return { participants: await freshParticipants(ctx, args.roomId), present: row !== null };
     },
   }),
 
@@ -4069,6 +4130,10 @@ export const Actions = {
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
             const user = await requireUser(ctx, args.token);
       await requireVoiceAccess(user.id, args.roomId);
+      // 1.0.7.1: só o dono do peer pode tirá-lo da voz (antes qualquer
+      // membro apagava a presença de outro com o peerId dele).
+      const row = await ownVoicePeerRow(args.roomId, args.peerId);
+      assertOwnPeer(row, user.id);
       await db
         .delete(schema.voiceParticipants)
         .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
@@ -4089,7 +4154,14 @@ export const Actions = {
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       await requireVoiceAccess(user.id, args.roomId);
-      return { participants: await freshParticipants(ctx, args.roomId) };
+      // 1.0.7.1: present diz se quem chamou tem presença fresca nesta
+      // sala (espectador não tem — e está tudo bem, ele só lista).
+      const mine = await db
+        .select()
+        .from(schema.voiceParticipants)
+        .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.userId, user.id)));
+      const present = mine.some((r) => r.lastSeen >= Date.now() - VOICE_STALE_MS);
+      return { participants: await freshParticipants(ctx, args.roomId), present };
     },
   }),
 
@@ -4107,6 +4179,18 @@ export const Actions = {
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
             const user = await requireUser(ctx, args.token);
       await requireVoiceAccess(user.id, args.roomId);
+      // 1.0.7.1: sinais de controle (move/disconnect/call-end) só podem
+      // ser inseridos pelo próprio servidor (moveVoiceUser/endCall) — o
+      // cliente confiava só no kind e qualquer membro forjava um
+      // "disconnect" com fromPeer "server" e derrubava outro da voz.
+      if (args.kind === "move" || args.kind === "disconnect" || args.kind === "call-end") {
+        throw new Error("Sinais de controle só podem ser enviados pelo servidor.");
+      }
+      // 1.0.7.1: o fromPeer tem que ser um peer do próprio chamador (ou
+      // um peer sem linha de presença, caso do espectador) — nunca o peer
+      // de outro usuário.
+      const fromRow = await ownVoicePeerRow(args.roomId, args.fromPeer);
+      assertOwnPeer(fromRow, user.id);
       await db.insert(schema.voiceSignals).values({
         roomId: args.roomId,
         fromPeer: args.fromPeer,
@@ -4130,6 +4214,11 @@ export const Actions = {
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
       await requireVoiceAccess(user.id, args.roomId);
+      // 1.0.7.1: só o dono do peer lê os sinais dele (o SDP carrega
+      // ice-ufrag/ice-pwd). Espectador não tem linha de presença — passa
+      // quando não há linha para o peerId.
+      const row = await ownVoicePeerRow(args.roomId, args.peerId);
+      assertOwnPeer(row, user.id);
       const rows = await db
         .select()
         .from(schema.voiceSignals)
@@ -4142,6 +4231,12 @@ export const Actions = {
         )
         .orderBy(asc(schema.voiceSignals.id))
         .limit(100);
+      // 1.0.7.1: o sinal entregue é apagado — a tabela não cresce sem
+      // fim e o poll não varre lixo antigo. O cursor do cliente
+      // (sinceId) já avançou para o maior id visto.
+      if (rows.length > 0) {
+        await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.id, rows.map((r) => r.id)));
+      }
       return { signals: rows.map((r) => ({ id: r.id, fromPeer: r.fromPeer, kind: r.kind, payload: r.payload })) };
     },
   }),
@@ -5693,19 +5788,69 @@ export const Actions = {
       const target = await requireTargetUser(args.targetUserId);
       if (target.id === me.id) throw new Error("Você não pode ligar para si mesmo.");
       await requireNotBlockedBy(target.id, me.id);
-      const existing = await db
-        .select()
-        .from(schema.calls)
-        .where(
-          and(
+      // 1.0.7.1: igual ao requestStream — só liga para quem compartilha
+      // um grupo comigo ou é meu amigo (antes bastava adivinhar o userId
+      // e a vítima recebia convites sem fim, que nunca expiravam).
+      const myGroups = new Set(
+        (await db.select({ groupId: schema.members.groupId }).from(schema.members).where(eq(schema.members.userId, me.id))).map(
+          (r) => r.groupId,
+        ),
+      );
+      const targetGroups = await db
+        .select({ groupId: schema.members.groupId })
+        .from(schema.members)
+        .where(eq(schema.members.userId, target.id));
+      const sharesGroup = targetGroups.some((r) => myGroups.has(r.groupId));
+      let isFriend = false;
+      if (!sharesGroup) {
+        const rows = await db
+          .select()
+          .from(schema.friendships)
+          .where(
             or(
-              and(eq(schema.calls.callerId, me.id), eq(schema.calls.calleeId, target.id)),
-              and(eq(schema.calls.callerId, target.id), eq(schema.calls.calleeId, me.id)),
+              and(
+                eq(schema.friendships.requesterId, me.id),
+                eq(schema.friendships.addresseeId, target.id),
+                eq(schema.friendships.status, "accepted"),
+              ),
+              and(
+                eq(schema.friendships.requesterId, target.id),
+                eq(schema.friendships.addresseeId, me.id),
+                eq(schema.friendships.status, "accepted"),
+              ),
             ),
-            inArray(schema.calls.status, ["ringing", "accepted"]),
-          ),
-        );
-      if (existing[0]) return { callId: existing[0].id };
+          );
+        isFriend = rows.length > 0;
+      }
+      if (!sharesGroup && !isFriend) {
+        throw new Error("Vocês precisam compartilhar um grupo ou serem amigos para ligar.");
+      }
+      let existing = (
+        await db
+          .select()
+          .from(schema.calls)
+          .where(
+            and(
+              or(
+                and(eq(schema.calls.callerId, me.id), eq(schema.calls.calleeId, target.id)),
+                and(eq(schema.calls.callerId, target.id), eq(schema.calls.calleeId, me.id)),
+              ),
+              inArray(schema.calls.status, ["ringing", "accepted"]),
+            ),
+          )
+      )[0];
+      // 1.0.7.1: um ringing morto (> 60 s) expira antes de reutilizar —
+      // senão o segundo telefonema devolvia a mesma chamada esquecida e
+      // o outro lado nunca recebia um novo convite.
+      if (existing && existing.status === "ringing") {
+        await expireStaleRinging(existing.id);
+        existing = (
+          await db.select().from(schema.calls).where(eq(schema.calls.id, existing.id))
+        )[0];
+      }
+      if (existing && (existing.status === "ringing" || existing.status === "accepted")) {
+        return { callId: existing.id };
+      }
       const callId = `call-${Date.now()}-${randomHex(4)}`;
       await db.insert(schema.calls).values({
         id: callId,
@@ -5733,7 +5878,10 @@ export const Actions = {
       const call = (await db.select().from(schema.calls).where(eq(schema.calls.id, args.callId)))[0];
       if (!call) throw new Error("Chamada não encontrada.");
       if (call.calleeId !== me.id) throw new Error("Só quem recebeu a chamada pode respondê-la.");
-      if (call.status !== "ringing") throw new Error("A chamada já foi respondida ou encerrada.");
+      // 1.0.7.1: ringing expira após 60 s sem resposta.
+      await expireStaleRinging(call.id);
+      const fresh = (await db.select().from(schema.calls).where(eq(schema.calls.id, args.callId)))[0];
+      if (!fresh || fresh.status !== "ringing") throw new Error("A chamada expirou ou já foi respondida.");
       const status: "accepted" | "declined" = args.accept ? "accepted" : "declined";
       await db
         .update(schema.calls)
@@ -5765,17 +5913,23 @@ export const Actions = {
       const peers = await db.select().from(schema.voiceParticipants).where(eq(schema.voiceParticipants.roomId, roomId));
       const myPeer = peers.find((p) => p.userId === me.id);
       const otherPeer = peers.find((p) => p.userId === otherId);
+      await db.delete(schema.voiceParticipants).where(eq(schema.voiceParticipants.roomId, roomId));
+      // 1.0.7.1: os sinais antigos da sala da chamada não têm mais
+      // leitor — sem isto viravam órfãos para sempre (o poll nunca os
+      // apaga). A limpeza vem ANTES do insert do call-end: apagar
+      // depois apagaria o próprio sinal de fim e o outro lado nunca
+      // saberia que a chamada acabou.
+      await db.delete(schema.voiceSignals).where(eq(schema.voiceSignals.roomId, roomId));
       if (myPeer && otherPeer) {
         await db.insert(schema.voiceSignals).values({
           roomId,
-          fromPeer: myPeer.peerId,
+          fromPeer: "server",
           toPeer: otherPeer.peerId,
           kind: "call-end",
           payload: "{}",
           createdAt: Date.now(),
         });
       }
-      await db.delete(schema.voiceParticipants).where(eq(schema.voiceParticipants.roomId, roomId));
       return { ok: true as const };
     },
   }),
@@ -5819,6 +5973,27 @@ export const Actions = {
         payload: args.toRoomId === null ? "{}" : JSON.stringify({ toRoomId: args.toRoomId }),
         createdAt: Date.now(),
       });
+      // 1.0.7.1: o move/disconnect passa a ter efeito no servidor — a
+      // execução não depende mais só do cliente do alvo obedecer o
+      // sinal (cliente modificado ou offline ignorava e o alvo ficava
+      // listado na sala antiga para sempre). Desconectar apaga a
+      // presença; mover troca a sala da linha (a transmissão não viaja
+      // junto — sharing zera e o alvo pode transmitir de novo).
+      await db
+        .delete(schema.voiceParticipants)
+        .where(and(eq(schema.voiceParticipants.roomId, current.roomId), eq(schema.voiceParticipants.peerId, current.peerId)));
+      if (args.toRoomId !== null) {
+        await db.insert(schema.voiceParticipants).values({
+          roomId: args.toRoomId,
+          peerId: current.peerId,
+          displayName: current.displayName,
+          pawn: current.pawn,
+          muted: current.muted,
+          sharing: 0,
+          lastSeen: Date.now(),
+          userId: current.userId,
+        });
+      }
       return { ok: true as const };
     },
   }),

@@ -30,6 +30,9 @@ export async function mintLiveKitToken(opts: {
   identity: string;
   displayName: string;
   voiceRoomId: string;
+  // 1.0.7.1: só quem está na voz com aquele peerId publica tela; o
+  // espectador recebe um token só de assinatura (canPublish: false).
+  canPublish: boolean;
 }): Promise<string> {
   if (!isLiveKitConfigured()) {
     throw new Error(
@@ -44,7 +47,7 @@ export async function mintLiveKitToken(opts: {
   at.addGrant({
     room: liveKitRoomName(opts.voiceRoomId),
     roomJoin: true,
-    canPublish: true,
+    canPublish: opts.canPublish,
     canSubscribe: true,
     canPublishData: false,
   });

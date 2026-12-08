@@ -47,7 +47,7 @@ import {
   handleGatewayOpen,
 } from "./dev-gateway";
 import { randomHex } from "./dev-platform";
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, lt } from "drizzle-orm";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
@@ -371,6 +371,7 @@ const server = Bun.serve<{ connId: string }>({
         token?: unknown;
         roomId?: unknown;
         peerId?: unknown;
+        publish?: unknown;
       };
       if (typeof token !== "string" || !token || typeof roomId !== "string" || !roomId) {
         return json({ error: "token e roomId são obrigatórios." }, 400);
@@ -378,6 +379,11 @@ const server = Bun.serve<{ connId: string }>({
       if (typeof peerId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(peerId)) {
         return json({ error: "peerId inválido." }, 400);
       }
+      // 1.0.7.1: publicar tela exige presença fresca na voz com aquele
+      // peerId (o peerId é a identidade no SFU — sem o vínculo, qualquer
+      // membro publicava uma tela se passando por outro). Espectador
+      // recebe token só de assinatura.
+      const wantsPublish = (body as { publish?: unknown } | null)?.publish === true;
       try {
         const rows = await db
           .select()
@@ -399,10 +405,27 @@ const server = Bun.serve<{ connId: string }>({
           .from(schema.members)
           .where(and(eq(schema.members.groupId, voiceRoom.groupId), eq(schema.members.userId, user.id)));
         if (!memberRows[0]) return json({ error: "Você não é membro deste grupo." }, 403);
+        if (wantsPublish) {
+          const peerRows = await db
+            .select()
+            .from(schema.voiceParticipants)
+            .where(
+              and(
+                eq(schema.voiceParticipants.roomId, roomId),
+                eq(schema.voiceParticipants.peerId, peerId),
+                eq(schema.voiceParticipants.userId, user.id),
+                gt(schema.voiceParticipants.lastSeen, Date.now() - 25_000),
+              ),
+            );
+          if (!peerRows[0]) {
+            return json({ error: "Entre na voz com este peer para transmitir tela." }, 403);
+          }
+        }
         const jwt = await mintLiveKitToken({
           identity: peerId,
           displayName: user.displayName,
           voiceRoomId: roomId,
+          canPublish: wantsPublish,
         });
         return json({ url: LIVEKIT_URL, token: jwt, room: liveKitRoomName(roomId), identity: peerId });
       } catch (err) {
@@ -460,6 +483,22 @@ const server = Bun.serve<{ connId: string }>({
 
 console.log(`[finfo] FinFo standalone no ar: http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
 console.log(`[finfo] Powers no catálogo: ${POWERS_CATALOG.length} | Google OAuth configurado: ${isGoogleConfigured() ? "sim" : "NÃO (ver README)"} | LiveKit (Go Live SFU): ${isLiveKitConfigured() ? `sim (${LIVEKIT_URL})` : "não — tela via P2P"}`);
+
+// 1.0.7.1 — faxina periódica da voz (o servidor não tinha nenhum job de
+// limpeza): sinais de voz órfãos (nunca lidos) somem após 10 min e
+// presenças fantasmas (crash/aba fechada sem leave) após 60 s sem
+// heartbeat. A exibição já filtra por 25 s; isto limpa o banco.
+setInterval(() => {
+  void (async () => {
+    try {
+      const now = Date.now();
+      await db.delete(schema.voiceSignals).where(lt(schema.voiceSignals.createdAt, now - 10 * 60_000));
+      await db.delete(schema.voiceParticipants).where(lt(schema.voiceParticipants.lastSeen, now - 60_000));
+    } catch {
+      /* próxima faxina tenta de novo */
+    }
+  })();
+}, 5 * 60_000);
 
 // Encerramento limpo (a RTCloud reinicia o processo se ele cair; o SIGTERM
 // permite fechar as conexões antes de sair).
