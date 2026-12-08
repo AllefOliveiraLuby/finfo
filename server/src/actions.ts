@@ -597,6 +597,10 @@ const stateResponse = z.object({
   // o estado está entre as 100 primeiras criadas (flag users.powers_free).
   // O cliente mostra "Liberado — primeiros 100" na loja e no perfil.
   powersFree: z.boolean(),
+  // Banners liberados para o admin do app (1.0.11): true quando a conta
+  // que pede o estado é o admin (FINFO_ADMIN_USER_ID). O cliente mostra
+  // "Liberado" na Loja de Banners e todos os 85 banners como seus.
+  bannersFree: z.boolean(),
   // LGPD: true quando a conta logada ainda não registrou data de
   // nascimento + aceite da política/termos — o cliente bloqueia a
   // entrada no app e mostra a tela de aceite (primeiro login via Google
@@ -659,6 +663,47 @@ export const BANNER_PRICE = 5000;
 const BANNER_ID_RE = /^[a-z0-9]+-[1-9][0-9]*$/;
 function validateBannerId(bannerId: string): string | null {
   return BANNER_ID_RE.test(bannerId) ? null : "Banner inválido.";
+}
+
+// Catálogo de banners no servidor (1.0.11): os 85 ids do catálogo do
+// cliente, gerados a partir das 17 franquias × 5 variantes
+// (`<slug>-<1..5>`). O servidor não guarda os GIFs, mas precisa da
+// lista para liberar todos os banners ao admin do app.
+const BANNER_FRANCHISE_SLUGS = [
+  "dragonball", "lol", "mario", "bomberman", "tibia", "cs2", "pokemon",
+  "muonline", "poe2", "mortalkombat", "gta6", "nfs", "monsterhunter",
+  "valorant", "dota2", "diablo4", "cod",
+] as const;
+export const ALL_BANNER_IDS: string[] = BANNER_FRANCHISE_SLUGS.flatMap((slug) =>
+  [1, 2, 3, 4, 5].map((v) => `${slug}-${v}`),
+);
+
+// Banners efetivos de uma conta (1.0.11): os comprados (owned_banners)
+// + todos os 85 do catálogo quando a conta é o admin do app
+// (FINFO_ADMIN_USER_ID — mesmo resolvedor do ghostView, isAppAdmin).
+// O admin nunca paga e nunca é bloqueado por COINS_PAUSED; a posse é
+// virtual — não depende de linha em owned_banners (o buyBanner grava
+// a linha quando chamado, para ficar igual à dos demais usuários).
+export async function effectiveOwnedBanners(userId: string | null | undefined): Promise<string[]> {
+  const rows = userId
+    ? await db.select().from(schema.ownedBanners).where(eq(schema.ownedBanners.userId, userId))
+    : [];
+  const ids = new Set(rows.map((r) => r.bannerId));
+  if (await isAppAdmin(userId)) for (const id of ALL_BANNER_IDS) ids.add(id);
+  return [...ids];
+}
+
+// True quando a conta possui o banner: posse registrada ou admin do app
+// (qualquer id válido do catálogo — a posse virtual vale para equipar).
+export async function userOwnsBanner(userId: string, bannerId: string): Promise<boolean> {
+  if (await isAppAdmin(userId)) return validateBannerId(bannerId) === null;
+  const row = (
+    await db
+      .select()
+      .from(schema.ownedBanners)
+      .where(and(eq(schema.ownedBanners.userId, userId), eq(schema.ownedBanners.bannerId, bannerId)))
+  )[0];
+  return !!row;
 }
 
 // Powers efetivos de uma conta: os comprados na loja (tabela global
@@ -1087,7 +1132,11 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // Banner/"sobre mim" por usuário (migração 0022): banner e about de
   // cada conta, para o perfil próprio e o banner de cada membro.
   const userBannerById = new Map(userBannerRows.map((u) => [u.id, u]));
-  const myOwnedBanners = myOwnedBannerRows.map((r) => r.bannerId);
+  // Banners do admin (1.0.11): todos os 85 do catálogo, liberados de
+  // graça — a posse é virtual (ver effectiveOwnedBanners).
+  const myOwnedBanners = viewerIsAppAdmin
+    ? [...new Set([...ALL_BANNER_IDS, ...myOwnedBannerRows.map((r) => r.bannerId)])]
+    : myOwnedBannerRows.map((r) => r.bannerId);
   const serverProfileByKey = new Map(memberProfileRows.map((p) => [`${p.groupId}:${p.userId}`, p]));
   const myNotesByTarget = new Map(
     userNoteRows.filter((n) => n.ownerId === currentUserId).map((n) => [n.targetUserId, n.note]),
@@ -1324,6 +1373,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     ownedMagics: ownedIds,
     collections,
     powersFree,
+    bannersFree: viewerIsAppAdmin,
     needsLgpdConsent: needsLgpdConsent(lgpdUser),
     lgpd: {
       policyVersion: LGPD_POLICY_VERSION,
@@ -4337,14 +4387,18 @@ export const Actions = {
   }),
 
   buyBanner: defineAction({
-    description: "Buys an animated banner from the FinFo store catalog for 5,000 Coins and records ownership for MY account (owned_banners). Does not equip it — use setProfileBanner with \"banner:<id>\" to equip. Coins are paused while COINS_PAUSED is true, like buyMagic.",
+    description: "Buys an animated banner from the FinFo store catalog for 5,000 Coins and records ownership for MY account (owned_banners). Does not equip it — use setProfileBanner with \"banner:<id>\" to equip. Coins are paused while COINS_PAUSED is true, like buyMagic — EXCEPT for the app admin (FINFO_ADMIN_USER_ID), who gets every banner free, without Coins and without the pause block.",
     request: z.object({ bannerId: z.string().min(1).max(80), token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
       const fmtErr = validateBannerId(args.bannerId);
       if (fmtErr) throw new Error(fmtErr);
-      assertCoinsAvailable();
       const me = await requireUser(ctx, args.token);
+      // Admin do app (1.0.11): todos os banners são dele de graça — sem
+      // bloqueio de COINS_PAUSED e sem débito de Coins. A posse é
+      // registrada como a dos demais usuários.
+      const isAdmin = await isAppAdmin(me.id);
+      if (!isAdmin) assertCoinsAvailable();
       const already = (
         await db
           .select()
@@ -4353,22 +4407,29 @@ export const Actions = {
             and(eq(schema.ownedBanners.userId, me.id), eq(schema.ownedBanners.bannerId, args.bannerId)),
           )
       )[0];
-      if (already) throw new Error("Você já possui este banner.");
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      if (prof.coins < BANNER_PRICE) throw new Error("Coins insuficientes!");
-      // LIMITAÇÃO HONESTA (pré-existente): o saldo de Coins é global
-      // (profile.coins — uma linha só para o app inteiro), então o
-      // débito sai desse saldo comum. A POSSE é por usuário
-      // (owned_banners), que é o que importa para equipar; saldo por
-      // conta é trabalho futuro (quando as Coins virarem pagas).
+      if (already) {
+        // Para o admin a compra é idempotente (ele já "possui" tudo
+        // virtualmente): devolver o estado em vez de erro.
+        if (isAdmin) return { state: await loadState(ctx, me.id) };
+        throw new Error("Você já possui este banner.");
+      }
       await db
         .insert(schema.ownedBanners)
         .values({ userId: me.id, bannerId: args.bannerId, boughtAt: Date.now() });
-      await db
-        .update(schema.profile)
-        .set({ coins: prof.coins - BANNER_PRICE })
-        .where(eq(schema.profile.id, 1));
+      if (!isAdmin) {
+        const prof = await getProfileRow(ctx);
+        if (!prof) throw new Error("Perfil não encontrado.");
+        if (prof.coins < BANNER_PRICE) throw new Error("Coins insuficientes!");
+        // LIMITAÇÃO HONESTA (pré-existente): o saldo de Coins é global
+        // (profile.coins — uma linha só para o app inteiro), então o
+        // débito sai desse saldo comum. A POSSE é por usuário
+        // (owned_banners), que é o que importa para equipar; saldo por
+        // conta é trabalho futuro (quando as Coins virarem pagas).
+        await db
+          .update(schema.profile)
+          .set({ coins: prof.coins - BANNER_PRICE })
+          .where(eq(schema.profile.id, 1));
+      }
       return { state: await loadState(ctx, me.id) };
     },
   }),
@@ -4534,19 +4595,12 @@ export const Actions = {
       const me = await requireUser(ctx, args.token);
       const err = validateBannerUrl(args.bannerUrl);
       if (err) throw new Error(err);
-      // Banner do catálogo só equipa com posse (owned_banners); URL
+      // Banner do catálogo só equipa com posse (owned_banners) — ou
+      // sendo o admin do app (1.0.11: todos os banners liberados); URL
       // direta / data URL continua livre (é imagem do próprio usuário).
       if (args.bannerUrl.startsWith("banner:")) {
         const bannerId = args.bannerUrl.slice("banner:".length);
-        const owned = (
-          await db
-            .select()
-            .from(schema.ownedBanners)
-            .where(
-              and(eq(schema.ownedBanners.userId, me.id), eq(schema.ownedBanners.bannerId, bannerId)),
-            )
-        )[0];
-        if (!owned) throw new Error("Você ainda não possui este banner.");
+        if (!(await userOwnsBanner(me.id, bannerId))) throw new Error("Você ainda não possui este banner.");
       }
       await db
         .update(schema.users)
