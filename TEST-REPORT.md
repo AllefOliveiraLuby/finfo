@@ -1,5 +1,24 @@
 # TEST-REPORT — FinFo standalone
 
+## Atualização 2026-12-08 11:25 — Banners liberados para o admin 1.0.11
+
+Allef pediu todos os banners animados liberados de graça para o admin. Implementado reutilizando o resolvedor do admin invisível (`isAppAdmin` / `FINFO_ADMIN_USER_ID`, em `server/src/dev-platform.ts`) — nenhum mecanismo novo de admin criado.
+
+- **Servidor (`server/src/actions.ts`)**: `ALL_BANNER_IDS` (os 85 ids, gerados das 17 franquias × 5 variantes `<slug>-<1..5>`); `effectiveOwnedBanners()` e `userOwnsBanner()` — o admin possui todos os 85 virtualmente, sem linha em `owned_banners`; `loadState` devolve os 85 em `profile.ownedBanners` para o admin e o novo campo `bannersFree: true` no estado (falso para os demais); `buyBanner` do admin funciona com `COINS_PAUSED=true`, sem debitar Coins, e é idempotente (segunda compra devolve o estado em vez de erro); `setProfileBanner` aceita equipar qualquer banner do catálogo para o admin via `userOwnsBanner` — sem precisar "comprar" antes. Usuário comum inalterado: preço 5.000 Coins, bloqueio quando `COINS_PAUSED`.
+- **Cliente (`client/src/banner-shop.tsx`, `client/src/App.tsx`)**: para o admin o cabeçalho da loja mostra "👑 Liberado — admin: todos os 85 banners são seus, de graça"; cada cartão mostra "👑 LIBERADO" / "Grátis" e o botão de compra vira "👑 Liberado — pegar grátis" (sem preço, sem passar pelo bloqueio de Coins); o botão de equipar continua "Equipar Banner" / "✓ Banner Equipado". `bannersFree` viaja em `state.bannersFree` (tipado do servidor via `api.ts`) até o `BannerShop`. Nada muda para usuários comuns.
+- **Testes (`test-api.sh`, nova §41, 10 checks)**: conta `admin` criada com o servidor sob `FINFO_ADMIN_USER_ID=admin`; `bannersFree` true + 85 banners no estado do admin, false para usuário comum; `buyBanner` do admin aceito com Coins pausados sem debitar o saldo global; idempotente; equipa `valorant-3` sem comprar; formato inválido segue rejeitado; usuário comum segue bloqueado. A §39 de admin invisível continua pulando os checks (a conta `admin` só existe a partir da §41) — comportamento pré-existente, sem relação com esta mudança.
+- **Versão**: 1.0.10 → 1.0.11 em `desktop-electron/package.json` e nas duas entradas raiz de `desktop-electron/package-lock.json` (o `1.0.11` de `@electron-internal/extract-zip` é dependência e não foi tocado).
+
+- **Typecheck**: limpo (servidor + cliente).
+- **Build**: OK — bundle novo `index-ccqxy9ck.js`.
+- **Bateria em servidor fresco + banco limpo (com `FINFO_ADMIN_USER_ID=admin`): PASS=746 FAIL=0** (736 da baseline 1.0.10 + 10 da §41). Nenhum check antigo quebrou.
+- **ZIP de deploy reconstruído** nos dois caminhos, byte-idêntico, 208 arquivos (tamanho/md5 finais no relatório de preparação — o md5 muda a cada rebuild do próprio TEST-REPORT). Conferido dentro do ZIP: `desktop-electron/package.json` e `package-lock.json` em 1.0.11, `banner-shop.tsx` com `bannersFree`, `test-api.sh` com §41, TEST-REPORT com esta entrada no topo, sem `client/dist`, `node_modules` ou `.db`.
+
+### Limites honestos
+- **Teste ao vivo com o admin ainda pendente**: confirmar no app/site, logado como `admin`, que a Loja mostra 85/85 "LIBERADO" e que equipar qualquer banner funciona; e que um usuário comum continua vendo preço 5.000 Coins / "Em breve".
+- **Saldo de Coins global (pré-existente)**: o débito do `buyBanner` continua saindo de `profile.coins` para usuários comuns quando as Coins liberarem; para o admin não há débito algum.
+- **Sem migração**: nenhuma tabela nova — a posse do admin é virtual; o `buyBanner` do admin grava a linha em `owned_banners` como a dos demais.
+
 ## Atualização 2026-12-08 10:30 — Correção de layout 1.0.10: cliente igualado à proposta FinFo Clean aprovada
 
 Allef apontou que o layout 1.0.9 no ar não estava igual à proposta. Comparação ponto a ponto (mockup × código) encontrou e corrigiu: temas Grafite (azul) e Nebula (roxo) removidos — só o tema escuro verde; acentos azuis/sky, emerald, violeta/fuchsia, âmbar e rosa funcionais trocados por verde #76B900/neutro (mantidos: âmbar semântico de avisos, rosa de mudo/erro, AO VIVO #E5484D); painéis contíguos sem gap (sidebar/membros #17191D, centro #1D2025); painel do usuário restaurado no rodapé da sidebar (avatar, nome, Online, mic/fone, engrenagem) + busca de salas; PiP agora dockado no fluxo (abaixo das mensagens, acima do compositor); fonte Manrope; compositor em caixa única #2A2E35; contagens de salas removidas; pílula de saldo na Loja; grupos de mensagens com 20px (mt-5); gradiente verde no cartão de perfil; mutação addCoins sem uso removida do cliente. Não divergências (intencionais, mantidas): Nameglow no chat (decisão Allef 2026-12-07 23:35), nomes dourados Supreme, cores de cargos nos nomes, avatar quadrado xat, camadas de powers, min-w 1180px desktop-first.

@@ -2759,6 +2759,53 @@ row=sqlite3.connect('$DB').execute('select banner_url, about from profile where 
 assert row[0] is None and row[1] is None, row
 " && ok "linha global profile intacta (banner/about NULL, §40)" || bad "linha global profile foi escrita (§40)" ""
 
+# 41. Banners liberados para o admin do app (1.0.11): o servidor sob
+# teste precisa subir com FINFO_ADMIN_USER_ID=admin (mesmo resolvedor
+# do ghostView, isAppAdmin). A conta "admin" é criada aqui; sem ela,
+# appAdminUserId devolve null e nada disto vale.
+act x registerAccount '{"displayName":"Admin FinFo","username":"admin","email":"admin@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_ADMIN=$(has "['data']['token']")
+[ -n "$TOKEN_ADMIN" ] && [ "$TOKEN_ADMIN" != "None" ] && ok "admin registrado (§41)" || bad "admin registrado (§41)" "$OUT"
+# Estado do admin: bannersFree true e os 85 banners como seus.
+act x getState "{\"token\":\"$TOKEN_ADMIN\"}"
+expect_eq "bannersFree true para o admin (§41)" "['data']['bannersFree']" "True"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+assert len(d['profile']['ownedBanners'])==85, len(d['profile']['ownedBanners'])
+" <<<"$OUT" && ok "admin tem os 85 banners no estado (§41)" || bad "85 banners do admin (§41)" "$OUT"
+# Usuário comum continua com bannersFree false.
+act x getState "{\"token\":\"$TOKEN_A40\"}"
+expect_eq "bannersFree false para usuário comum (§41)" "['data']['bannersFree']" "False"
+# buyBanner do admin com COINS_PAUSED=true: funciona, sem debitar Coins
+# (o saldo global vem de seções anteriores — compara antes/depois).
+act x getState "{\"token\":\"$TOKEN_ADMIN\"}"
+COINS_BEFORE=$(has "['data']['profile']['coins']")
+act x buyBanner "{\"bannerId\":\"dragonball-1\",\"token\":\"$TOKEN_ADMIN\"}"
+expect_eq "buyBanner do admin aceito com Coins pausados (§41)" "['data']['state']['profile']['coins']" "$COINS_BEFORE"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['state']['profile']
+assert 'dragonball-1' in d['ownedBanners'], d
+" <<<"$OUT" && ok "buyBanner do admin registra a posse (§41)" || bad "posse do buyBanner do admin (§41)" "$OUT"
+# Idempotente: comprar de novo o mesmo banner não dá erro.
+act x buyBanner "{\"bannerId\":\"dragonball-1\",\"token\":\"$TOKEN_ADMIN\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+assert 'error' not in d, d
+" <<<"$OUT" && ok "buyBanner do admin idempotente (§41)" || bad "buyBanner do admin idempotente (§41)" "$OUT"
+# Equipar banner que o admin nunca "comprou": a posse virtual vale.
+act x setProfileBanner "{\"bannerUrl\":\"banner:valorant-3\",\"token\":\"$TOKEN_ADMIN\"}"
+act x getState "{\"token\":\"$TOKEN_ADMIN\"}"
+expect_eq "admin equipa qualquer banner sem comprar (§41)" "['data']['profile']['bannerUrl']" "banner:valorant-3"
+# Formato inválido continua rejeitado até para o admin.
+act x buyBanner "{\"bannerId\":\"banner_invalido\",\"token\":\"$TOKEN_ADMIN\"}"
+expect_err "buyBanner do admin com formato inválido rejeitado (§41)" "Banner inválido"
+# Usuário comum continua bloqueado (sem vazamento do admin).
+act x buyBanner "{\"bannerId\":\"dragonball-1\",\"token\":\"$TOKEN_A40\"}"
+expect_err "buyBanner de usuário comum segue bloqueado (§41)" "Coins em breve"
+
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
