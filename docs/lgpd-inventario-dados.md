@@ -45,7 +45,7 @@ Legenda de base legal: **C** = consentimento (art. 7º, I) · **S** = execução
 | `pvMessages`: `id`, `peerId`, `fromSelf`, `text`, `image`, `authorId`, `edited`, `replyTo`, `usedPowers`, `createdAt` | Chat privado | S | Até exclusão da mensagem ou da conta | — |
 | `messageReactions`: `messageId`, `kind` (`room`/`pv`), `emoji`, `userId`, `userName`, `createdAt` | Reações com emoji | S | Com a mensagem | — |
 | `typingIndicators`: `roomId`, `userId`, `displayName`, `updatedAt` | "Digitando..." | S | ~6 s (TTL; limpeza na leitura/escrita) | — |
-| `trades`: `id`, `partnerId`, `partnerName`, `coinsOffered`, `itemLabel`, `status` (padrão `concluido`), `createdAt` | Histórico de trades | S | Com a conta (sem rotina de expurgo no código) | — |
+| `trades`: `id`, `partnerId`, `partnerName`, `coinsOffered`, `itemLabel`, `status` (padrão `concluido`), `createdAt` | Histórico de trades — REMOVIDO na 1.0.13: tabela dormente no banco, sem código que a leia ou escreva | S | Mantida (sem rotina de expurgo no código) | — |
 | `friendships`: `requesterId`, `addresseeId`, `status` (`pending`/`accepted`), `createdAt` | Amizades | S | Com a conta | — |
 | `ownedMagics`: `magicId` (PK, sem `userId`) | Powers possuídos (loja) | S | Com a conta (na prática, global — ver §6.1) | — |
 

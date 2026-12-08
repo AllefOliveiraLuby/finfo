@@ -5,7 +5,7 @@
 **Controlador:** Allef Oliveira (responsável pelo FinFo)
 **Encarregado de dados (DPO):** Allef Oliveira — allef.oliveira.silva@gmail.com
 
-> Leia com calma: esta política explica, em linguagem simples, quais dados o FinFo coleta, para que cada dado serve, com quem ele é compartilhado e o que você pode fazer com os seus dados. O FinFo é um aplicativo de comunidades privadas (estilo Discord) para desktop (Electron) e web, com salas de texto e voz, transmissão de tela (Go Live), chat privado, amizades, trade e uma Loja de Powers com Coins.
+> Leia com calma: esta política explica, em linguagem simples, quais dados o FinFo coleta, para que cada dado serve, com quem ele é compartilhado e o que você pode fazer com os seus dados. O FinFo é um aplicativo de comunidades privadas (estilo Discord) para desktop (Electron) e web, com salas de texto e voz, transmissão de tela (Go Live), chat privado, amizades e uma Loja de Powers com Coins.
 
 ## 1. Quem somos
 
@@ -34,7 +34,7 @@ Coletamos apenas o necessário para o app funcionar. Não coletamos CPF, endere�
 |---|---|
 | Foto ou GIF de avatar (`avatarUrl`) — arquivo de até 350 KB ou link de imagem | Mostrar a sua foto no app |
 | Código do nick, texto de status, efeito do peão, tema (claro/escuro) e power equipado | Personalizar como o seu nome e o seu perfil aparecem |
-| Coins e powers que você possui | Fazer a Loja de Powers e o trade funcionarem |
+| Coins e powers que você possui | Fazer a Loja de Powers funcionar |
 
 ### 2.3 Conteúdo que você cria no app
 
@@ -42,7 +42,7 @@ Coletamos apenas o necessário para o app funcionar. Não coletamos CPF, endere�
 |---|---|
 | Mensagens em salas de texto e em chats privados (texto, imagens, respostas, edições, fixações, reações com emoji, powers usados na mensagem) | Mostrar a conversa para você e para os outros membros da sala ou do chat privado |
 | Grupos que você cria ou dos quais participa, salas, tags (cargos) e membros | Fazer as comunidades funcionarem |
-| Amizades (pedidos enviados e recebidos) e trades (parceiro, item, Coins oferecidos, status) | Fazer a lista de amigos e o trade seguro funcionarem |
+| Amizades (pedidos enviados e recebidos) | Fazer a lista de amigos funcionar |
 | Participação em voz: em qual sala você está, se está mutado e se está transmitindo tela | Mostrar quem está na chamada e permitir a transmissão de tela |
 
 **Voz e tela não são gravadas.** O áudio da chamada e o vídeo da transmissão de tela passam pelo servidor de mídia (LiveKit) ou direto entre os participantes (P2P, quando o LiveKit não está configurado), apenas enquanto a chamada acontece. O FinFo não grava, não transcreve e não guarda o conteúdo das chamadas.
@@ -68,7 +68,7 @@ No seu computador ou navegador, o FinFo guarda apenas preferências locais e o t
 |---|---|---|
 | Criar a conta, deixar você entrar e manter a sessão | Nome, usuário, e-mail, senha (hash), provedor, token de sessão | Execução do serviço (art. 7º, V) — sem isso o app não funciona |
 | Mostrar o seu perfil, avatar, nick e personalização | Dados do perfil | Execução do serviço (art. 7º, V) |
-| Entregar mensagens, salas, grupos, voz, tela, amigos e trade | Conteúdo e participação descritos na seção 2.3 | Execução do serviço (art. 7º, V) |
+| Entregar mensagens, salas, grupos, voz, tela e amigos | Conteúdo e participação descritos na seção 2.3 | Execução do serviço (art. 7º, V) |
 | Login com o Google | Nome e e-mail vindos do Google | Consentimento (art. 7º, I) — você escolhe entrar com o Google na tela do Google |
 | Segurança: impedir invasão de conta, abuso e fraude; investigar incidentes | Hash de senha, sessões, registros de participação | Legítimo interesse (art. 7º, IX) e cumprimento de obrigação legal (art. 7º, II), quando aplicável |
 | Atender pedidos seus (exportar dados, excluir conta, corrigir dados) | Dados da conta | Cumprimento de obrigação legal (art. 7º, II) — direitos do titular, art. 18 |
@@ -115,7 +115,7 @@ Você tem direito a: **confirmar** se tratamos dados seus; **acessar** os seus d
 Como fazer, dentro do app:
 
 - **Corrigir seus dados:** em **Configurações → Minha Conta**, altere o nome de exibição e o avatar. Para trocar a senha, use a opção de troca de senha em Minha Conta (contas do Google não têm senha no FinFo).
-- **Acessar e exportar seus dados:** em **Configurações → Privacidade**, toque em **"Exportar meus dados"** para baixar uma cópia dos seus dados (conta, perfil, grupos, mensagens e trades).
+- **Acessar e exportar seus dados:** em **Configurações → Privacidade**, toque em **"Exportar meus dados"** para baixar uma cópia dos seus dados (conta, perfil, grupos e mensagens).
 - **Excluir sua conta:** em **Configurações → Privacidade**, toque em **"Excluir minha conta"** e confirme. A exclusão apaga a sua conta, o seu perfil, as suas sessões e as suas mensagens, e remove você dos grupos. Mensagens que você enviou em grupos de outras pessoas são apagadas junto com a conta. Essa ação não pode ser desfeita.
 - **Revogar o login com o Google:** basta parar de usá-lo e entrar com usuário e senha (crie uma senha em Minha Conta, se a sua conta for só do Google). Para que o Google pare de compartilhar dados com o FinFo, remova o acesso do FinFo na sua Conta Google (Segurança → Acesso de terceiros).
 

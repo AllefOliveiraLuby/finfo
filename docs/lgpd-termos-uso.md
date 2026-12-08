@@ -9,7 +9,7 @@
 
 ## 1. O que é o FinFo
 
-O FinFo é um aplicativo de comunidades privadas, estilo Discord: grupos por convite, salas de texto e de voz, transmissão de tela (Go Live), chat privado, lista de amigos, trade seguro e uma Loja de Powers (efeitos de nick e de chat estilo xat) com a moeda virtual Coins. O FinFo é um serviço de comunicação e diversão entre pessoas maiores de 18 anos — não é uma rede social pública: ninguém vê os seus grupos sem ser membro deles.
+O FinFo é um aplicativo de comunidades privadas, estilo Discord: grupos por convite, salas de texto e de voz, transmissão de tela (Go Live), chat privado, lista de amigos e uma Loja de Powers (efeitos de nick e de chat estilo xat) com a moeda virtual Coins. O FinFo é um serviço de comunicação e diversão entre pessoas maiores de 18 anos — não é uma rede social pública: ninguém vê os seus grupos sem ser membro deles.
 
 ## 2. Cadastro e conta
 
@@ -26,7 +26,6 @@ O FinFo é um aplicativo de comunidades privadas, estilo Discord: grupos por con
 - Criar grupos privados e convidar pessoas por link de convite (prefixo `FNF-`).
 - Participar de salas de texto e de voz, transmitir a tela (só a tela inteira ou só a janela do jogo, quando o app oferecer a opção) e conversar por chat privado com amigos.
 - Comprar e equipar Powers na Loja, personalizar o nick, o avatar (foto ou GIF) e o status.
-- Fazer trades de itens e Coins com outros usuários, dentro das regras do app.
 
 ## 4. Uso aceitável — o que é proibido
 
@@ -56,7 +55,7 @@ Quem violar estas regras pode ter mensagens apagadas, ser removido de grupos, te
 1. **Moeda virtual, sem valor em dinheiro.** Coins são uma moeda virtual do FinFo. Não têm valor monetário, não podem ser trocadas por dinheiro real, nem sacadas, nem transferidas para fora do FinFo.
 2. **Powers.** Powers são efeitos cosméticos (nick, chat, status, avatar) comprados ou liberados na Loja. As 100 primeiras contas criadas ganham todos os powers do catálogo liberados de graça, por ordem de criação da conta.
 3. **Sem reembolso.** Como Coins e Powers não são comprados com dinheiro real, não há reembolso. Se as Coins passarem a ser vendidas no futuro, as regras de compra, preço e reembolso serão publicadas antes, em atualização destes Termos.
-4. **Coins pausadas.** No momento, a compra e o gasto de Coins estão pausados: nenhum gasto com Coins pode acontecer (loja, Grupo Supremo e trade com Coins). O botão de compra fica desabilitado até o lançamento oficial das Coins.
+4. **Coins pausadas.** No momento, a compra e o gasto de Coins estão pausados: nenhum gasto com Coins pode acontecer (loja e Grupo Supremo). O botão de compra fica desabilitado até o lançamento oficial das Coins.
 5. **Perda.** Ao excluir a conta, os Coins e os Powers da conta são perdidos junto com ela. O FinFo pode remover Powers obtidos por fraude, abuso ou erro, sem compensação.
 6. **Grupo Supremo.** O selo Supremo é um recurso do grupo, com custo em Coins quando as Coins estiverem ativas, conforme as regras exibidas no app no momento da ativação.
 
