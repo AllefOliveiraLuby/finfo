@@ -77,6 +77,10 @@ export type ScreenEvents = {
   onRemoteScreen: (peerId: string, stream: MediaStream) => void;
   /** A tela remota daquele peer acabou. */
   onRemoteScreenGone: (peerId: string) => void;
+  /** A câmera de alguém começou a chegar (1.0.12). */
+  onRemoteCamera?: (peerId: string, stream: MediaStream) => void;
+  /** A câmera daquele peer acabou. */
+  onRemoteCameraGone?: (peerId: string) => void;
   /** Qualidade da conexão com o SFU (para o selo "⚡ Adaptativo"). */
   onQuality: (label: string) => void;
 };
@@ -98,6 +102,8 @@ export class ScreenShareSession {
   private room: Room | null = null;
   private roomName: string | null = null;
   private screenPublication: LocalTrackPublication | null = null;
+  private cameraPublication: LocalTrackPublication | null = null;
+  private remoteCameras = new Map<string, MediaStream>();
   private events: ScreenEvents;
   // Tela remota por participante: o MESMO MediaStream carrega vídeo +
   // áudio do sistema — o <video> do palco toca os dois juntos. O áudio
@@ -140,6 +146,15 @@ export class ScreenShareSession {
       publishDefaults: { videoCodec: pickScreenCodec() },
     });
     lk.on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
+      // Câmera (1.0.12): vídeo de câmera vai para o seu próprio stream,
+      // separado da tela — a grade da view de voz mostra um por pessoa.
+      if (track.kind === Track.Kind.Video && pub.source === Track.Source.Camera) {
+        const stream = this.remoteCameras.get(participant.identity) ?? new MediaStream();
+        stream.addTrack(track.mediaStreamTrack);
+        this.remoteCameras.set(participant.identity, stream);
+        this.events.onRemoteCamera?.(participant.identity, stream);
+        return;
+      }
       // Vídeo da tela: cria (ou reaproveita) o stream do participante e
       // pendura nele o áudio do sistema que já tiver chegado.
       if (track.kind === Track.Kind.Video && pub.source === Track.Source.ScreenShare) {
@@ -170,6 +185,11 @@ export class ScreenShareSession {
       }
     });
     lk.on(RoomEvent.TrackUnsubscribed, (track, pub, participant) => {
+      if (track.kind === Track.Kind.Video && pub.source === Track.Source.Camera) {
+        this.remoteCameras.delete(participant.identity);
+        this.events.onRemoteCameraGone?.(participant.identity);
+        return;
+      }
       if (track.kind === Track.Kind.Video && pub.source === Track.Source.ScreenShare) {
         this.remoteStreams.delete(participant.identity);
         this.pendingScreenAudio.delete(participant.identity);
@@ -191,7 +211,9 @@ export class ScreenShareSession {
       this.roomName = null;
       this.publish = false;
       this.screenPublication = null;
+      this.cameraPublication = null;
       this.remoteStreams.clear();
+      this.remoteCameras.clear();
       this.pendingScreenAudio.clear();
     });
     await lk.connect(url, token);
@@ -233,6 +255,36 @@ export class ScreenShareSession {
     return new MediaStream([track.mediaStreamTrack]);
   }
 
+  /**
+   * Liga a câmera: publica o vídeo local no SFU (mesma sala de tela,
+   * mesmo token de publicação da tela). Devolve o MediaStream local
+   * para a prévia. Sem SFU configurado, quem chama avisa — não há
+   * caminho P2P para a câmera (o ontrack P2P não distingue vídeo de
+   * câmera de vídeo de tela).
+   */
+  async startVideo(): Promise<MediaStream> {
+    if (!this.room) throw new Error("Sala LiveKit não conectada.");
+    if (!this.publish) throw new Error("Sem permissão de publicação nesta sala.");
+    const pub = await this.room.localParticipant.setCameraEnabled(true, {
+      resolution: VideoPresets.h720,
+    });
+    this.cameraPublication = pub ?? null;
+    const track = pub?.track;
+    if (!track) throw new Error("Não foi possível ligar a câmera no SFU.");
+    return new MediaStream([track.mediaStreamTrack]);
+  }
+
+  /** Desliga a câmera, mas continua na sala. */
+  async stopVideo(): Promise<void> {
+    if (!this.room) return;
+    try {
+      await this.room.localParticipant.setCameraEnabled(false);
+    } catch {
+      /* já desligada */
+    }
+    this.cameraPublication = null;
+  }
+
   /** Para de transmitir, mas continua na sala (para assistir aos outros). */
   async stopShare(): Promise<void> {
     if (!this.room) return;
@@ -252,6 +304,8 @@ export class ScreenShareSession {
     this.roomName = null;
     this.publish = false;
     this.screenPublication = null;
+    this.cameraPublication = null;
+    this.remoteCameras.clear();
     try {
       await lk.disconnect();
     } catch {
