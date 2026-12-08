@@ -26,16 +26,17 @@
 // membro fica normal (o cartão de perfil tem o próprio gradiente neutro
 // para esse caso).
 //
-// Compra: 5.000 Coins cada (= R$ 5). Enquanto COINS_PAUSED, os botões de
-// compra ficam desabilitados com "Em breve", no mesmo padrão da Loja de
-// Powers — os banners NÃO entram no grant dos 100 primeiros (só powers).
-// Exceção (1.0.11): o admin do app (FINFO_ADMIN_USER_ID, bannersFree no
-// estado) tem todos os 85 banners liberados de graça — o botão vira
-// "Liberado" e o servidor concede sem Coins e sem o bloqueio.
+// Compra: desde a 1.0.14 os 85 banners são GRÁTIS para todos os
+// usuários (liberação geral decidida pelo Allef, igual ao grant dos
+// 100 primeiros para os powers) — ninguém paga Coins e COINS_PAUSED
+// nunca bloqueia. O botão "pegar grátis" só registra a posse
+// (owned_banners) e equipa. Antes da 1.0.14 custavam 5.000 Coins cada
+// e só o admin do app (FINFO_ADMIN_USER_ID, bannersFree no estado)
+// tinha tudo liberado.
 // Equipar usa a action real do servidor (setProfileBanner, com posse
 // verificada); comprar usa buyBanner (posse por usuário em
 // owned_banners, devolvida em profile.ownedBanners no estado).
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import gifDragonballVideo2 from "./banners/dragonball-video-2.gif";
 import gifDragonballVideo from "./banners/dragonball-video.gif";
 import gifMarioVideo from "./banners/mario-video.gif";
@@ -286,13 +287,13 @@ export function bannerIdFromValue(value: string | null | undefined): string | nu
 }
 
 /** Banner animado de perfil. Sem banner não renderiza nada. Com URL, o
-    <img> toca o GIF de verdade; com id do catálogo ainda não cadastrado,
+    GIF toca só no hover (ver PausedGif); com id do catálogo ainda não cadastrado,
     mostra um gradiente (só para o efeito de hover existir). */
 export function ProfileBanner({ bannerId, className }: { bannerId: string | null | undefined; className?: string }) {
   if (!bannerId) return null;
   const url = bannerUrlFor(bannerId);
   if (url) {
-    return <img src={url} alt="" aria-hidden="true" className={className} loading="lazy" decoding="async" />;
+    return <PausedGif src={url} alt="" className={className} loading="lazy" decoding="async" />;
   }
   // Sem CSS próprio (theme.css é do trabalhador do redesign): gradiente
   // inline, só para o efeito de hover existir até a Loja cadastrar o GIF.
@@ -301,6 +302,80 @@ export function ProfileBanner({ bannerId, className }: { bannerId: string | null
       aria-hidden="true"
       className={className}
       style={{ backgroundImage: "linear-gradient(120deg, #7c3aed, #db2777, #f59e0b)", backgroundSize: "200% 100%" }}
+    />
+  );
+}
+
+// Poster do primeiro quadro de um GIF, por URL (1.0.14). O banner fica
+// PARADO por padrão e só anima no hover: GIF não pausa por CSS, então o
+// primeiro quadro é desenhado num canvas e vira a imagem estática.
+// `null` = a extração falhou (ex.: URL externa sem CORS deixa o canvas
+// "sujo") — nesse caso o GIF anima sempre, como antes, sem quebrar nada.
+const gifPosterCache = new Map<string, string | null>();
+
+/** <img> de GIF que fica parado no primeiro quadro e só anima no hover
+    (1.0.14). Enquanto o poster ainda não existe, mostra o GIF (nunca
+    fica em branco); no hover troca para o GIF, que recomeça do quadro 0.
+    Sem hover, o banner continua sempre visível — só parado. */
+export function PausedGif({
+  src,
+  className,
+  alt,
+  loading,
+  decoding,
+}: {
+  src: string;
+  className?: string;
+  alt?: string;
+  loading?: "lazy" | "eager";
+  decoding?: "async" | "sync" | "auto";
+}) {
+  const [poster, setPoster] = useState<string | null>(() => gifPosterCache.get(src) ?? null);
+  const [hover, setHover] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const extractPoster = useCallback(() => {
+    // Já tentado (com ou sem sucesso)? Não tenta de novo.
+    if (gifPosterCache.has(src)) {
+      setPoster(gifPosterCache.get(src) ?? null);
+      return;
+    }
+    const el = imgRef.current;
+    if (!el || !el.naturalWidth || !el.naturalHeight) return;
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = el.naturalWidth;
+      canvas.height = el.naturalHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("sem contexto 2d");
+      // onLoad dispara com o primeiro quadro decodificado: o poster é
+      // o quadro 0 do GIF.
+      ctx.drawImage(el, 0, 0);
+      const data = canvas.toDataURL("image/png");
+      gifPosterCache.set(src, data);
+      setPoster(data);
+    } catch {
+      // Canvas "sujo" (imagem externa sem CORS) ou outro erro: sem
+      // poster — o GIF anima sempre, como antes.
+      gifPosterCache.set(src, null);
+    }
+  }, [src]);
+  // Sem hover e sem poster, mostra o GIF; com poster pronto, o poster;
+  // no hover, o GIF (a animação recomeça do início).
+  const shown = hover || !poster ? src : poster;
+  return (
+    <img
+      ref={imgRef}
+      src={shown}
+      alt={alt ?? ""}
+      aria-hidden={alt ? undefined : true}
+      className={className}
+      loading={loading}
+      decoding={decoding}
+      onLoad={() => {
+        if (!hover) extractPoster();
+      }}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
     />
   );
 }
@@ -322,8 +397,9 @@ const BTN_GHOST =
   "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-3)] rounded-xl px-3 py-2 text-sm transition disabled:opacity-50 disabled:cursor-not-allowed";
 
 /** Botão comprar/equipar de um banner, no mesmo padrão da Loja de Powers.
-    Para o admin do app (bannersFree) o botão de compra vira "Liberado" —
-    pegar grátis, sem preço e sem passar pelo bloqueio de Coins. */
+    Desde a 1.0.14 os banners são grátis para todos (bannersFree): o
+    botão vira "Liberado" — pegar grátis, sem preço e sem passar pelo
+    bloqueio de Coins. */
 function BannerActionButton({
   banner,
   owned,
@@ -362,7 +438,7 @@ function BannerActionButton({
   if (bannersFree) {
     return (
       <button type="button" onClick={() => onBuy(banner.id)} disabled={pending} className={`${BTN_PRIMARY} w-full`}>
-        {pending ? "Liberando…" : "👑 Liberado — pegar grátis"}
+        {pending ? "Liberando…" : "🎉 Liberado — pegar grátis"}
       </button>
     );
   }
@@ -399,7 +475,7 @@ export function BannerShop({
   equippedBannerId: string | null;
   coins: number;
   coinsPaused: boolean;
-  // Admin do app (1.0.11): todos os 85 banners liberados de graça.
+  // Banners grátis para todos (1.0.14): todos os 85 liberados de graça.
   bannersFree: boolean;
   buyPending: boolean;
   equipPending: boolean;
@@ -443,7 +519,7 @@ export function BannerShop({
           </p>
           {bannersFree ? (
             <p className="text-sm mt-2">
-              <strong className="text-[#BFE97A]">👑 Liberado — admin:</strong>{" "}
+              <strong className="text-[#BFE97A]">🎉 Liberado — grátis para todos:</strong>{" "}
               <span className="text-[var(--dim)]">todos os {BANNER_COUNT} banners são seus, de graça. Equipe qualquer um.</span>
             </p>
           ) : coinsPaused ? (
@@ -545,7 +621,7 @@ export function BannerShop({
                         aria-label={`Ver prévia de ${b.name}, banner de ${b.franchise}`}
                         className="relative block w-full h-44 bg-black/40 group"
                       >
-                        <img src={b.gif} alt={`Banner animado ${b.name}, de ${b.franchise}`} loading="lazy" decoding="async" className="w-full h-full object-contain" />
+                        <PausedGif src={b.gif} alt={`Banner animado ${b.name}, de ${b.franchise}`} loading="lazy" decoding="async" className="w-full h-full object-contain" />
                         <span className="absolute top-2 left-2 text-[10px] px-2 py-0.5 rounded-full bg-black/60 text-white font-bold">▶ Vídeo</span>
                         {equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-100 font-bold">✓ Equipado</span>}
                         {owned && !equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-black/60 text-zinc-100 font-bold">Seu</span>}
@@ -562,7 +638,7 @@ export function BannerShop({
                         </div>
                         <div className="mt-auto flex items-center justify-between gap-2">
                           <span className="mono text-xs px-2.5 py-1 rounded-lg bg-white/5 border border-[var(--border)] text-amber-300 font-bold shrink-0">
-                            {owned ? (bannersFree ? "👑 LIBERADO" : "ADQUIRIDO") : `${BANNER_PRICE.toLocaleString("pt-BR")} 🪙`}
+                            {owned ? (bannersFree ? "🎉 LIBERADO" : "ADQUIRIDO") : bannersFree ? "🎉 LIBERADO" : `${BANNER_PRICE.toLocaleString("pt-BR")} 🪙`}
                           </span>
                           <span className="text-[11px] text-[var(--muted)]">{bannersFree ? "Grátis" : `≈ R$ ${BANNER_PRICE_BRL}`}</span>
                         </div>
@@ -603,7 +679,7 @@ export function BannerShop({
                 ✕
               </button>
             </div>
-            <img src={preview.gif} alt={`Banner animado ${preview.name}, de ${preview.franchise}`} className="w-full max-h-72 object-contain bg-black/40 rounded-xl" />
+            <PausedGif src={preview.gif} alt={`Banner animado ${preview.name}, de ${preview.franchise}`} className="w-full max-h-72 object-contain bg-black/40 rounded-xl" />
             {/* Mini-prévia: como o banner fica no topo do cartão de perfil, com o avatar por cima. */}
             <div className="rounded-xl overflow-hidden border border-[var(--border)]">
               <ProfileBanner bannerId={preview.id} className="block w-full h-24 object-cover" />

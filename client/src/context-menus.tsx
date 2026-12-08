@@ -258,6 +258,7 @@ export function UserContextMenu({
   onCopyId,
   roles,
   memberRoleIds,
+  myHighestRolePosition,
   canManageRoles,
   onToggleRole,
 }: {
@@ -309,12 +310,22 @@ export function UserContextMenu({
   roles: MenuRole[];
   /** Cargos que o membro já tem. */
   memberRoleIds: string[];
+  /** Posição do meu cargo mais alto (menor = mais alto); null = sem
+      linha de membro (admin do app) ou sem cargo. Hierarquia 1.0.14:
+      cargos no nível ou acima dele ficam travados. */
+  myHighestRolePosition?: number | null;
   /** Posso gerenciar cargos (manageRoles ou admin). */
   canManageRoles: boolean;
   /** Marca/desmarca um cargo no membro. */
   onToggleRole: (roleId: string) => void;
 }) {
-  const displayName = member.friendNickname ?? member.name;
+  // Nome sem o sufixo de cargo ("(Fundador)" não aparece na interface,
+  // 1.0.14 — o selo de fundador vive no cartão de perfil).
+  const stripSuffix = (n: string) => {
+    const i = n.indexOf(" (");
+    return (i >= 0 ? n.slice(0, i) : n).trim();
+  };
+  const displayName = member.friendNickname ?? stripSuffix(member.name);
   const firstName = displayName.split(" ")[0];
   const openLeft = x > window.innerWidth - 560;
   return (
@@ -368,12 +379,17 @@ export function UserContextMenu({
                   .sort((a, b) => a.position - b.position)
                   .map((r) => {
                     const has = memberRoleIds.includes(r.id);
-                    const locked = r.name === "Admin" && !isAdmin;
+                    // Travado: o cargo Admin só para o admin; e a
+                    // hierarquia (1.0.14) trava os cargos no nível ou
+                    // acima do meu cargo mais alto. O servidor reforça.
+                    const adminLocked = r.name === "Admin" && !isAdmin;
+                    const hierarchyLocked = myHighestRolePosition != null && r.position <= myHighestRolePosition;
+                    const locked = adminLocked || hierarchyLocked;
                     const label = (
                       <span className="flex items-center gap-2 min-w-0">
                         <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: r.color }} aria-hidden="true" />
                         <span className="truncate">{r.name}</span>
-                        {locked && <span className="text-[11px] text-[var(--dim)] shrink-0">· só o admin</span>}
+                        {locked && <span className="text-[11px] text-[var(--dim)] shrink-0">{adminLocked ? "· só o admin" : "· acima do seu cargo"}</span>}
                       </span>
                     );
                     return locked ? (

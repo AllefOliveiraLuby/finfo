@@ -23,6 +23,7 @@ import {
   downloadUpdate,
   getAppVersion,
   getAutoStart,
+  getMinimizeToTray,
   isDesktopApp,
   isScreenSourceId,
   listCaptureSources,
@@ -31,6 +32,7 @@ import {
   quitAndInstall,
   setAutoStart,
   setCaptureSource,
+  setMinimizeToTray,
   type CaptureSource,
   type UpdateEvent,
 } from "./desktop";
@@ -959,9 +961,12 @@ function baseMemberName(name: string): string {
 
 // Nome exibido de um membro (1.0.6): apelido de amigo (só meu) tem
 // prioridade; o name já vem com o apelido por servidor aplicado pelo
-// servidor. Mensagens mantêm o nome gravado no envio (não passam daqui).
+// servidor. O sufixo de cargo ("(Fundador)") nunca aparece (1.0.14):
+// linhas legadas ainda o trazem no banco, e o selo de fundador vive
+// no cartão de perfil. Mensagens mantêm o nome gravado no envio (não
+// passam daqui).
 function displayNameOf(m: { friendNickname?: string | null; name: string }): string {
-  return m.friendNickname ?? m.name;
+  return m.friendNickname ?? baseMemberName(m.name);
 }
 
 // Data/hora curta de um evento (startsAt em ms).
@@ -1207,6 +1212,19 @@ type PeerConn = {
   // vídeo do mesmo stream chega, o áudio é movido para a tela.
   screenStreamId: string | null;
   remoteAudioOrigins: Map<string, string>;
+  // 1.0.14: diagnóstico da conexão P2P — o par veio via relay (TURN)
+  // ou direto, e se esta conexão já falhou (o re-offer usa ICE restart).
+  viaRelay: boolean | null;
+  hadFailure: boolean;
+};
+
+// Estado da conexão P2P de um peer, exposto à UI (1.0.14): sem ele, um
+// par mudo por falha de ICE (ex.: Allef ↔ Magri) era invisível — os
+// dois se viam "na voz", mas o áudio não fluía em nenhum sentido.
+export type PeerConnState = {
+  connection: string;
+  ice: string;
+  viaRelay: boolean | null;
 };
 
 type VoiceApi = {
@@ -1217,6 +1235,9 @@ type VoiceApi = {
   deafened: boolean;
   sharing: boolean;
   speaking: Set<string>;
+  // Estado da conexão P2P por peerId (1.0.14): "connected"/"failed"/…,
+  // estado ICE e se o áudio vem via relay (TURN) ou direto.
+  peerConnStates: Record<string, PeerConnState>;
   localScreenStream: MediaStream | null;
   remoteScreen: { peerId: string; stream: MediaStream } | null;
   // Telas remotas ATIVAS (1.0.7): antes só cabia UMA (remoteScreen) — com
@@ -1648,6 +1669,52 @@ function useVoice(
   const audioHostRef = useRef<HTMLDivElement | null>(null);
   const selectedMicRef = useRef(selectedMicId);
   const joinInFlightRef = useRef(false);
+  // Estado da conexão P2P por peer (1.0.14, diagnóstico visível): a UI
+  // mostra por usuário se a conexão está conectando/conectada/falhou e
+  // se o áudio vem via relay (TURN) ou direto — um par mudo por ICE
+  // (ex.: Allef ↔ Magri) ficava invisível antes.
+  const [peerConnStates, setPeerConnStates] = useState<Record<string, PeerConnState>>({});
+  const setPeerConnState = useCallback((remoteId: string, patch: Partial<PeerConnState>) => {
+    setPeerConnStates((prev) => {
+      const cur = prev[remoteId] ?? { connection: "new", ice: "new", viaRelay: null };
+      const next = { ...cur, ...patch };
+      if (cur.connection === next.connection && cur.ice === next.ice && cur.viaRelay === next.viaRelay) return prev;
+      return { ...prev, [remoteId]: next };
+    });
+  }, []);
+  // Última tentativa de reconexão imediata por peer (1.0.14): sem o
+  // guarda, um peer que falha em loop recriaria a conexão sem parar.
+  const failRetryAtRef = useRef<Map<string, number>>(new Map());
+  // Servidores ICE da voz P2P (1.0.14): STUN sempre + TURN (relay) da VPS
+  // quando o servidor tem LiveKit. A credencial TURN é efêmera (6h) e
+  // vem do servidor — o segredo nunca chega ao cliente.
+  const iceServersRef = useRef<RTCIceServer[]>([{ urls: "stun:stun.l.google.com:19302" }]);
+  const iceExpiresAtRef = useRef(0);
+  const ensureIceServers = useCallback(async () => {
+    const nowS = Math.floor(Date.now() / 1000);
+    if (iceExpiresAtRef.current - nowS > 600) return;
+    try {
+      const res = await api.getIceServers({ token: tokenRef.current ?? "" });
+      const servers = (res.iceServers ?? []) as unknown as RTCIceServer[];
+      if (servers.length > 0) {
+        iceServersRef.current = servers;
+        iceExpiresAtRef.current = res.expiresAt ?? 0;
+      }
+    } catch {
+      /* sem TURN: segue só com STUN, como antes */
+    }
+  }, []);
+  // Espelho do syncPeers para o handler de falha do peer (1.0.14): o
+  // createPeer não pode depender do syncPeers (dependência circular) —
+  // a reconexão imediata passa por este ref.
+  const syncPeersRef = useRef<((list: Participant[]) => void) | null>(null);
+
+  // Busca os servidores ICE (com TURN) ao logar, para a primeira entrada
+  // na voz já ter o relay — o join também aguarda antes do syncPeers.
+  useEffect(() => {
+    if (!sessionToken) return;
+    void ensureIceServers();
+  }, [sessionToken, ensureIceServers]);
 
   const ensureAudioCtx = () => {
     if (!audioCtxRef.current) {
@@ -2390,14 +2457,60 @@ function useVoice(
     }
     analysersRef.current.delete(remoteId);
     removeRemoteScreen(remoteId);
+    setPeerConnStates((prev) => {
+      if (!(remoteId in prev)) return prev;
+      const next = { ...prev };
+      delete next[remoteId];
+      return next;
+    });
   }, [removeRemoteScreen]);
+
+  // Espelha o estado da conexão de um peer no estado React (1.0.14).
+  const refreshPeerConnState = useCallback((remoteId: string) => {
+    const entry = pcsRef.current.get(remoteId);
+    if (!entry) return;
+    setPeerConnState(remoteId, {
+      connection: entry.pc.connectionState,
+      ice: entry.pc.iceConnectionState,
+      viaRelay: entry.viaRelay,
+    });
+  }, [setPeerConnState]);
+
+  // Descobre se o par conectado usa o relay TURN (1.0.14): lê o par de
+  // candidatos nomeado nas stats da conexão. null = ainda sem par.
+  const refreshViaRelay = useCallback(async (remoteId: string) => {
+    const entry = pcsRef.current.get(remoteId);
+    if (!entry || entry.pc.connectionState !== "connected") return;
+    try {
+      const stats = await entry.pc.getStats();
+      let localId: string | null = null;
+      stats.forEach((r) => {
+        const pair = r as unknown as { type?: string; state?: string; nominated?: boolean; localCandidateId?: string };
+        if (pair.type === "candidate-pair" && pair.state === "succeeded" && pair.nominated) localId = pair.localCandidateId ?? null;
+      });
+      if (!localId) return;
+      const cand = stats.get(localId) as unknown as { candidateType?: string } | undefined;
+      if (cand?.candidateType) {
+        const viaRelay = cand.candidateType === "relay";
+        if (entry.viaRelay !== viaRelay) {
+          entry.viaRelay = viaRelay;
+          setPeerConnState(remoteId, { viaRelay });
+        }
+      }
+    } catch {
+      /* stats indisponíveis */
+    }
+  }, [setPeerConnState]);
 
   const createPeer = useCallback(
     (remoteId: string, opts?: { recvOnly?: boolean }): PeerConn => {
       const existing = pcsRef.current.get(remoteId);
       if (existing) return existing;
       const pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+        // 1.0.14: STUN + TURN (relay) da VPS quando o servidor tem
+        // LiveKit — sem relay, pares atrás de NATs restritivos nunca se
+        // conectam (ex.: Allef ↔ Magri). Sem TURN, só o STUN (como antes).
+        iceServers: iceServersRef.current,
       });
       const audioEl = document.createElement("audio");
       audioEl.autoplay = true;
@@ -2420,6 +2533,8 @@ function useVoice(
         iceRestartTimer: null,
         createdAt: Date.now(),
         lastOfferAt: null,
+        viaRelay: null,
+        hadFailure: false,
         peerName: "",
         micAttached: false,
         screenAttached: false,
@@ -2436,9 +2551,32 @@ function useVoice(
       // não voltar sozinho, fecha também — o syncPeers (heartbeat) recria
       // a conexão e o áudio volta sem precisar sair e entrar na sala.
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        refreshPeerConnState(remoteId);
+        if (pc.connectionState === "connected") {
+          if (entry.iceRestartTimer) {
+            window.clearTimeout(entry.iceRestartTimer);
+            entry.iceRestartTimer = null;
+          }
+          void refreshViaRelay(remoteId);
+        } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+          entry.hadFailure = true;
+          // Reconexão imediata (1.0.14): não espera o próximo heartbeat
+          // (até 4 s) — o syncPeers recria o peer do zero (nova coleta
+          // ICE, com relay) e re-oferece. Limitada a 1 tentativa a cada
+          // 10 s por peer; o watchdog do heartbeat continua como
+          // retaguarda. Sem isto, um par que falha no ICE (ex.: Allef ↔
+          // Magri) só voltava no próximo ciclo — e sem TURN, nunca.
+          const now = Date.now();
+          const lastRetry = failRetryAtRef.current.get(remoteId) ?? 0;
+          if (now - lastRetry > 10000) {
+            failRetryAtRef.current.set(remoteId, now);
+            window.setTimeout(() => {
+              if (roomRef.current && syncPeersRef.current) syncPeersRef.current(participantsRef.current);
+            }, 500);
+          }
           if (pcsRef.current.get(remoteId) === entry) closePeer(remoteId);
         } else if (pc.connectionState === "disconnected") {
+          entry.hadFailure = true;
           if (entry.iceRestartTimer) window.clearTimeout(entry.iceRestartTimer);
           entry.iceRestartTimer = window.setTimeout(() => {
             entry.iceRestartTimer = null;
@@ -2446,12 +2584,13 @@ function useVoice(
               closePeer(remoteId);
             }
           }, 5000);
-        } else if (pc.connectionState === "connected") {
-          if (entry.iceRestartTimer) {
-            window.clearTimeout(entry.iceRestartTimer);
-            entry.iceRestartTimer = null;
-          }
         }
+      };
+
+      // Estado ICE para o diagnóstico (1.0.14): "checking" prolongado ou
+      // "failed" aqui é o sintoma visível do par que não conecta.
+      pc.oniceconnectionstatechange = () => {
+        refreshPeerConnState(remoteId);
       };
 
       // A mídia NÃO é anexada aqui: ver attachMedia (1.0.7.1).
@@ -2569,7 +2708,7 @@ function useVoice(
       };
       return entry;
     },
-    [addRemoteScreen, applyOutputSink, applyPeerVolume, attachAnalyser, peerId, playRemote, removeRemoteScreen],
+    [addRemoteScreen, applyOutputSink, applyPeerVolume, attachAnalyser, closePeer, peerId, playRemote, refreshPeerConnState, refreshViaRelay, removeRemoteScreen],
   );
 
   // 1.0.7.1 — anexa microfone/tela a uma conexão EXISTENTE, só para peers
@@ -2801,6 +2940,12 @@ function useVoice(
     [applyPeerVolume, attachMedia, closePeer, createPeer, peerId],
   );
 
+  // Espelho do syncPeers (ver createPeer): a reconexão imediata após
+  // falha usa este ref para não criar dependência circular.
+  useEffect(() => {
+    syncPeersRef.current = syncPeers;
+  }, [syncPeers]);
+
   // Re-oferece para um peer cuja negociação travou (1.0.7): usado pelo
   // watchdog do heartbeat. Só quando o sinal está "stable" (nada em
   // voo) e a conexão nunca conectou — recriar oferta com sinalização
@@ -2816,7 +2961,16 @@ function useVoice(
       try {
         entry.makingOffer = true;
         entry.lastOfferAt = Date.now();
-        await pc.setLocalDescription();
+        // 1.0.14: peer que já falhou re-oferece com ICE restart — força
+        // nova coleta de candidatos (inclui o relay TURN) em vez de
+        // reutilizar os candidatos que falharam.
+        if (entry.hadFailure) {
+          const offer = await pc.createOffer({ iceRestart: true });
+          await pc.setLocalDescription(offer);
+          entry.hadFailure = false;
+        } else {
+          await pc.setLocalDescription();
+        }
         if (pc.localDescription) {
           await api.signalSend({
             roomId: sig,
@@ -3207,7 +3361,11 @@ function useVoice(
       // 1) Microphone FIRST, straight from the click: the old flow awaited a
       // server round-trip (voiceLeave) before getUserMedia when switching
       // rooms, which can outlast the click's user activation and make the
-      // browser silently refuse the permission request.
+      // browser silently refuse the permission request. Em paralelo, busca
+      // os servidores ICE (STUN + TURN) — sem aguardar aqui, para não
+      // atrasar o gesto; o join aguarda antes do syncPeers, quando os
+      // peers são criados.
+      const icePromise = ensureIceServers();
       let stream = localStreamRef.current;
       const micLive = stream?.getAudioTracks().some((t) => t.readyState === "live") ?? false;
       if (!stream || !micLive) {
@@ -3231,8 +3389,12 @@ function useVoice(
         ensureAudioCtx();
       }
       // 2) Only then leave the previous room — keeping the mic stream alive.
+      // 1.0.14: sem await — o teardown já limpou o estado local na parte
+      // síncrona (fecha os peers, zera a sala) e só o POST voiceLeave da
+      // sala antiga ficaria pendente; esperar por ele atrasava a entrada
+      // na sala nova sem motivo (salas diferentes, sem dependência).
       if (roomRef.current && roomRef.current !== roomId) {
-        await teardownRoom(false);
+        void teardownRoom(false);
       }
       // Rejoin com uma conexão de espectador reaproveitada (sair da voz
       // com a tela de outro no ar mantém a conexão com quem transmite):
@@ -3258,6 +3420,9 @@ function useVoice(
           /* o poll normal do heartbeat cobre */
         }
         handleParticipantChange(res.participants);
+        // 1.0.14: os peers são criados com os ICE servers (STUN + TURN)
+        // — aguarda a busca antes do syncPeers.
+        await icePromise;
         syncPeers(res.participants);
         maybeJoinLkWatch(res.participants);
         refreshEffectiveRemoteScreen();
@@ -3279,7 +3444,7 @@ function useVoice(
       }
       joinInFlightRef.current = false;
     },
-    [acquireMic, attachAnalyser, closePeer, handleParticipantChange, maybeJoinLkWatch, notify, peerId, refreshEffectiveRemoteScreen, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
+    [acquireMic, attachAnalyser, closePeer, ensureIceServers, handleParticipantChange, maybeJoinLkWatch, notify, peerId, refreshEffectiveRemoteScreen, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
   );
 
   // Sinais "move"/"disconnect" (1.0.6): o handleSignal fala com join/leave
@@ -3393,6 +3558,10 @@ function useVoice(
     const sp = window.setInterval(async () => {
       if (roomRef.current !== roomId) return;
       try {
+        // 1.0.14: poll de 600 ms (era 1200 ms) — a troca de oferta/
+        // resposta/ICE passa por aqui nos dois sentidos, então cada
+        // 600 ms a menos por perna corta ~1,2 s da entrada na voz e da
+        // troca de sala. O poll é um POST pequeno; o custo é aceitável.
         const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current, token: tokenRef.current ?? "" });
         for (const sig of res.signals) {
           lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
@@ -3401,7 +3570,7 @@ function useVoice(
       } catch {
         /* next poll retries */
       }
-    }, 1200);
+    }, 600);
     const speak = window.setInterval(() => {
       const next = new Set<string>();
       const data = new Uint8Array(32);
@@ -3974,6 +4143,7 @@ function useVoice(
     deafened,
     sharing,
     speaking,
+    peerConnStates,
     localScreenStream,
     remoteScreen,
     remoteScreens,
@@ -4243,10 +4413,10 @@ function FriendsCenter({
 // ---------------------------------------------------------------------------
 // App (desktop-first)
 // ---------------------------------------------------------------------------
-function Modal({ title, onClose, children, wide }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean }) {
+function Modal({ title, onClose, children, wide, xwide }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean; xwide?: boolean }) {
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true">
-      <div className={`bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full ${wide ? "max-w-2xl" : "max-w-md"} p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl`}>
+      <div className={`bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full ${xwide ? "max-w-4xl" : wide ? "max-w-2xl" : "max-w-md"} p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl`}>
         <div className="flex items-center justify-between gap-3">
           <h3 className="font-bold text-base text-[var(--text)]">{title}</h3>
           <button type="button" onClick={onClose} aria-label="Fechar" className="text-[var(--dim)] hover:text-white text-lg px-2">
@@ -4802,6 +4972,27 @@ function DeveloperPortal({
   );
 }
 
+// Diagnóstico da conexão P2P por usuário (1.0.14): texto e cor do ponto
+// que aparece na lista de voz e na grade de participantes. Sem isto, um
+// par mudo por falha de ICE (ex.: Allef ↔ Magri) era invisível.
+function peerConnLabel(st: PeerConnState): string {
+  if (st.connection === "connected") {
+    if (st.viaRelay === true) return "Conectado via relay (TURN) — o áudio passa pelo servidor da VPS";
+    if (st.viaRelay === false) return "Conectado direto (P2P)";
+    return "Conectado";
+  }
+  if (st.connection === "failed") return "Conexão falhou — tentando reconectar (se persistir, o relay TURN não resolveu o NAT)";
+  if (st.connection === "disconnected") return "Conexão caiu — tentando reconectar";
+  if (st.connection === "connecting" || st.ice === "checking") return "Conectando…";
+  return `Conexão: ${st.connection}`;
+}
+
+function peerConnDotClass(st: PeerConnState): string {
+  if (st.connection === "connected") return "bg-emerald-400";
+  if (st.connection === "failed" || st.connection === "disconnected") return "bg-rose-400";
+  return "bg-amber-400";
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const [toasts, setToasts] = useState<{ id: number; msg: string }[]>([]);
@@ -4982,6 +5173,35 @@ export function App() {
     };
   }, [handleAuthed]);
 
+  // Convite por deep link no desktop (Electron): com o app já aberto, o
+  // main entrega finfo://invite/<code> pelo evento (sem recarregar a
+  // página — recarregar derrubaria uma chamada de voz ativa). O código
+  // vira o pendingInvite normal: a tela do convite abre e o fluxo de
+  // entrada (ou login) continua igual ao do link web. O preload guarda
+  // o convite até este listener existir, então nada se perde se o evento
+  // chegar antes da montagem.
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let unsubscribe: (() => void) | undefined;
+    try {
+      unsubscribe = window.finfo?.onDeepLink?.((payload) => {
+        const code = (payload.code ?? "").trim().toUpperCase();
+        if (!code) return;
+        setInviteLoginRequested(false);
+        setPendingInvite(code);
+      });
+    } catch {
+      /* ponte do desktop indisponível: o link web continua funcionando */
+    }
+    return () => {
+      try {
+        unsubscribe?.();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, []);
+
   const logoutMut = useMutation({
     mutationFn: async () => {
       if (sessionToken) await api.logout({ token: sessionToken });
@@ -5130,6 +5350,37 @@ export function App() {
     },
     [notify],
   );
+  // Fechar minimiza para a bandeja (1.0.14, só no .exe): mesmo padrão do
+  // auto-start — o valor é lido do main TODA vez que as configurações
+  // abrem; padrão ligado.
+  const [minimizeToTray, setMinimizeToTrayState] = useState<boolean | null>(null);
+  const [minimizeToTraySaving, setMinimizeToTraySaving] = useState(false);
+  useEffect(() => {
+    if (!settingsOpen || !isDesktopApp()) return;
+    let cancelled = false;
+    void getMinimizeToTray().then((res) => {
+      if (!cancelled) setMinimizeToTrayState(res.ok ? res.enabled : null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsOpen]);
+  const handleToggleMinimizeToTray = useCallback(
+    async (next: boolean) => {
+      setMinimizeToTraySaving(true);
+      const res = await setMinimizeToTray(next);
+      setMinimizeToTraySaving(false);
+      if (res.ok) {
+        setMinimizeToTrayState(res.enabled);
+      } else {
+        notify("Não foi possível mudar essa configuração. Tente de novo.");
+        void getMinimizeToTray().then((r) => {
+          if (r.ok) setMinimizeToTrayState(r.enabled);
+        });
+      }
+    },
+    [notify],
+  );
   const [devOpen, setDevOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   // (o menu de temas do cabeçalho foi movido para Configurações → Aparência)
@@ -5230,6 +5481,9 @@ export function App() {
   const [serverNickEditor, setServerNickEditor] = useState<{ member: Member; groupId: string } | null>(null);
   const [confirmUnfriend, setConfirmUnfriend] = useState<Member | null>(null);
   const [serverSettingsGroup, setServerSettingsGroup] = useState<Group | null>(null);
+  // Aba ativa das Config. do servidor (estilo Discord, 1.0.14): a sidebar
+  // troca a seção; sempre recomeça em "Visão geral" ao abrir o modal.
+  const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab>("overview");
   const [serverProfileGroup, setServerProfileGroup] = useState<Group | null>(null);
   const [eventModalGroup, setEventModalGroup] = useState<Group | null>(null);
   const [reportGroup, setReportGroup] = useState<Group | null>(null);
@@ -5347,6 +5601,9 @@ export function App() {
     try { const v = localStorage.getItem("finfo_voice_rooms_open"); return v === null ? true : v === "1"; } catch { return true; }
   });
   useEffect(() => { try { localStorage.setItem("finfo_voice_rooms_open", voiceRoomsOpen ? "1" : "0"); } catch { /* ignore */ } }, [voiceRoomsOpen]);
+  // Canal de voz selecionado (1.0.14): 1 clique seleciona, duplo clique
+  // (ou Enter) entra/troca de sala — o Allef pediu 2 cliques para trocar.
+  const [selectedVoiceRoomId, setSelectedVoiceRoomId] = useState<string | null>(null);
   const [friendsDmOpen, setFriendsDmOpen] = useState(() => {
     try { const v = localStorage.getItem("finfo_friends_dm_open"); return v === null ? true : v === "1"; } catch { return true; }
   });
@@ -5427,6 +5684,11 @@ export function App() {
   }, [notify]);
 
   const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify, sessionToken, handleCallEndSignal);
+  // Seleção do canal de voz segue a sala real (1.0.14): entrar por outro
+  // caminho (barra de voz, etc.) também marca o canal como selecionado.
+  useEffect(() => {
+    if (voice.voiceRoomId) setSelectedVoiceRoomId(voice.voiceRoomId);
+  }, [voice.voiceRoomId]);
   useEffect(() => {
     voiceRef.current = voice;
   });
@@ -6484,15 +6746,16 @@ export function App() {
         return next;
       });
       equipBannerMut.mutate(bannerId);
-      notify(state?.bannersFree ? "🖼️ Banner liberado e equipado! Ele já aparece no topo do seu perfil." : "🖼️ Banner comprado e equipado! Ele já aparece no topo do seu perfil.");
+      // 1.0.14: banners grátis para todos — sempre "liberado".
+      notify("🖼️ Banner liberado e equipado! Ele já aparece no topo do seu perfil.");
     },
     onError: onErr,
   });
 
   // Equipar usa a action REAL do servidor (setProfileBanner): grava
-  // "banner:<id>" em users.bannerUrl. O servidor verifica a posse — só
-  // equipa banner do catálogo que a conta possui (owned_banners); URL
-  // direta / data URL continua livre.
+  // "banner:<id>" em users.bannerUrl. Desde a 1.0.14 todos os banners
+  // do catálogo são de todos (posse virtual); URL direta / data URL
+  // continua livre.
   const equipBannerMut = useMutation({
     mutationFn: (bannerId: string) => api.setProfileBanner({ bannerUrl: `banner:${bannerId}`, token: sessionToken ?? undefined }),
     onSuccess: (res, bannerId) => {
@@ -6533,15 +6796,6 @@ export function App() {
     onSuccess: (res) => {
       applyState(res.state);
       notify("✏️ \"Sobre mim\" salvo! Ele já aparece no seu perfil.");
-    },
-    onError: onErr,
-  });
-
-  const lifetimeMut = useMutation({
-    mutationFn: () => api.toggleLifetime({}),
-    onSuccess: (res) => {
-      void queryClient.invalidateQueries({ queryKey: ["state"] });
-      notify(res.lifetimeActive ? "♾️ Status Vitalício ATIVO!" : "Status Vitalício desativado.");
     },
     onError: onErr,
   });
@@ -6758,13 +7012,15 @@ export function App() {
   }, [state?.isAppAdmin]);
   // Gerenciar cargos (1.0.13, item 7): admin do app ou do grupo passa
   // sempre; senão, precisa da permissão manageRoles em algum cargo meu.
-  // O servidor reforça (requirePermission + requireAdminForTag).
+  // 1.0.14: a permissão Administrador também concede gerenciar cargos
+  // (ela concede todas). O servidor reforça (requirePermission +
+  // requireAdminForTag).
   const canManageRolesOf = useCallback((g: Group | undefined): boolean => {
     if (!g) return Boolean(state?.isAppAdmin);
     if (state?.isAppAdmin || g.isAdmin) return true;
     const me = g.members.find((m) => m.isSelf);
     if (!me) return false;
-    return g.roles.some((r) => me.roleIds.includes(r.id) && r.permissions["manageRoles"] === true);
+    return g.roles.some((r) => me.roleIds.includes(r.id) && (r.permissions["manageRoles"] === true || r.permissions["administrator"] === true));
   }, [state?.isAppAdmin]);
   const groupHasUnread = useCallback((g: Group): boolean => g.rooms.some((r) => r.unread && !r.muted), []);
   const isGroupMuted = useCallback((g: Group): boolean => {
@@ -6866,6 +7122,7 @@ export function App() {
   }, []);
   const openServerSettings = useCallback((g: Group) => {
     setServerSettingsGroup(g);
+    setServerSettingsTab("overview");
     setServerSettingsName(g.name);
     setServerSettingsIcon(g.icon);
     setServerSettingsIconUrl(isImageIcon(g.icon) ? g.icon : "");
@@ -6881,8 +7138,8 @@ export function App() {
       setServerSettingsIconError("Escolha um arquivo de imagem (foto ou GIF).");
       return;
     }
-    if (file.size > 350 * 1024) {
-      setServerSettingsIconError("Imagem muito grande: use uma foto ou GIF de até 350 KB.");
+    if (file.size > 5 * 1024 * 1024) {
+      setServerSettingsIconError("Imagem muito grande: use uma foto ou GIF de até 5 MB.");
       return;
     }
     try {
@@ -7190,11 +7447,15 @@ export function App() {
                 <p className="text-xs text-[var(--dim)]">
                   {invited.memberCount} {invited.memberCount === 1 ? "membro" : "membros"}
                 </p>
-                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--dim)] pt-1">Como você quer entrar?</p>
-                <a href={`finfo://invite/${pendingInvite}`} className={`${btnPrimary} w-full block text-center`}>
-                  📲 Abrir no aplicativo FinFo
-                </a>
-                <p className="text-[11px] text-[var(--dim)]">Abre o app instalado no seu computador. Se nada abrir, faça login no navegador abaixo.</p>
+                {!isDesktopApp() && (
+                  <>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[var(--dim)] pt-1">Como você quer entrar?</p>
+                    <a href={`finfo://invite/${pendingInvite}`} className={`${btnPrimary} w-full block text-center`}>
+                      📲 Abrir no aplicativo FinFo
+                    </a>
+                    <p className="text-[11px] text-[var(--dim)]">Abre o app instalado no seu computador. Se nada abrir, faça login no navegador abaixo.</p>
+                  </>
+                )}
                 <button type="button" onClick={() => setInviteLoginRequested(true)} className={`${btnPrimary} w-full`}>
                   Fazer login para entrar
                 </button>
@@ -7296,11 +7557,15 @@ export function App() {
               <p className="text-xs text-[var(--dim)]">
                 {invited.memberCount} {invited.memberCount === 1 ? "membro" : "membros"}
               </p>
-              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--dim)] pt-1">Como você quer entrar?</p>
-              <a href={`finfo://invite/${pendingInvite}`} className={`${btnPrimary} w-full block text-center`}>
-                📲 Abrir no aplicativo FinFo
-              </a>
-              <p className="text-[11px] text-[var(--dim)]">Abre o app instalado no seu computador. Se nada abrir, continue no navegador abaixo.</p>
+              {!isDesktopApp() && (
+                <>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-[var(--dim)] pt-1">Como você quer entrar?</p>
+                  <a href={`finfo://invite/${pendingInvite}`} className={`${btnPrimary} w-full block text-center`}>
+                    📲 Abrir no aplicativo FinFo
+                  </a>
+                  <p className="text-[11px] text-[var(--dim)]">Abre o app instalado no seu computador. Se nada abrir, continue no navegador abaixo.</p>
+                </>
+              )}
               {alreadyMember ? (
                 <button type="button" onClick={openPendingInviteGroup} className={`${btnPrimary} w-full`}>
                   Abrir grupo
@@ -8558,14 +8823,29 @@ export function App() {
                         type="button"
                         disabled={!rAllowed}
                         onClick={() => {
+                          // 1.0.14: 1 clique só SELECIONA o canal (o Allef
+                          // pediu duplo clique para entrar/trocar de sala
+                          // — 1 clique entrava na hora). Duplo clique
+                          // (ou Enter) entra/troca.
+                          setSelectedVoiceRoomId(r.id);
+                        }}
+                        onDoubleClick={() => {
+                          setSelectedVoiceRoomId(r.id);
                           if (!isCurrentVoice) void voice.join(r.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !isCurrentVoice) {
+                            e.preventDefault();
+                            setSelectedVoiceRoomId(r.id);
+                            void voice.join(r.id);
+                          }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
                         }}
-                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
-                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""}`}
+                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Clique para selecionar • Duplo clique (ou Enter) para entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
+                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-[var(--border)] text-white font-semibold" : selectedVoiceRoomId === r.id ? "bg-white/5 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""}`}
                       >
                         <span>{r.restricted && !rAllowed ? "🔒" : "🔊"}</span>
                         <span className="truncate flex-1">{r.name}</span>
@@ -8582,6 +8862,7 @@ export function App() {
                             const speakingNow = isCurrentVoice && voice.speaking.has(p.peerId) && !p.muted;
                             const occMember = memberForParticipant(p);
                             const occName = occMember ? displayNameOf(occMember).split(" ")[0] : p.displayName.split(" ")[0];
+                            const connState = isCurrentVoice ? voice.peerConnStates[p.peerId] : undefined;
                             return (
                               <div
                                 key={p.peerId}
@@ -8592,6 +8873,15 @@ export function App() {
                                 }}
                               >
                                 <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
+                                {/* Ponto de conexão P2P (1.0.14): verde =
+                                    conectado, âmbar = conectando, vermelho =
+                                    falhou — o par mudo por ICE fica visível. */}
+                                {connState && (
+                                  <span
+                                    title={peerConnLabel(connState)}
+                                    className={`w-2 h-2 rounded-full shrink-0 ${peerConnDotClass(connState)}`}
+                                  />
+                                )}
                                 <span className="truncate flex-1">{occName}</span>
                                 {p.sharing && <span title="Transmitindo tela" className="shrink-0 leading-none">🖥️</span>}
                                 {p.muted && (
@@ -8704,7 +8994,7 @@ export function App() {
                 <button type="button" onClick={() => openSettings("account")} title="Minha conta" className="block text-[13px] font-bold truncate leading-tight hover:underline text-left max-w-full">
                   {account.displayName}
                 </button>
-                <span className="block text-xs text-[var(--dim)] leading-tight">Online{profile.lifetimeActive ? " · ♾️ Vitalício" : ""}</span>
+                <span className="block text-xs text-[var(--dim)] leading-tight">Online</span>
               </div>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button type="button" onClick={voice.toggleMute} title={voice.muted ? "Microfone mutado — clique para ativar" : "Silenciar microfone"} aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"} className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${voice.muted ? "bg-rose-500/20 text-rose-300" : "hover:bg-white/10 text-[var(--dim)] hover:text-white"}`}>
@@ -8715,15 +9005,6 @@ export function App() {
                 </button>
                 <button type="button" onClick={() => openSettings("general")} title="Configurações do sistema" aria-label="Configurações do sistema" className="w-8 h-8 rounded-lg flex items-center justify-center text-sm hover:bg-white/10 text-[var(--dim)] hover:text-white">
                   ⚙️
-                </button>
-                <button
-                  type="button"
-                  onClick={() => lifetimeMut.mutate()}
-                  title="Status Vitalício dos Powers — clique para alternar"
-                  aria-label="Alternar status vitalício"
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${profile.lifetimeActive ? "text-[#BFE97A]" : "hover:bg-white/10 text-[var(--dim)] hover:text-white"}`}
-                >
-                  ♾️
                 </button>
               </div>
             </div>
@@ -8821,6 +9102,7 @@ export function App() {
                             const myCam = isMe && voice.videoOn ? voice.localVideoStream : null;
                             const pm = memberForParticipant(pp);
                             const pName = pm ? displayNameOf(pm) : pp.displayName;
+                            const connState = isMe ? undefined : voice.peerConnStates[pp.peerId];
                             return (
                               <div
                                 key={pp.peerId}
@@ -8847,6 +9129,18 @@ export function App() {
                                 <p className="text-[11px] text-[var(--dim)] truncate">
                                   {pp.sharing ? "🖥️ Transmitindo tela" : pp.video ? "📹 Com câmera" : speakingNow ? "🎙️ Falando…" : pp.muted ? "🔇 Mutado" : "Na voz"}
                                 </p>
+                                {/* Conexão P2P deste participante (1.0.14). */}
+                                {connState && (
+                                  <p className="text-[11px] text-[var(--dim)] truncate" title={peerConnLabel(connState)}>
+                                    {connState.connection === "connected"
+                                      ? connState.viaRelay
+                                        ? "📡 Via relay (TURN)"
+                                        : "📡 Direto (P2P)"
+                                      : connState.connection === "failed"
+                                        ? "📡 Falhou — tentando reconectar"
+                                        : "📡 Conectando…"}
+                                  </p>
+                                )}
                               </div>
                             );
                           })}
@@ -10580,6 +10874,9 @@ export function App() {
           autoStart={autoStart}
           autoStartSaving={autoStartSaving}
           onToggleAutoStart={handleToggleAutoStart}
+          minimizeToTray={minimizeToTray}
+          minimizeToTraySaving={minimizeToTraySaving}
+          onToggleMinimizeToTray={handleToggleMinimizeToTray}
           avatarUrl={profile?.avatarUrl ?? null}
           onSaveAvatar={(url) => setAvatarMut.mutate(url)}
           savingAvatar={setAvatarMut.isPending}
@@ -10614,6 +10911,18 @@ export function App() {
         (() => {
           const m = userMenu.member;
           const menuGroup = groups.find((g) => g.id === userMenu.groupId) ?? group;
+          // Hierarquia (1.0.14): posição do meu cargo mais alto no grupo
+          // do menu — o submenu de cargos trava o que estiver no nível
+          // ou acima dele. null = sem linha de membro (admin do app).
+          // Cargos sem permissão nenhuma (o VIP) não contam.
+          const myHighestRolePosition = (() => {
+            const me = menuGroup?.members.find((mm) => mm.isSelf);
+            if (!me) return null;
+            const mine = (menuGroup?.roles ?? []).filter(
+              (r) => me.roleIds.includes(r.id) && (r.name === "Admin" || Object.keys(r.permissions ?? {}).length > 0),
+            );
+            return mine.length > 0 ? Math.min(...mine.map((r) => r.position)) : null;
+          })();
           const isSelfMenu = m.isSelf;
           const friendState = friendStateFor(m.userId);
           const targetInVoice = userMenu.voiceRoomId !== null;
@@ -10641,6 +10950,7 @@ export function App() {
               isIgnored={m.userId ? ignoredIds.has(m.userId) : false}
               roles={(menuGroup?.roles ?? []).map((r) => ({ id: r.id, name: r.name, color: r.color, position: r.position }))}
               memberRoleIds={m.roleIds}
+              myHighestRolePosition={myHighestRolePosition}
               canManageRoles={canManageRolesOf(menuGroup)}
               onToggleRole={(roleId) => {
                 assignRoleMut.mutate({
@@ -11106,8 +11416,46 @@ export function App() {
           const g = serverSettingsGroup;
           const admin = isAdminOf(g);
           return (
-            <Modal title={`⚙️ Config. do servidor — ${g.name}`} onClose={() => setServerSettingsGroup(null)} wide>
-              <div className="space-y-5">
+            <Modal title={`⚙️ Config. do servidor — ${g.name}`} onClose={() => setServerSettingsGroup(null)} xwide>
+              {/* Layout estilo Discord (1.0.14): sidebar esquerda com as
+                  seções e o conteúdo à direita. Nenhuma função foi
+                  removida — só reorganizada por aba. */}
+              <div className="flex gap-5 items-start">
+                <aside className="w-44 shrink-0 sticky top-0 space-y-1" aria-label="Seções das configurações do servidor">
+                  {(
+                    [
+                      { id: "overview", label: "📋 Visão geral" },
+                      { id: "invites", label: "🔗 Convites" },
+                      { id: "roles", label: "👑 Cargos" },
+                      { id: "tags", label: "🏷️ Tags" },
+                      ...(admin
+                        ? [
+                            { id: "transfer", label: "🔄 Transferir admin" },
+                            { id: "reports", label: "🚩 Denúncias" },
+                            { id: "delete", label: "🗑️ Excluir grupo" },
+                          ]
+                        : []),
+                    ] as { id: ServerSettingsTab; label: string }[]
+                  ).map(({ id, label }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setServerSettingsTab(id)}
+                      aria-current={serverSettingsTab === id ? "true" : undefined}
+                      className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition ${
+                        serverSettingsTab === id
+                          ? "bg-white/10 text-white"
+                          : id === "delete"
+                            ? "text-rose-300 hover:bg-rose-500/10"
+                            : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </aside>
+                <div className="flex-1 min-w-0">
+                {serverSettingsTab === "overview" && (
                 <section className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Nome e ícone</p>
                   <div className="flex gap-2 flex-wrap">
@@ -11186,6 +11534,9 @@ export function App() {
                   )}
                   {serverSettingsIconError && <p className="text-[11px] text-rose-300">{serverSettingsIconError}</p>}
                 </section>
+                )}
+                {serverSettingsTab === "invites" && (
+                <>
                 <section className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Convite</p>
                   <div className="flex items-center gap-2 flex-wrap">
@@ -11215,6 +11566,9 @@ export function App() {
                 {/* Convites com expiração/uso (1.0.9): gerenciar os convites
                     ativos do grupo; o código principal continua acima. */}
                 <GroupInvitesSection groupId={g.id} token={sessionToken ?? ""} notify={notify} />
+                </>
+                )}
+                {serverSettingsTab === "tags" && (
                 <section className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Tags &amp; Cargos</p>
                   <TagManager
@@ -11227,8 +11581,10 @@ export function App() {
                     onSetTagPermission={(memberId, can) => setTagPermissionForMut.mutate({ groupId: g.id, memberId, canEditTags: can })}
                   />
                 </section>
+                )}
                 {/* Cargos (1.0.13, item 8): criar, listar, editar,
                     excluir e reordenar os cargos do servidor. */}
+                {serverSettingsTab === "roles" && (
                 <section className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Cargos</p>
                   <RoleManager
@@ -11241,7 +11597,8 @@ export function App() {
                     onSetPermissions={(roleId, permissions) => setRolePermissionsForMut.mutate({ groupId: g.id, roleId, permissions })}
                   />
                 </section>
-                {admin && (
+                )}
+                {serverSettingsTab === "transfer" && admin && (
                   <section className="space-y-2">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Transferir admin</p>
                     <div className="flex gap-2 flex-wrap">
@@ -11270,7 +11627,7 @@ export function App() {
                     <p className="text-[11px] text-[var(--dim)]">Você deixa de ser admin e o membro escolhido vira o admin do grupo.</p>
                   </section>
                 )}
-                {admin && (
+                {serverSettingsTab === "reports" && admin && (
                   <section className="space-y-2">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Denúncias do servidor</p>
                     {(reportsQuery.data?.reports ?? []).length === 0 ? (
@@ -11310,7 +11667,7 @@ export function App() {
                     )}
                   </section>
                 )}
-                {admin && (
+                {serverSettingsTab === "delete" && admin && (
                   <section className="space-y-2 border-t border-[var(--border)] pt-4">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-rose-300">Zona de perigo</p>
                     {confirmDeleteServer ? (
@@ -11341,6 +11698,7 @@ export function App() {
                     )}
                   </section>
                 )}
+                </div>
               </div>
             </Modal>
           );
@@ -12545,7 +12903,7 @@ function PowersStore({
   bannerShop: {
     ownedBanners: string[];
     equippedBannerId: string | null;
-    // Admin do app (1.0.11): todos os 85 banners liberados de graça.
+    // Banners grátis para todos (1.0.14): todos os 85 liberados de graça.
     bannersFree: boolean;
     onBuyBanner: (id: string) => void;
     onEquipBanner: (id: string) => void;
@@ -12718,7 +13076,7 @@ function PowersStore({
                 {COINS_PAUSED ? (
                   <><strong className="text-amber-300">Coins em breve:</strong> as compras com Coins ainda não foram liberadas — as Coins serão pagas futuramente.</>
                 ) : (
-                  <>Compre com <strong className="text-zinc-100">Coins</strong>; powers são permanentes e o <strong className="text-zinc-100">Status Vitalício</strong> mantém seus efeitos ativos.</>
+                  <>Compre com <strong className="text-zinc-100">Coins</strong>; powers são permanentes.</>
                 )}
                 {" "}Depois de comprar, use os códigos direto no chat: abra o botão <strong className="text-zinc-100">😀</strong> na barra de mensagem para inserir smilies, modificadores # e códigos Hat nas suas mensagens.
               </p>
@@ -13533,6 +13891,7 @@ function TagManager({
 // reorderRoles/setRolePermissions); aqui só faltava a interface.
 // ---------------------------------------------------------------------------
 const ROLE_PERMISSION_LABELS: { key: string; label: string }[] = [
+  { key: "administrator", label: "Administrador — todas as permissões" },
   { key: "createInvite", label: "Criar convites" },
   { key: "manageRoles", label: "Gerenciar cargos" },
   { key: "manageChannels", label: "Gerenciar salas e categorias" },
@@ -13574,6 +13933,20 @@ function RoleManager({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const sorted = [...group.roles].sort((a, b) => a.position - b.position);
   const memberCount = (roleId: string) => group.members.filter((m) => m.roleIds.includes(roleId)).length;
+  // Hierarquia (1.0.14, regra do Discord): meu cargo mais alto (menor
+  // position). Cargos no nível ou acima dele são travados para mim — o
+  // servidor reforça; aqui só somem os botões. null = sem linha de
+  // membro (admin do app, fantasma): sem trava. O dono tem o Admin na
+  // posição 0, então só o próprio Admin trava para ele (e o Admin já é
+  // intocável por outras regras). Cargos sem permissão nenhuma (o VIP)
+  // não contam para a hierarquia — mesmo critério do servidor.
+  const me = group.members.find((m) => m.isSelf);
+  const myRolePositions = (group.roles ?? [])
+    .filter((r) => me?.roleIds.includes(r.id) && (r.name === "Admin" || Object.keys(r.permissions ?? {}).length > 0))
+    .map((r) => r.position);
+  const myHighestPosition = myRolePositions.length > 0 ? Math.min(...myRolePositions) : null;
+  const iAmAdmin = myHighestPosition === null || (group.roles ?? []).some((r) => me?.roleIds.includes(r.id) && r.permissions["administrator"] === true);
+  const locked = (r: RoleRow) => myHighestPosition !== null && r.position <= myHighestPosition;
   const startEdit = (r: RoleRow) => {
     setEditingId(r.id);
     setEditName(r.name);
@@ -13586,6 +13959,9 @@ function RoleManager({
     const next = [...sorted];
     const j = idx + dir;
     if (j < 0 || j >= next.length) return;
+    // Não move um cargo travado nem atravessa a trava (o servidor
+    // rejeita a reordenação que mexer no topo da hierarquia).
+    if (locked(next[idx]!) || locked(next[j]!)) return;
     const tmp = next[idx]!;
     next[idx] = next[j]!;
     next[j] = tmp;
@@ -13641,6 +14017,8 @@ function RoleManager({
                 <input
                   type="checkbox"
                   checked={permissions[p.key] === true}
+                  disabled={p.key === "administrator" && !iAmAdmin}
+                  title={p.key === "administrator" && !iAmAdmin ? "Só quem tem Administrador pode criar um cargo com Administrador." : undefined}
                   onChange={(e) => setPermissions((v) => ({ ...v, [p.key]: e.target.checked }))}
                 />
                 {p.label}
@@ -13659,6 +14037,7 @@ function RoleManager({
         <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Cargos do grupo (o de cima é o mais alto)</p>
         {sorted.map((r, idx) => {
           const isAdminRole = r.name === "Admin";
+          const isLocked = locked(r);
           const editing = editingId === r.id;
           return (
             <div key={r.id} className="p-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
@@ -13669,15 +14048,16 @@ function RoleManager({
                 <span className="text-[11px] text-[var(--dim)]">
                   {memberCount(r.id)} {memberCount(r.id) === 1 ? "membro" : "membros"}
                 </span>
+                {isLocked && <span className="text-[11px] text-[var(--dim)]">🔒 acima do seu cargo</span>}
                 <span className="flex-1" />
                 {canManage && (
                   <span className="flex items-center gap-1">
-                    <button type="button" onClick={() => move(idx, -1)} disabled={idx === 0} aria-label={`Subir o cargo ${r.name}`} title="Subir na hierarquia" className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↑</button>
-                    <button type="button" onClick={() => move(idx, 1)} disabled={idx === sorted.length - 1} aria-label={`Descer o cargo ${r.name}`} title="Descer na hierarquia" className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↓</button>
-                    <button type="button" onClick={() => (editing ? setEditingId(null) : startEdit(r))} className="px-2 py-0.5 rounded text-xs hover:bg-white/10">
+                    <button type="button" onClick={() => move(idx, -1)} disabled={idx === 0 || isLocked || (idx > 0 && locked(sorted[idx - 1]!))} aria-label={`Subir o cargo ${r.name}`} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : "Subir na hierarquia"} className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↑</button>
+                    <button type="button" onClick={() => move(idx, 1)} disabled={idx === sorted.length - 1 || isLocked || (idx < sorted.length - 1 && locked(sorted[idx + 1]!))} aria-label={`Descer o cargo ${r.name}`} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : "Descer na hierarquia"} className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↓</button>
+                    <button type="button" onClick={() => (editing ? setEditingId(null) : startEdit(r))} disabled={isLocked} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : undefined} className="px-2 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">
                       {editing ? "Fechar" : "Editar"}
                     </button>
-                    {!isAdminRole &&
+                    {!isAdminRole && !isLocked &&
                       (confirmDeleteId === r.id ? (
                         <span className="inline-flex items-center gap-1">
                           <button
@@ -13744,7 +14124,8 @@ function RoleManager({
                         <input
                           type="checkbox"
                           checked={isAdminRole ? true : editPermissions[p.key] === true}
-                          disabled={isAdminRole}
+                          disabled={isAdminRole || (p.key === "administrator" && !iAmAdmin)}
+                          title={p.key === "administrator" && !iAmAdmin ? "Só quem tem Administrador pode conceder Administrador." : undefined}
                           onChange={(e) => setEditPermissions((v) => ({ ...v, [p.key]: e.target.checked }))}
                         />
                         {p.label}
@@ -14045,8 +14426,9 @@ function MemberProfileCard({
     .map((id) => catalog.find((p) => p.id === id))
     .filter((p): p is PowerItem => Boolean(p));
   // Nome exibido (1.0.6): apelido de amigo tem prioridade sobre o nome
-  // (que já vem com o apelido por servidor).
-  const displayName = member.friendNickname ?? member.name;
+  // (que já vem com o apelido por servidor). Sem o sufixo "(Fundador)"
+  // (1.0.14): o selo de fundador fica discreto junto ao ID, abaixo.
+  const displayName = member.friendNickname ?? baseMemberName(member.name);
   // Campos que o servidor ainda não manda por membro no loadState (1.0.9):
   // banner equipado, "sobre mim" e selo Turbo. O próprio perfil usa os
   // dados de profile (bannerUrl/about); quando o servidor mandar por
@@ -14120,8 +14502,8 @@ function MemberProfileCard({
             />
           </div>
           <p className="text-xs text-[var(--dim)] truncate">
-            @{member.baseName}
-            {member.friendNickname && member.friendNickname !== member.name && ` · Nome no servidor: ${member.name}`}
+            @{baseMemberName(member.baseName)}
+            {member.friendNickname && member.friendNickname !== member.name && ` · Nome no servidor: ${baseMemberName(member.name)}`}
           </p>
           {/* ID estável da conta (1.0.13, item 5): camuflado, clicável
               para copiar — é o valor que o FINFO_ADMIN_USER_ID casa. */}
@@ -14129,6 +14511,14 @@ function MemberProfileCard({
             <div className="mt-0.5">
               <CopyId id={member.userId} />
             </div>
+          )}
+          {/* Selo de fundador (1.0.14): discreto, mesmo estilo
+              camuflado do ID — 10px cinza, sem destaque. O "(Fundador)"
+              saiu do nome e vive só aqui, dentro do perfil. */}
+          {member.userId && group.createdBy === member.userId && (
+            <p className="text-[10px] text-zinc-500 mt-0.5" title="Criou este grupo">
+              👑 Fundador
+            </p>
           )}
           {isSelf && statusText ? (
             <p className="text-xs text-[var(--dim)] italic truncate mt-0.5">
@@ -14340,7 +14730,7 @@ function MemberHoverCard({
   onMouseLeave: () => void;
   onProfile: () => void;
 }) {
-  const displayName = member.friendNickname ?? member.name;
+  const displayName = member.friendNickname ?? baseMemberName(member.name);
   const memberBannerId = isSelf
     ? bannerUrl
     : ((member as { bannerId?: string | null }).bannerId ?? (member as { bannerUrl?: string | null }).bannerUrl ?? null);
@@ -15156,6 +15546,9 @@ function CaptureSourceModal({
 // cabeçalho) vive aqui.
 // ---------------------------------------------------------------------------
 type SettingsTab = "general" | "account" | "voice" | "appearance" | "privacy" | "updates";
+
+/** Abas das Config. do servidor (sidebar estilo Discord, 1.0.14). */
+type ServerSettingsTab = "overview" | "invites" | "roles" | "tags" | "transfer" | "reports" | "delete";
 type UpdateStatus = "idle" | "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
 
 function SystemSettings({
@@ -15186,6 +15579,9 @@ function SystemSettings({
   autoStart,
   autoStartSaving,
   onToggleAutoStart,
+  minimizeToTray,
+  minimizeToTraySaving,
+  onToggleMinimizeToTray,
   avatarUrl,
   onSaveAvatar,
   savingAvatar,
@@ -15230,6 +15626,12 @@ function SystemSettings({
   autoStartSaving: boolean;
   /** Liga/desliga iniciar com o Windows. */
   onToggleAutoStart: (next: boolean) => void;
+  /** Fechar minimiza para a bandeja, lido do main; null enquanto carrega / no web. */
+  minimizeToTray: boolean | null;
+  /** true enquanto o toggle está gravando. */
+  minimizeToTraySaving: boolean;
+  /** Liga/desliga "fechar minimiza para a bandeja". */
+  onToggleMinimizeToTray: (next: boolean) => void;
   /** Foto de avatar atual do perfil (data URL, link ou "default:<id>"). */
   avatarUrl: string | null;
   /** Salva só o avatar (setAvatar), sem mexer no nick. */
@@ -15341,6 +15743,40 @@ function SystemSettings({
                     : autoStart
                       ? "Ligado — o FinFo vai abrir junto com o Windows, já logado."
                       : "Desligado — o FinFo só abre quando você abrir o app."}
+                </p>
+              </section>
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold">Fechar minimiza para a bandeja</p>
+                    <p className="text-xs text-[var(--dim)] mt-0.5">
+                      Clicar no ✕ não fecha o app: ele fica minimizado perto do relógio, com a voz e a tela continuando. Para sair de verdade, use “Sair” no menu da bandeja.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={minimizeToTray === true}
+                    aria-label="Fechar minimiza para a bandeja"
+                    disabled={minimizeToTray === null || minimizeToTraySaving}
+                    onClick={() => onToggleMinimizeToTray(minimizeToTray !== true)}
+                    className={`shrink-0 w-11 h-6 rounded-full relative transition disabled:opacity-40 ${
+                      minimizeToTray === true ? "bg-[var(--accent)]" : "bg-white/15"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${
+                        minimizeToTray === true ? "left-[22px]" : "left-0.5"
+                      }`}
+                    />
+                  </button>
+                </div>
+                <p className="text-[11px] text-[var(--dim)] px-1">
+                  {minimizeToTray === null
+                    ? "Lendo a configuração…"
+                    : minimizeToTray
+                      ? "Ligado — fechar a janela deixa o FinFo na bandeja."
+                      : "Desligado — fechar a janela fecha o app de verdade."}
                 </p>
               </section>
               <section className="space-y-3">

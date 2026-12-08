@@ -67,6 +67,16 @@ export type FinfoDesktopApi = {
    * aplicado pelo SO (`ok: false` se não aplicou).
    */
   setAutoStart: (enabled: boolean) => Promise<AutoStartResult>;
+  /**
+   * Lê se fechar a janela minimiza para a bandeja (padrão: ligado).
+   * Preferência guardada no main (userData), não no SO.
+   */
+  getMinimizeToTray: () => Promise<AutoStartResult>;
+  /**
+   * Liga/desliga "fechar minimiza para a bandeja". Devolve o valor
+   * aplicado (`ok: false` se não aplicou).
+   */
+  setMinimizeToTray: (enabled: boolean) => Promise<AutoStartResult>;
 };
 
 /** Token (ou erro) do login Google que voltou pelo deep link finfo://auth. */
@@ -235,6 +245,36 @@ export async function getAutoStart(): Promise<AutoStartResult> {
 export async function setAutoStart(enabled: boolean): Promise<AutoStartResult> {
   try {
     const res = await window.finfo?.setAutoStart?.(enabled);
+    return res && typeof res === "object" && typeof res.enabled === "boolean"
+      ? res
+      : { ok: false, enabled: false };
+  } catch {
+    return { ok: false, enabled: false };
+  }
+}
+
+/**
+ * Lê se fechar a janela minimiza para a bandeja (padrão: ligado).
+ * No web, { ok: false, enabled: false }.
+ */
+export async function getMinimizeToTray(): Promise<AutoStartResult> {
+  try {
+    const res = await window.finfo?.getMinimizeToTray?.();
+    return res && typeof res === "object" && typeof res.enabled === "boolean"
+      ? res
+      : { ok: false, enabled: false };
+  } catch {
+    return { ok: false, enabled: false };
+  }
+}
+
+/**
+ * Liga/desliga "fechar minimiza para a bandeja"; devolve o valor
+ * aplicado. No web, { ok: false, enabled: false }.
+ */
+export async function setMinimizeToTray(enabled: boolean): Promise<AutoStartResult> {
+  try {
+    const res = await window.finfo?.setMinimizeToTray?.(enabled);
     return res && typeof res === "object" && typeof res.enabled === "boolean"
       ? res
       : { ok: false, enabled: false };
