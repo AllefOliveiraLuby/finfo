@@ -2,6 +2,8 @@
 
 ## Atualização 2026-12-08 02:19 — Pacote 1.0.7.1: QA de transmissão/voz — peerId sem dono, sinais de controle forjados, microfone vazando por oferta forjada, LiveKit sem amarrar publicação à voz (verificação pré-publicação, nada subido)
 
+NOTA DE PUBLICAÇÃO (02:42): a release v1.0.7.1 foi criada, mas o workflow Electron falhou — o electron-builder rejeita versão com 4 partes ("Invalid version: 1.0.7.1"). O pacote foi renomeado para **1.0.8** (só o número da versão; o código é o mesmo desta entrada) e a release v1.0.7.1 foi apagada. REGRA: versões do FinFo usam sempre 3 partes (X.Y.Z). Renumeração do roteiro: o redesign clean + cargos + banners planejado como 1.0.8 passa a ser 1.0.9, e o pacote de paridade com o Discord passa a ser 1.1.0.
+
 Pedido de Allef (2026-12-08 01:52): focar no compartilhamento de tela e na comunicação, deixar tudo funcionando 100%, rodar QA validando todo o código e corrigir o que tiver problema. Auditoria em duas frentes (servidor + cliente) sobre a 1.0.7, com correções locais. Nada foi subido ao GitHub nem publicado — o deploy fica com o agente pai.
 
 ### Bugs encontrados e corrigidos — servidor (`server/src/actions.ts`, salvo indicação)
