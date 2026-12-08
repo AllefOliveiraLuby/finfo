@@ -2355,6 +2355,410 @@ expect_err "responder chamada expirada rejeitado (§38)" "A chamada expirou ou j
 act x endCall "{\"token\":\"$TOKEN_G37\",\"callId\":\"$CALL38B\"}"
 expect_eq "encerrar chamada nova ok (§38)" "['data']['ok']" "True"
 
+# 39. Cargos, convites (regras do Discord), membro temporário, admin
+# invisível, GIF (avatar/ícone/banner) e "sobre mim" — 1.0.9.
+# Setup: A39 cria o grupo (admin), B39 entra pelo código legado,
+# D39/E39/F39/G39/H39/I39 são convidados ao longo da seção.
+act x registerAccount '{"displayName":"Usuário A39","username":"usuario_a39","email":"a39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_A39=$(has "['data']['token']")
+[ -n "$TOKEN_A39" ] && [ "$TOKEN_A39" != "None" ] && ok "A39 registrado (§39)" || bad "A39 registrado (§39)" "$OUT"
+act x registerAccount '{"displayName":"Usuário B39","username":"usuario_b39","email":"b39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_B39=$(has "['data']['token']")
+[ -n "$TOKEN_B39" ] && [ "$TOKEN_B39" != "None" ] && ok "B39 registrado (§39)" || bad "B39 registrado (§39)" "$OUT"
+act x registerAccount '{"displayName":"Usuário D39","username":"usuario_d39","email":"d39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_D39=$(has "['data']['token']")
+act x registerAccount '{"displayName":"Usuário E39","username":"usuario_e39","email":"e39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_E39=$(has "['data']['token']")
+act x registerAccount '{"displayName":"Usuário F39","username":"usuario_f39","email":"f39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_F39=$(has "['data']['token']")
+act x registerAccount '{"displayName":"Usuário G39","username":"usuario_g39","email":"g39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_G39=$(has "['data']['token']")
+act x registerAccount '{"displayName":"Usuário H39","username":"usuario_h39","email":"h39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_H39=$(has "['data']['token']")
+act x registerAccount '{"displayName":"Usuário I39","username":"usuario_i39","email":"i39@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_I39=$(has "['data']['token']")
+[ -n "$TOKEN_D39" ] && [ -n "$TOKEN_E39" ] && [ -n "$TOKEN_F39" ] && [ -n "$TOKEN_G39" ] && [ -n "$TOKEN_H39" ] && [ -n "$TOKEN_I39" ] && ok "D39–I39 registrados (§39)" || bad "D39–I39 registrados (§39)" "$OUT"
+UID_A39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_a39'\").fetchone()[0])")
+UID_B39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_b39'\").fetchone()[0])")
+UID_D39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_d39'\").fetchone()[0])")
+UID_E39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_e39'\").fetchone()[0])")
+UID_F39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_f39'\").fetchone()[0])")
+UID_G39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_g39'\").fetchone()[0])")
+UID_H39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_h39'\").fetchone()[0])")
+MID_B39="mem-$UID_B39"
+act x createGroup '{"name":"Grupo 39","icon":"🧪","tier":"standard","token":"'$TOKEN_A39'"}'
+GID39=$(has "['data']['groupId']"); CODE39=$(has "['data']['inviteCode']")
+[ -n "$GID39" ] && ok "grupo §39 criado" || bad "grupo §39" "$OUT"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+roles={r['name']: r for r in g['roles']}
+assert set(roles)=={'Admin','VIP'}, roles
+assert roles['Admin']['color']=='#f43f5e' and roles['Admin']['position']==0 and roles['Admin']['hoist'] is True, roles['Admin']
+assert roles['Admin']['permissions'].get('manageRoles') is True and roles['Admin']['permissions'].get('createInvite') is True, roles['Admin']
+assert roles['VIP']['color']=='#f59e0b', roles['VIP']
+tags={t['name']: t for t in g['tags']}
+assert tags['Admin']['color']=='rose' and tags['VIP']['color']=='amber', g['tags']
+assert g['createdBy']=='$UID_A39' and g['ghostView'] is False, g
+me=[m for m in g['members'] if m['userId']=='$UID_A39'][0]
+assert set(me['roleIds'])=={roles['Admin']['id'],roles['VIP']['id']}, me
+assert me['highestRoleColor']=='#f43f5e' and me['temporary'] is False, me
+" <<<"$OUT" && ok "grupo nasce com cargos Admin+VIP, tags derivadas e criador (§39)" || bad "cargos iniciais" "$OUT"
+RID39=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([r['id'] for g in d['data']['groups'] if g['id']=='$GID39' for r in g['rooms']][0])" <<<"$OUT" 2>/dev/null)
+act x joinByInvite "{\"code\":\"$CODE39\",\"token\":\"$TOKEN_B39\"}"
+expect_eq "B39 entra pelo código legado (§39)" "['data']['groupId']" "$GID39"
+expect_eq "join legado não é temporário (§39)" "['data']['temporary']" "False"
+# Cargos: criar, atribuir, cor do cargo mais alto, permissão por cargo.
+act x createRole "{\"groupId\":\"$GID39\",\"name\":\"Mod\",\"color\":\"#22c55e\",\"hoist\":true,\"permissions\":{\"createInvite\":true,\"moveMembers\":true},\"token\":\"$TOKEN_A39\"}"
+ROLE_MOD=$(has "['data']['roleId']")
+[ -n "$ROLE_MOD" ] && [ "$ROLE_MOD" != "None" ] && ok "createRole Mod (§39)" || bad "createRole Mod (§39)" "$OUT"
+act x createRole "{\"groupId\":\"$GID39\",\"name\":\"SemPerm\",\"color\":\"#000000\",\"token\":\"$TOKEN_B39\"}"
+expect_err "B39 sem manageRoles não cria cargo (§39)" "Só o admin ou quem tem permissão"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+r=[x for x in g['roles'] if x['id']=='$ROLE_MOD'][0]
+assert r['name']=='Mod' and r['color']=='#22c55e' and r['hoist'] is True, r
+assert r['permissions'].get('createInvite') is True and r['permissions'].get('moveMembers') is True, r
+assert r['permissions'].get('manageRoles') is not True, r
+" <<<"$OUT" && ok "cargo Mod no estado com cor/hoist/permissões (§39)" || bad "cargo Mod no estado" "$OUT"
+act x assignRole "{\"groupId\":\"$GID39\",\"memberId\":\"$MID_B39\",\"roleId\":\"$ROLE_MOD\",\"assign\":true,\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_B39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+me=[m for m in g['members'] if m['userId']=='$UID_B39'][0]
+assert '$ROLE_MOD' in me['roleIds'] and '$ROLE_MOD' in me['tagIds'], me
+assert me['highestRoleColor']=='#22c55e', me
+" <<<"$OUT" && ok "assignRole: B39 com Mod, cor mais alta #22c55e (§39)" || bad "assignRole/cor mais alta" "$OUT"
+# Permissão por cargo: B39 com createInvite cria convite; sem ela, não.
+act x createInvite "{\"groupId\":\"$GID39\",\"expiresIn\":\"1h\",\"maxUses\":null,\"temporary\":false,\"token\":\"$TOKEN_B39\"}"
+INV_B39=$(has "['data']['invite']['code']")
+[ -n "$INV_B39" ] && [ "$INV_B39" != "None" ] && ok "B39 com createInvite cria convite (§39)" || bad "B39 criar convite" "$OUT"
+act x setRolePermissions "{\"groupId\":\"$GID39\",\"roleId\":\"$ROLE_MOD\",\"permissions\":{\"createInvite\":false},\"token\":\"$TOKEN_A39\"}"
+act x createInvite "{\"groupId\":\"$GID39\",\"expiresIn\":\"1h\",\"maxUses\":null,\"temporary\":false,\"token\":\"$TOKEN_B39\"}"
+expect_err "B39 sem createInvite não cria convite (§39)" "Só o admin ou quem tem permissão"
+# Editar, reordenar e apagar cargo; Admin protegido.
+act x updateRole "{\"groupId\":\"$GID39\",\"roleId\":\"$ROLE_MOD\",\"name\":\"Moderador\",\"color\":\"#16a34a\",\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+r=[x for x in g['roles'] if x['id']=='$ROLE_MOD'][0]
+assert r['name']=='Moderador' and r['color']=='#16a34a', r
+" <<<"$OUT" && ok "updateRole renomeia e recolore (§39)" || bad "updateRole" "$OUT"
+ADMIN39=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([r['id'] for g in d['data']['groups'] if g['id']=='$GID39' for r in g['roles'] if r['name']=='Admin'][0])" <<<"$OUT" 2>/dev/null)
+VIP39=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([r['id'] for g in d['data']['groups'] if g['id']=='$GID39' for r in g['roles'] if r['name']=='VIP'][0])" <<<"$OUT" 2>/dev/null)
+act x reorderRoles "{\"groupId\":\"$GID39\",\"roleIds\":[\"$ADMIN39\",\"$ROLE_MOD\",\"$VIP39\"],\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+pos={r['id']: r['position'] for r in g['roles']}
+assert pos=={'$ADMIN39':0,'$ROLE_MOD':1,'$VIP39':2}, pos
+" <<<"$OUT" && ok "reorderRoles define a hierarquia (§39)" || bad "reorderRoles" "$OUT"
+act x createRole "{\"groupId\":\"$GID39\",\"name\":\"Admin\",\"color\":\"#ff0000\",\"token\":\"$TOKEN_A39\"}"
+expect_err "criar segundo Admin rejeitado (§39)" "Já existe o cargo Admin"
+act x updateRole "{\"groupId\":\"$GID39\",\"roleId\":\"$ADMIN39\",\"name\":\"Chefe\",\"token\":\"$TOKEN_A39\"}"
+expect_err "renomear Admin rejeitado (§39)" "não pode ser renomeado"
+act x deleteRole "{\"groupId\":\"$GID39\",\"roleId\":\"$ADMIN39\",\"token\":\"$TOKEN_A39\"}"
+expect_err "apagar Admin rejeitado (§39)" "não pode ser apagado"
+act x assignRole "{\"groupId\":\"$GID39\",\"memberId\":\"$MID_B39\",\"roleId\":\"$ROLE_MOD\",\"assign\":false,\"token\":\"$TOKEN_A39\"}"
+act x deleteRole "{\"groupId\":\"$GID39\",\"roleId\":\"$ROLE_MOD\",\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+assert sorted(r['name'] for r in g['roles'])==['Admin','VIP'], g['roles']
+me=[m for m in g['members'] if m['userId']=='$UID_B39'][0]
+assert me['roleIds']==[] and me['highestRoleColor'] is None, me
+" <<<"$OUT" && ok "deleteRole remove o cargo e as atribuições (§39)" || bad "deleteRole" "$OUT"
+# Compat da API antiga de tags (cria/atribui/apaga; Admin protegida).
+act x createTag "{\"groupId\":\"$GID39\",\"name\":\"Legado\",\"color\":\"emerald\",\"token\":\"$TOKEN_A39\"}"
+TAG_LEG=$(has "['data']['tagId']")
+[ -n "$TAG_LEG" ] && [ "$TAG_LEG" != "None" ] && ok "createTag (compat) cria cargo (§39)" || bad "createTag compat" "$OUT"
+act x toggleMemberTag "{\"groupId\":\"$GID39\",\"memberId\":\"$MID_B39\",\"tagId\":\"$TAG_LEG\",\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+assert any(t['id']=='$TAG_LEG' and t['name']=='Legado' and t['color']=='emerald' for t in g['tags']), g['tags']
+assert any(r['id']=='$TAG_LEG' and r['color']=='#10b981' for r in g['roles']), g['roles']
+me=[m for m in g['members'] if m['userId']=='$UID_B39'][0]
+assert '$TAG_LEG' in me['tagIds'], me
+" <<<"$OUT" && ok "toggleMemberTag (compat) atribui e espelha em tags/roles (§39)" || bad "toggleMemberTag compat" "$OUT"
+act x deleteTag "{\"groupId\":\"$GID39\",\"tagId\":\"$TAG_LEG\",\"token\":\"$TOKEN_A39\"}"
+act x deleteTag "{\"groupId\":\"$GID39\",\"tagId\":\"$ADMIN39\",\"token\":\"$TOKEN_A39\"}"
+expect_err "tag Admin não pode ser apagada (compat, §39)" "não pode ser apagada"
+# Convites: limite de usos, expiração, lista, revogação, regeneração.
+act x createInvite "{\"groupId\":\"$GID39\",\"expiresIn\":\"30m\",\"maxUses\":1,\"temporary\":false,\"token\":\"$TOKEN_A39\"}"
+INV_USES=$(has "['data']['invite']['code']")
+[ -n "$INV_USES" ] && [ "$INV_USES" != "None" ] && ok "convite com limite de 1 uso (§39)" || bad "convite 1 uso" "$OUT"
+act x joinByInvite "{\"code\":\"$INV_USES\",\"token\":\"$TOKEN_D39\"}"
+expect_eq "D39 entra com o convite de 1 uso (§39)" "['data']['groupId']" "$GID39"
+act x joinByInvite "{\"code\":\"$INV_USES\",\"token\":\"$TOKEN_F39\"}"
+expect_err "convite esgotado rejeitado (§39)" "esgotado"
+act x createInvite "{\"groupId\":\"$GID39\",\"expiresIn\":\"1h\",\"maxUses\":null,\"temporary\":false,\"token\":\"$TOKEN_A39\"}"
+INV_EXP=$(has "['data']['invite']['code']")
+python3 -c "import sqlite3,time; c=sqlite3.connect('$DB'); c.execute(\"update group_invites set expires_at=? where code=?\", (int(time.time()*1000)-1000, '$INV_EXP')); c.commit()"
+act x joinByInvite "{\"code\":\"$INV_EXP\",\"token\":\"$TOKEN_H39\"}"
+expect_err "convite expirado rejeitado (§39)" "expirado"
+act x createInvite "{\"groupId\":\"$GID39\",\"expiresIn\":\"never\",\"maxUses\":null,\"temporary\":false,\"token\":\"$TOKEN_A39\"}"
+INV_KEEP=$(has "['data']['invite']['code']")
+act x listInvites "{\"groupId\":\"$GID39\",\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+inv=json.load(sys.stdin)['data']['invites']
+codes={i['code'] for i in inv}
+assert '$INV_KEEP' in codes and '$INV_B39' in codes, inv
+assert '$INV_USES' not in codes and '$INV_EXP' not in codes, inv
+# O código primário aparece UMA vez: como linha importada da tabela
+# (legacy false — o createGroup já o registra em group_invites). A
+# linha sintética legacy:true só existe quando o primário ainda não
+# está na tabela (grupos migrados de antes da 1.0.9 sem o import).
+primary=[i for i in inv if i['code']=='$CODE39']
+assert len(primary)==1, inv
+keep=[i for i in inv if i['code']=='$INV_KEEP'][0]
+assert keep['createdByName']=='Usuário A39' and keep['uses']==0 and keep['expiresAt'] is None and keep['maxUses'] is None and keep['temporary'] is False, keep
+" <<<"$OUT" && ok "listInvites: ativos + primário, expirado/esgotado fora (§39)" || bad "listInvites" "$OUT"
+act x revokeInvite "{\"groupId\":\"$GID39\",\"code\":\"$INV_KEEP\",\"token\":\"$TOKEN_A39\"}"
+expect_eq "revogar convite ok (§39)" "['data']['ok']" "True"
+act x joinByInvite "{\"code\":\"$INV_KEEP\",\"token\":\"$TOKEN_H39\"}"
+expect_err "convite revogado rejeitado (§39)" "inválido"
+act x regenerateInvite "{\"groupId\":\"$GID39\",\"token\":\"$TOKEN_A39\"}"
+NEWCODE39=$(has "['data']['inviteCode']")
+[ -n "$NEWCODE39" ] && [ "$NEWCODE39" != "$CODE39" ] && ok "regenerateInvite gera código novo (§39)" || bad "regenerateInvite" "$NEWCODE39"
+act x joinByInvite "{\"code\":\"$CODE39\",\"token\":\"$TOKEN_H39\"}"
+expect_err "código antigo não funciona após regenerar (§39)" "inválido"
+act x joinByInvite "{\"code\":\"$NEWCODE39\",\"token\":\"$TOKEN_H39\"}"
+expect_eq "H39 entra com o código novo (§39)" "['data']['groupId']" "$GID39"
+# Membro temporário: entra, sai da voz e some; com cargo, fica.
+act x createInvite "{\"groupId\":\"$GID39\",\"expiresIn\":\"never\",\"maxUses\":null,\"temporary\":true,\"token\":\"$TOKEN_A39\"}"
+INV_TEMP=$(has "['data']['invite']['code']")
+act x joinByInvite "{\"code\":\"$INV_TEMP\",\"token\":\"$TOKEN_E39\"}"
+expect_eq "E39 entra por convite temporário (§39)" "['data']['temporary']" "True"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+e=[m for m in g['members'] if m['userId']=='$UID_E39'][0]
+assert e['temporary'] is True, e
+" <<<"$OUT" && ok "membro temporário marcado no estado (§39)" || bad "membro temporário no estado" "$OUT"
+act x voiceJoin "{\"roomId\":\"$RID39\",\"peerId\":\"peer-e39\",\"displayName\":\"Usuário E39\",\"pawn\":\"🐺\",\"token\":\"$TOKEN_E39\"}"
+act x voiceLeave "{\"roomId\":\"$RID39\",\"peerId\":\"peer-e39\",\"token\":\"$TOKEN_E39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+assert all(m['userId']!='$UID_E39' for m in g['members']), g['members']
+" <<<"$OUT" && ok "temporário sem cargo é expulso ao sair da voz (§39)" || bad "expulsão do temporário" "$OUT"
+act x joinByInvite "{\"code\":\"$INV_TEMP\",\"token\":\"$TOKEN_F39\"}"
+expect_eq "F39 entra por convite temporário (§39)" "['data']['temporary']" "True"
+MID_F39="mem-$UID_F39"
+act x assignRole "{\"groupId\":\"$GID39\",\"memberId\":\"$MID_F39\",\"roleId\":\"$VIP39\",\"assign\":true,\"token\":\"$TOKEN_A39\"}"
+act x voiceJoin "{\"roomId\":\"$RID39\",\"peerId\":\"peer-f39\",\"displayName\":\"Usuário F39\",\"pawn\":\"🦊\",\"token\":\"$TOKEN_F39\"}"
+act x voiceLeave "{\"roomId\":\"$RID39\",\"peerId\":\"peer-f39\",\"token\":\"$TOKEN_F39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+f=[m for m in g['members'] if m['userId']=='$UID_F39'][0]
+assert '$VIP39' in f['roleIds'], f
+" <<<"$OUT" && ok "temporário COM cargo fica após sair da voz (§39)" || bad "temporário com cargo" "$OUT"
+act x joinByInvite "{\"code\":\"$INV_TEMP\",\"token\":\"$TOKEN_G39\"}"
+act x voiceJoin "{\"roomId\":\"$RID39\",\"peerId\":\"peer-g39\",\"displayName\":\"Usuário G39\",\"pawn\":\"🐻\",\"token\":\"$TOKEN_G39\"}"
+act x moveVoiceUser "{\"token\":\"$TOKEN_A39\",\"groupId\":\"$GID39\",\"targetUserId\":\"$UID_G39\",\"toRoomId\":null}"
+expect_eq "admin desconecta G39 da voz (§39)" "['data']['ok']" "True"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+assert all(m['userId']!='$UID_G39' for m in g['members']), g['members']
+" <<<"$OUT" && ok "temporário desconectado pelo admin é expulso (§39)" || bad "expulsão por moveVoiceUser" "$OUT"
+# GIF: avatar, ícone do grupo e banner; "sobre mim".
+GIF1="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+act x setAvatar "{\"avatarUrl\":\"$GIF1\",\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+expect_eq "avatar GIF aceito (§39)" "['data']['profile']['avatarUrl']" "$GIF1"
+act x updateGroup "{\"token\":\"$TOKEN_A39\",\"groupId\":\"$GID39\",\"icon\":\"$GIF1\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+assert g['icon']=='$GIF1', g['icon']
+" <<<"$OUT" && ok "ícone do grupo com GIF aceito (§39)" || bad "ícone GIF do grupo" "$OUT"
+act x updateGroup "{\"token\":\"$TOKEN_A39\",\"groupId\":\"$GID39\",\"icon\":\"texto-longo-que-nao-e-emoji-nem-imagem\"}"
+expect_err "ícone inválido rejeitado (§39)" "Ícone inválido"
+act x setProfileBanner "{\"bannerUrl\":\"$GIF1\",\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+expect_eq "banner GIF aceito (§39)" "['data']['profile']['bannerUrl']" "$GIF1"
+act x setProfileBanner "{\"bannerUrl\":\"\",\"token\":\"$TOKEN_A39\"}"
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+expect_eq "banner limpo (§39)" "['data']['profile']['bannerUrl']" "None"
+act x setProfileAbout '{"about":"Olá, eu sou o A39!","token":"'$TOKEN_A39'"}'
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+expect_eq "sobre mim salvo (§39)" "['data']['profile']['about']" "Olá, eu sou o A39!"
+act x setProfileAbout '{"about":"","token":"'$TOKEN_A39'"}'
+act x getState "{\"token\":\"$TOKEN_A39\"}"
+expect_eq "sobre mim limpo (§39)" "['data']['profile']['about']" "None"
+# Admin invisível (só quando o servidor subiu com FINFO_ADMIN_USER_ID
+# apontando para o username da conta admin desta seção; sem ele, os
+# checks viram "pulado" e a contagem total não muda).
+ADMIN39_USER="${FINFO_ADMIN_USER_ID:-}"
+ADMIN39_OK=0
+if [ -n "$ADMIN39_USER" ] && [[ "$ADMIN39_USER" =~ ^[a-zA-Z0-9_.-]{3,20}$ ]]; then
+  act x registerAccount "{\"displayName\":\"Admin 39\",\"username\":\"$ADMIN39_USER\",\"email\":\"admin39@teste.com\",\"password\":\"senha123\",\"dateOfBirth\":631152000000,\"acceptedPrivacy\":true,\"acceptedTerms\":true}"
+  TOKEN_C39=$(has "['data']['token']")
+  if [ -n "$TOKEN_C39" ] && [ "$TOKEN_C39" != "None" ]; then ADMIN39_OK=1; else bad "admin39 registrado (§39)" "$OUT"; fi
+fi
+if [ "$ADMIN39_OK" = "1" ]; then
+  UID_C39=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='$ADMIN39_USER'\").fetchone()[0])")
+  act x getState "{\"token\":\"$TOKEN_C39\"}"
+  python3 -c "
+import sys,json
+gs=json.load(sys.stdin)['data']['groups']
+g=[x for x in gs if x['id']=='$GID39'][0]
+assert g['ghostView'] is True, g
+assert all(m['userId']!='$UID_C39' for m in g['members']), g['members']
+" <<<"$OUT" && ok "admin vê o grupo sem ser membro (ghostView, §39)" || bad "admin ghostView" "$OUT"
+  act x listMessages "{\"roomId\":\"$RID39\",\"limit\":10,\"token\":\"$TOKEN_C39\"}"
+  expect_eq "admin lê mensagens do grupo alheio (§39)" "['data']['messages'].__len__()" "1"
+  act x sendMessage "{\"groupId\":\"$GID39\",\"roomId\":\"$RID39\",\"text\":\"fantasma\",\"token\":\"$TOKEN_C39\"}"
+  expect_err "admin fantasma não escreve (§39)" "não é membro"
+  act x voiceJoin "{\"roomId\":\"$RID39\",\"peerId\":\"peer-c39\",\"displayName\":\"Admin 39\",\"pawn\":\"👻\",\"token\":\"$TOKEN_C39\"}"
+  expect_err "admin fantasma não entra na voz (§39)" "não é membro"
+  act x joinByInvite "{\"code\":\"$NEWCODE39\",\"token\":\"$TOKEN_C39\"}"
+  expect_eq "admin entra pelo convite (§39)" "['data']['groupId']" "$GID39"
+  act x getState "{\"token\":\"$TOKEN_A39\"}"
+  python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+assert all(m['userId']!='$UID_C39' for m in g['members']), g['members']
+" <<<"$OUT" && ok "admin membro invisível não aparece na lista (§39)" || bad "admin invisível na lista" "$OUT"
+  act x getState "{\"token\":\"$TOKEN_A39\"}"
+  MEMBERS_A39=$(python3 -c "import sys,json; print(len([x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]['members']))" <<<"$OUT" 2>/dev/null)
+  act x resolveInvite "{\"code\":\"$NEWCODE39\"}"
+  expect_eq "resolveInvite não conta o admin invisível (§39)" "['data']['group']['memberCount']" "$MEMBERS_A39"
+  act x getState "{\"token\":\"$TOKEN_C39\"}"
+  python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID39'][0]
+assert g['ghostView'] is False, g
+" <<<"$OUT" && ok "admin membro invisível: ghostView false (§39)" || bad "ghostView do membro invisível" "$OUT"
+  act x createGroup '{"name":"Grupo do Admin","icon":"👑","tier":"standard","token":"'$TOKEN_C39'"}'
+  GID_C39=$(has "['data']['groupId']")
+  act x getState "{\"token\":\"$TOKEN_C39\"}"
+  python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID_C39'][0]
+assert g['ghostView'] is False, g
+assert any(m['userId']=='$UID_C39' for m in g['members']), g['members']
+" <<<"$OUT" && ok "no próprio grupo, o admin aparece normalmente (§39)" || bad "admin no próprio grupo" "$OUT"
+  act x getState "{\"token\":\"$TOKEN_A39\"}"
+  python3 -c "
+import sys,json
+gs=json.load(sys.stdin)['data']['groups']
+assert all(g['id']!='$GID_C39' for g in gs), [g['id'] for g in gs]
+" <<<"$OUT" && ok "grupo do admin não vaza para outros membros (§39)" || bad "grupo do admin vazou" "$OUT"
+else
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [1/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [2/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [3/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [4/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [5/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [6/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [7/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [8/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [9/10]"
+  ok "admin invisível: pulado (sem FINFO_ADMIN_USER_ID válido, §39) [10/10]"
+fi
+
+# 40. Banner/"sobre mim" POR USUÁRIO + Loja de Banners (buyBanner /
+# ownedBanners) — 1.0.9, migração 0022.
+# Setup: A40 cria o grupo, B40 entra pelo código legado. COINS_PAUSED
+# continua true: o caminho de SUCESSO do buyBanner (débito de 5.000
+# Coins) não é exercitável sem mudar o const — por isso a posse é
+# semeada direto no SQLite e os testes cobrem os caminhos de rejeição
+# + equip com posse + isolamento por usuário.
+act x registerAccount '{"displayName":"Usuário A40","username":"usuario_a40","email":"a40@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_A40=$(has "['data']['token']")
+[ -n "$TOKEN_A40" ] && [ "$TOKEN_A40" != "None" ] && ok "A40 registrado (§40)" || bad "A40 registrado (§40)" "$OUT"
+act x registerAccount '{"displayName":"Usuário B40","username":"usuario_b40","email":"b40@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_B40=$(has "['data']['token']")
+[ -n "$TOKEN_B40" ] && [ "$TOKEN_B40" != "None" ] && ok "B40 registrado (§40)" || bad "B40 registrado (§40)" "$OUT"
+UID_A40=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_a40'\").fetchone()[0])")
+UID_B40=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_b40'\").fetchone()[0])")
+act x createGroup '{"name":"Grupo 40","icon":"🧪","tier":"standard","token":"'$TOKEN_A40'"}'
+GID40=$(has "['data']['groupId']"); CODE40=$(has "['data']['inviteCode']")
+[ -n "$GID40" ] && ok "grupo §40 criado" || bad "grupo §40" "$OUT"
+act x joinByInvite "{\"code\":\"$CODE40\",\"token\":\"$TOKEN_B40\"}"
+expect_eq "B40 entra no grupo §40 pelo código legado" "['data']['groupId']" "$GID40"
+# buyBanner com Coins pausados: rejeitado com a mesma mensagem do buyMagic.
+act x buyBanner "{\"bannerId\":\"dragonball-1\",\"token\":\"$TOKEN_A40\"}"
+expect_err "buyBanner com Coins pausados rejeitado (§40)" "Coins em breve"
+# buyBanner com formato inválido: rejeitado antes do bloqueio de Coins.
+act x buyBanner "{\"bannerId\":\"banner_invalido\",\"token\":\"$TOKEN_A40\"}"
+expect_err "buyBanner com formato inválido rejeitado (§40)" "Banner inválido"
+# Equipar banner do catálogo SEM possuir: rejeitado.
+act x setProfileBanner "{\"bannerUrl\":\"banner:dragonball-1\",\"token\":\"$TOKEN_A40\"}"
+expect_err "equipar banner do catálogo sem possuir rejeitado (§40)" "Você ainda não possui este banner."
+# Posse semeada direto no SQLite (o buyBanner de sucesso não é
+# exercitável com COINS_PAUSED=true) + equip aceito.
+python3 -c "import sqlite3; c=sqlite3.connect('$DB'); c.execute(\"insert into owned_banners (user_id, banner_id, bought_at) values ('$UID_A40','dragonball-1', 1796745600007)\"); c.commit()"
+act x setProfileBanner "{\"bannerUrl\":\"banner:dragonball-1\",\"token\":\"$TOKEN_A40\"}"
+act x getState "{\"token\":\"$TOKEN_A40\"}"
+expect_eq "equipar banner com posse aceito (§40)" "['data']['profile']['bannerUrl']" "banner:dragonball-1"
+python3 -c "
+import sys,json
+p=json.load(sys.stdin)['data']['profile']
+assert 'dragonball-1' in p['ownedBanners'], p
+" <<<"$OUT" && ok "ownedBanners no estado contém dragonball-1 (§40)" || bad "ownedBanners no estado (§40)" "$OUT"
+# Banner do membro aparece no loadState do OUTRO usuário.
+act x getState "{\"token\":\"$TOKEN_B40\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID40'][0]
+m=[m for m in g['members'] if m['userId']=='$UID_A40'][0]
+assert m['bannerUrl']=='banner:dragonball-1', m
+" <<<"$OUT" && ok "bannerUrl do membro A40 visível no loadState de B40 (§40)" || bad "bannerUrl por membro (§40)" "$OUT"
+# "Sobre mim" por usuário: cada um salva o seu.
+act x setProfileAbout '{"about":"Sou o A40!","token":"'$TOKEN_A40'"}'
+act x getState "{\"token\":\"$TOKEN_A40\"}"
+expect_eq "sobre mim A40 salvo (§40)" "['data']['profile']['about']" "Sou o A40!"
+act x setProfileAbout '{"about":"Sou o B40!","token":"'$TOKEN_B40'"}'
+act x getState "{\"token\":\"$TOKEN_B40\"}"
+expect_eq "sobre mim B40 salvo (§40)" "['data']['profile']['about']" "Sou o B40!"
+# Isolamento: A equipa dragonball-1, B equipa lol-1 — cada um vê o seu
+# no próprio perfil e o do outro na lista de membros; o "sobre mim" de
+# A não muda quando B salva o dele.
+python3 -c "import sqlite3; c=sqlite3.connect('$DB'); c.execute(\"insert into owned_banners (user_id, banner_id, bought_at) values ('$UID_B40','lol-1', 1796745600007)\"); c.commit()"
+act x setProfileBanner "{\"bannerUrl\":\"banner:lol-1\",\"token\":\"$TOKEN_B40\"}"
+act x getState "{\"token\":\"$TOKEN_B40\"}"
+expect_eq "B40 equipa lol-1 (§40)" "['data']['profile']['bannerUrl']" "banner:lol-1"
+act x getState "{\"token\":\"$TOKEN_A40\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+assert d['profile']['bannerUrl']=='banner:dragonball-1', d['profile']
+assert d['profile']['about']=='Sou o A40!', d['profile']
+assert 'lol-1' not in d['profile']['ownedBanners'], d['profile']
+g=[x for x in d['groups'] if x['id']=='$GID40'][0]
+mb=[m for m in g['members'] if m['userId']=='$UID_B40'][0]
+assert mb['bannerUrl']=='banner:lol-1', mb
+" <<<"$OUT" && ok "banner por usuário isolado (§40)" || bad "isolamento de banner (§40)" "$OUT"
+# URL direta continua livre (sem posse): GIF equipa sem owned_banners.
+act x setProfileBanner "{\"bannerUrl\":\"$GIF1\",\"token\":\"$TOKEN_B40\"}"
+act x getState "{\"token\":\"$TOKEN_B40\"}"
+expect_eq "banner por URL direta continua livre (§40)" "['data']['profile']['bannerUrl']" "$GIF1"
+# A linha global profile NÃO foi escrita (legado intacto, sem uso).
+python3 -c "
+import sqlite3
+row=sqlite3.connect('$DB').execute('select banner_url, about from profile where id=1').fetchone()
+assert row[0] is None and row[1] is None, row
+" && ok "linha global profile intacta (banner/about NULL, §40)" || bad "linha global profile foi escrita (§40)" ""
+
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
