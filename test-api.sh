@@ -1653,6 +1653,544 @@ grep -q "18 anos" /tmp/finfo-termos.html && grep -q "Allef Oliveira" /tmp/finfo-
 grep -q "Limitação de responsabilidade" /tmp/finfo-termos.html && ok "GET /termos: conteúdo do .md (não o fallback)" || bad "GET /termos .md" "$(head -c 200 /tmp/finfo-termos.html)"
 [ "$(wc -c < /tmp/finfo-termos.html)" -gt 1000 ] && ok "GET /termos: conteúdo real (não em branco)" || bad "GET /termos tamanho" ""
 
+# 36. Menus de contexto estilo Discord (1.0.6): categorias, eventos,
+# pastas, notas/apelidos, bloqueio, perfil por servidor, silêncio e
+# leitura, mover na voz, chamada 1:1, pedido de transmissão, denúncias,
+# sair/transferir admin, código de verificação e exportação/exclusão.
+# Setup próprio: E36 cria o grupo (admin), F36 entra pelo convite.
+act x registerAccount '{"displayName":"Usuário E36","username":"usuario_e36","email":"e36@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_E36=$(has "['data']['token']")
+[ -n "$TOKEN_E36" ] && [ "$TOKEN_E36" != "None" ] && ok "E36 registrado (§36)" || bad "E36 registrado (§36)" "$OUT"
+act x registerAccount '{"displayName":"Usuário F36","username":"usuario_f36","email":"f36@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_F36=$(has "['data']['token']")
+[ -n "$TOKEN_F36" ] && [ "$TOKEN_F36" != "None" ] && ok "F36 registrado (§36)" || bad "F36 registrado (§36)" "$OUT"
+UID_E36=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_e36'\").fetchone()[0])")
+UID_F36=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_f36'\").fetchone()[0])")
+act x createGroup '{"name":"Grupo 36","icon":"🧪","tier":"standard","token":"'$TOKEN_E36'"}'
+GID36=$(has "['data']['groupId']"); CODE36=$(has "['data']['inviteCode']")
+[ -n "$GID36" ] && ok "grupo §36 criado" || bad "grupo §36" "$OUT"
+act x joinByInvite "{\"code\":\"$CODE36\",\"token\":\"$TOKEN_F36\"}"
+expect_eq "F36 entra no grupo (§36)" "['data']['groupId']" "$GID36"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+RID36=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([r['id'] for g in d['data']['groups'] if g['id']=='$GID36' for r in g['rooms']][0])" <<<"$OUT" 2>/dev/null)
+MID_E36=$(python3 -c "import sys,json; d=json.load(sys.stdin); print([m['id'] for g in d['data']['groups'] if g['id']=='$GID36' for m in g['members'] if m['isSelf']][0])" <<<"$OUT" 2>/dev/null)
+MID_F36=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from members where group_id='$GID36' and user_id='$UID_F36'\").fetchone()[0])")
+[ -n "$RID36" ] && [ -n "$MID_E36" ] && [ -n "$MID_F36" ] && ok "ids §36: sala/membros" || bad "ids §36" "$OUT"
+# Migração 0019: todas as tabelas novas existem, com as colunas novas.
+python3 - <<PYEOF
+import sqlite3
+c = sqlite3.connect("$DB")
+tables = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+for t in ["room_categories","group_events","event_rsvps","group_folders","group_folder_items","user_notes","friend_nicknames","user_blocks","member_profiles","user_group_settings","user_room_settings","user_room_read","server_reports","calls","notifications"]:
+    assert t in tables, t
+assert "category_id" in [r[1] for r in c.execute("pragma table_info(rooms)")], "rooms.category_id"
+assert "user_id" in [r[1] for r in c.execute("pragma table_info(voice_participants)")], "voice_participants.user_id"
+print("migração 0019 ok")
+PYEOF
+[ "$?" == "0" ] && ok "migração 0019: tabelas + colunas no banco" || bad "migração 0019" ""
+# Código de verificação: formato 4x4 dígitos, determinístico, igual no
+# membro visto pelo outro usuário.
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+CODE_E36=$(has "['data']['myVerificationCode']")
+python3 -c "
+import re
+assert re.fullmatch(r'[0-9]{4} [0-9]{4} [0-9]{4} [0-9]{4}', '''$CODE_E36'''), '''$CODE_E36'''
+" && ok "código de verificação: formato 4x4 dígitos" || bad "código de verificação formato" "$CODE_E36"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+[ "$(has "['data']['myVerificationCode']")" == "$CODE_E36" ] && ok "código de verificação determinístico" || bad "código de verificação determinístico" "$OUT"
+act x getState "{\"token\":\"$TOKEN_F36\"}"
+CODE_F36=$(has "['data']['myVerificationCode']")
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+f=[m for m in g['members'] if m['userId']=='$UID_F36'][0]
+assert f['verificationCode']=='$CODE_F36', f
+" <<<"$OUT" && ok "memberShape.verificationCode de F36 visto por E36" || bad "verificationCode no membro" "$OUT"
+# Categorias de salas: criar/renomear/mover sala/apagar; não-admin rejeitado.
+act x createCategory "{\"groupId\":\"$GID36\",\"name\":\"Geral\",\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 (membro comum) não cria categoria" "Só o admin ou quem tem permissão"
+act x createCategory "{\"groupId\":\"$GID36\",\"name\":\"Geral\",\"token\":\"$TOKEN_E36\"}"
+CAT36=$(has "['data']['categoryId']")
+[ -n "$CAT36" ] && [ "$CAT36" != "None" ] && ok "E36 cria categoria ($CAT36)" || bad "criar categoria" "$OUT"
+act x renameCategory "{\"groupId\":\"$GID36\",\"categoryId\":\"$CAT36\",\"name\":\"Principal\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert [c['name'] for c in g['categories']]==['Principal'], g['categories']
+" <<<"$OUT" && ok "categoria renomeada" || bad "renomear categoria" "$OUT"
+act x setRoomCategory "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36\",\"categoryId\":\"$CAT36\",\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 não move sala para categoria" "Só o admin ou quem tem permissão"
+act x setRoomCategory "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36\",\"categoryId\":\"$CAT36\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+r=[x for x in g['rooms'] if x['id']=='$RID36'][0]
+assert r['categoryId']=='$CAT36', r
+" <<<"$OUT" && ok "sala movida para a categoria" || bad "mover sala para categoria" "$OUT"
+act x setRoomCategory "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36\",\"categoryId\":\"cat-inexistente\",\"token\":\"$TOKEN_E36\"}"
+expect_err "categoria inexistente rejeitada" "não encontrada"
+act x deleteCategory "{\"groupId\":\"$GID36\",\"categoryId\":\"$CAT36\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+r=[x for x in g['rooms'] if x['id']=='$RID36'][0]
+assert g['categories']==[] and r['categoryId'] is None, (g['categories'], r)
+" <<<"$OUT" && ok "apagar categoria: sala fica sem categoria" || bad "apagar categoria" "$OUT"
+# Salas: criar/renomear/apagar só admin ou com permissão de tags.
+act x saveRoom "{\"groupId\":\"$GID36\",\"roomId\":null,\"name\":\"Sala Extra\",\"restricted\":false,\"allowedTagIds\":[],\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 não cria sala" "Só o admin ou quem tem permissão"
+act x saveRoom "{\"groupId\":\"$GID36\",\"roomId\":null,\"name\":\"Sala Extra\",\"restricted\":false,\"allowedTagIds\":[],\"token\":\"$TOKEN_E36\"}"
+RID36B=$(has "['data']['roomId']")
+[ -n "$RID36B" ] && [ "$RID36B" != "None" ] && ok "E36 cria sala extra ($RID36B)" || bad "criar sala extra" "$OUT"
+act x deleteRoom "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36B\",\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 não apaga sala" "Só o admin ou quem tem permissão"
+act x saveRoom "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36B\",\"name\":\"Sala Extra 2\",\"restricted\":false,\"allowedTagIds\":[],\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 não renomeia sala" "Só o admin ou quem tem permissão"
+# Eventos: criar (membro pode), RSVP, apagar (criador e admin).
+FUTURE=$(( $(date +%s)*1000 + 3600000 )); PAST=$(( $(date +%s)*1000 - 60000 ))
+act x createEvent "{\"groupId\":\"$GID36\",\"name\":\"Evento passado\",\"startsAt\":$PAST,\"token\":\"$TOKEN_F36\"}"
+expect_err "evento no passado rejeitado" "futuro"
+act x createEvent "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36\",\"name\":\"Noite de jogos\",\"description\":\"Vamos jogar\",\"startsAt\":$FUTURE,\"token\":\"$TOKEN_F36\"}"
+EVT36=$(has "['data']['eventId']")
+[ -n "$EVT36" ] && [ "$EVT36" != "None" ] && ok "F36 cria evento ($EVT36)" || bad "criar evento" "$OUT"
+act x getState "{\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+e=[x for x in g['events'] if x['id']=='$EVT36'][0]
+assert e['name']=='Noite de jogos' and e['roomId']=='$RID36', e
+assert e['createdByName']=='Usuário F36' and e['myRsvp']=='none' and e['rsvpCount']==0, e
+" <<<"$OUT" && ok "evento aparece no estado" || bad "evento no estado" "$OUT"
+act x rsvpEvent "{\"eventId\":\"$EVT36\",\"status\":\"going\",\"token\":\"$TOKEN_F36\"}"
+expect_eq "RSVP going ok" "['data']['ok']" "True"
+act x rsvpEvent "{\"eventId\":\"$EVT36\",\"status\":\"interested\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+e=[x for x in g['events'] if x['id']=='$EVT36'][0]
+assert e['rsvpCount']==2 and e['myRsvp']=='interested', e
+" <<<"$OUT" && ok "RSVP: 2 confirmados, meu é interested" || bad "RSVP contagem" "$OUT"
+act x rsvpEvent "{\"eventId\":\"$EVT36\",\"status\":\"none\",\"token\":\"$TOKEN_F36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+e=[x for x in g['events'] if x['id']=='$EVT36'][0]
+assert e['rsvpCount']==1, e
+" <<<"$OUT" && ok "RSVP none remove (volta a 1)" || bad "RSVP none" "$OUT"
+act x deleteEvent "{\"groupId\":\"$GID36\",\"eventId\":\"$EVT36\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+expect_eq "admin apaga evento do membro" "['data']['groups'][0]['events'].__len__()" "0"
+act x createEvent "{\"groupId\":\"$GID36\",\"name\":\"Evento do admin\",\"startsAt\":$FUTURE,\"token\":\"$TOKEN_E36\"}"
+EVT36B=$(has "['data']['eventId']")
+act x deleteEvent "{\"groupId\":\"$GID36\",\"eventId\":\"$EVT36B\",\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 não apaga evento do admin" "Só quem criou"
+act x deleteEvent "{\"groupId\":\"$GID36\",\"eventId\":\"$EVT36B\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+expect_eq "criador apaga o próprio evento" "['data']['groups'][0]['events'].__len__()" "0"
+# Pastas de grupos: criar/mover/remover/renomear/apagar; pasta alheia rejeitada.
+act x createGroupFolder "{\"name\":\"Jogos\",\"token\":\"$TOKEN_E36\"}"
+FLD36=$(has "['data']['folderId']")
+[ -n "$FLD36" ] && [ "$FLD36" != "None" ] && ok "E36 cria pasta ($FLD36)" || bad "criar pasta" "$OUT"
+act x moveGroupToFolder "{\"groupId\":\"$GID36\",\"folderId\":\"$FLD36\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+fs=json.load(sys.stdin)['data']['folders']
+assert len(fs)==1 and fs[0]['groupIds']==['$GID36'], fs
+" <<<"$OUT" && ok "grupo na pasta (estado)" || bad "mover grupo para pasta" "$OUT"
+act x moveGroupToFolder "{\"groupId\":\"$GID36\",\"folderId\":\"$FLD36\",\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 não move grupo para pasta de E36" "Pasta não encontrada"
+act x moveGroupToFolder "{\"groupId\":\"$GID36\",\"folderId\":null,\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+fs=json.load(sys.stdin)['data']['folders']
+assert len(fs)==1 and fs[0]['groupIds']==[], fs
+" <<<"$OUT" && ok "grupo removido da pasta" || bad "remover grupo da pasta" "$OUT"
+act x renameGroupFolder "{\"folderId\":\"$FLD36\",\"name\":\"Diversão\",\"token\":\"$TOKEN_F36\"}"
+expect_err "F36 não renomeia pasta de E36" "Pasta não encontrada"
+act x renameGroupFolder "{\"folderId\":\"$FLD36\",\"name\":\"Diversão\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+expect_eq "pasta renomeada" "['data']['folders'][0]['name']" "Diversão"
+act x deleteGroupFolder "{\"folderId\":\"$FLD36\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+expect_eq "pasta apagada" "['data']['folders'].__len__()" "0"
+# Nota + apelido de amigo: set/get via getState, apagar com vazio.
+act x setUserNote "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\",\"note\":\"Anotação sobre F\"}"
+expect_eq "nota ok" "['data']['ok']" "True"
+act x setUserNote "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_E36\",\"note\":\"eu\"}"
+expect_err "nota sobre si mesmo rejeitada" "si mesmo"
+act x setFriendNickname "{\"token\":\"$TOKEN_E36\",\"friendUserId\":\"$UID_F36\",\"nickname\":\"Amigão\"}"
+expect_eq "apelido de amigo ok" "['data']['ok']" "True"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+f=[m for m in g['members'] if m['userId']=='$UID_F36'][0]
+assert f['note']=='Anotação sobre F' and f['friendNickname']=='Amigão', f
+" <<<"$OUT" && ok "nota + apelido aparecem no membro" || bad "nota/apelido no membro" "$OUT"
+act x setUserNote "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\",\"note\":\"   \"}"
+act x setFriendNickname "{\"token\":\"$TOKEN_E36\",\"friendUserId\":\"$UID_F36\",\"nickname\":\"\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+f=[m for m in g['members'] if m['userId']=='$UID_F36'][0]
+assert f['note'] is None and f['friendNickname'] is None, f
+" <<<"$OUT" && ok "nota + apelido apagados com vazio" || bad "apagar nota/apelido" "$OUT"
+# Bloqueio: bloqueado não manda PV, não pede amizade, não liga; ignore não bloqueia.
+act x blockUser "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\",\"kind\":\"block\"}"
+expect_eq "bloquear ok" "['data']['ok']" "True"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+expect_eq "blockedUserIds tem F36" "['data']['blockedUserIds'].__contains__('$UID_F36')" "True"
+act x sendPv "{\"peerId\":\"$MID_E36\",\"text\":\"oi bloqueado\",\"token\":\"$TOKEN_F36\"}"
+expect_err "bloqueado não manda PV" "bloqueou você"
+act x sendFriendRequestByUserId "{\"token\":\"$TOKEN_F36\",\"userId\":\"$UID_E36\"}"
+expect_err "bloqueado não pede amizade" "bloqueou você"
+act x startCall "{\"token\":\"$TOKEN_F36\",\"targetUserId\":\"$UID_E36\"}"
+expect_err "bloqueado não liga" "bloqueou você"
+act x unblockUser "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\"}"
+act x sendPv "{\"peerId\":\"$MID_E36\",\"text\":\"oi desbloqueado\",\"token\":\"$TOKEN_F36\"}"
+expect_eq "desbloqueado manda PV" "['data']['ok']" "True"
+act x blockUser "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\",\"kind\":\"ignore\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+expect_eq "ignoredUserIds tem F36" "['data']['ignoredUserIds'].__contains__('$UID_F36')" "True"
+act x sendPv "{\"peerId\":\"$MID_E36\",\"text\":\"oi ignorado (passa)\",\"token\":\"$TOKEN_F36\"}"
+expect_eq "ignore NÃO bloqueia PV" "['data']['ok']" "True"
+act x unblockUser "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\"}"
+# Perfil por servidor: apelido aparece no name, baseName preservado; só admin muda o alheio.
+act x setMyServerProfile "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"nickname\":\"Chefe\",\"avatarUrl\":null}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+me=[m for m in g['members'] if m['isSelf']][0]
+assert me['name']=='Chefe' and me['baseName']=='Usuário E36 (Fundador)', me
+assert g['myServerProfile']['nickname']=='Chefe', g['myServerProfile']
+" <<<"$OUT" && ok "meu apelido por servidor aparece no name" || bad "apelido por servidor (meu)" "$OUT"
+act x setServerNickname "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_E36\",\"nickname\":\"X\"}"
+expect_err "F36 não muda apelido (só admin)" "Só o admin"
+act x setServerNickname "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_F36\",\"nickname\":\"Parceiro\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+f=[m for m in g['members'] if m['userId']=='$UID_F36'][0]
+assert f['name']=='Parceiro' and f['baseName']=='Usuário F36', f
+" <<<"$OUT" && ok "admin muda apelido do membro (name/baseName)" || bad "apelido por servidor (admin)" "$OUT"
+act x setServerNickname "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_F36\",\"nickname\":\"\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+f=[m for m in g['members'] if m['userId']=='$UID_F36'][0]
+assert f['name']=='Usuário F36', f
+" <<<"$OUT" && ok "apelido do membro limpo com vazio" || bad "limpar apelido do membro" "$OUT"
+act x setMyServerProfile "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"nickname\":null,\"avatarUrl\":null}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+me=[m for m in g['members'] if m['isSelf']][0]
+assert me['name']=='Usuário E36 (Fundador)' and g['myServerProfile']['nickname'] is None, (me, g['myServerProfile'])
+" <<<"$OUT" && ok "meu perfil por servidor limpo" || bad "limpar meu perfil por servidor" "$OUT"
+# Convidar para o grupo por PV + editar o grupo (só admin).
+act x inviteUserToGroup "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_F36\"}"
+expect_eq "convidar para o grupo ok" "['data']['ok']" "True"
+act x listPv "{\"peerId\":\"$MID_E36\",\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+ms=json.load(sys.stdin)['data']['messages']
+last=ms[-1]['text']
+assert 'Grupo 36' in last and ('/invite/$CODE36' in last), last
+" <<<"$OUT" && ok "PV do convite tem nome do grupo + link" || bad "PV do convite" "$OUT"
+act x updateGroup "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\",\"name\":\"Novo Nome\"}"
+expect_err "F36 não edita o grupo" "Só o admin"
+act x updateGroup "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"name\":\"Grupo 36 Novo\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert g['name']=='Grupo 36 Novo', g
+" <<<"$OUT" && ok "admin renomeia o grupo" || bad "renomear grupo" "$OUT"
+# Silêncio/notificações/esconder silenciados (set + get via getState).
+MUTE_UNTIL=$(( $(date +%s)*1000 + 7200000 ))
+act x setGroupMute "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"mutedUntil\":$MUTE_UNTIL}"
+expect_eq "silenciar grupo ok" "['data']['ok']" "True"
+act x setGroupNotifications "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"level\":\"mentions\"}"
+expect_eq "notificações mentions ok" "['data']['ok']" "True"
+act x setHideMutedChannels "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"hide\":true}"
+expect_eq "esconder silenciados ok" "['data']['ok']" "True"
+act x setRoomMuted "{\"token\":\"$TOKEN_E36\",\"roomId\":\"$RID36\",\"muted\":true}"
+expect_eq "silenciar sala ok" "['data']['ok']" "True"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert g['mySettings']['mutedUntil']==$MUTE_UNTIL, g['mySettings']
+assert g['mySettings']['notifications']=='mentions', g['mySettings']
+assert g['mySettings']['hideMutedChannels'] is True, g['mySettings']
+r=[x for x in g['rooms'] if x['id']=='$RID36'][0]
+assert r['muted'] is True, r
+" <<<"$OUT" && ok "mySettings + sala silenciada no estado" || bad "mySettings/sala silenciada" "$OUT"
+act x setGroupMute "{\"token\":\"$TOKEN_D\",\"groupId\":\"$GID36\",\"mutedUntil\":null}"
+expect_err "não-membro não silencia o grupo" "não é membro"
+# Marcar como lida: unread some.
+act x sendMessage "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36\",\"text\":\"Mensagem para ler\",\"token\":\"$TOKEN_F36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+r=[x for x in g['rooms'] if x['id']=='$RID36'][0]
+assert r['unread'] is True and r['lastMessageAt'] is not None, r
+" <<<"$OUT" && ok "sala com mensagem nova fica unread" || bad "unread após mensagem" "$OUT"
+act x markRoomRead "{\"token\":\"$TOKEN_E36\",\"roomId\":\"$RID36\"}"
+expect_eq "marcar sala como lida ok" "['data']['ok']" "True"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+r=[x for x in g['rooms'] if x['id']=='$RID36'][0]
+assert r['unread'] is False, r
+" <<<"$OUT" && ok "unread some após markRoomRead" || bad "unread após markRoomRead" "$OUT"
+act x sendMessage "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36\",\"text\":\"Outra mensagem\",\"token\":\"$TOKEN_F36\"}"
+act x markGroupRead "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\"}"
+expect_eq "marcar grupo como lido ok" "['data']['ok']" "True"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert all(r['unread'] is False for r in g['rooms']), g['rooms']
+" <<<"$OUT" && ok "unread some após markGroupRead" || bad "unread após markGroupRead" "$OUT"
+# Mover usuário na voz: sinal "move" e "disconnect" chegam via signalPoll.
+act x voiceJoin "{\"roomId\":\"$RID36\",\"peerId\":\"peer-f36\",\"displayName\":\"Usuário F36\",\"pawn\":\"👤\",\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+ps=json.load(sys.stdin)['data']['participants']
+assert any(p['userId']=='$UID_F36' for p in ps), ps
+" <<<"$OUT" && ok "voiceJoin grava userId no participante" || bad "voiceJoin userId" "$OUT"
+act x moveVoiceUser "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_E36\",\"toRoomId\":\"$RID36B\"}"
+expect_err "F36 não move usuário na voz" "Só o admin ou quem tem permissão"
+act x moveVoiceUser "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_E36\",\"toRoomId\":\"$RID36B\"}"
+expect_err "mover quem não está na voz rejeitado" "não está em nenhuma sala de voz"
+act x moveVoiceUser "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_F36\",\"toRoomId\":\"$RID36B\"}"
+expect_eq "mover F36 para a Sala Extra ok" "['data']['ok']" "True"
+act x signalPoll "{\"roomId\":\"$RID36\",\"peerId\":\"peer-f36\",\"sinceId\":0,\"token\":\"$TOKEN_F36\"}"
+LAST_SIG=$(python3 -c "import sys,json; ss=json.load(sys.stdin)['data']['signals']; print(ss[-1]['id'])" <<<"$OUT")
+python3 -c "
+import sys,json
+ss=json.load(sys.stdin)['data']['signals']
+assert any(s['kind']=='move' and json.loads(s['payload'])=={'toRoomId':'$RID36B'} for s in ss), ss
+" <<<"$OUT" && ok "sinal move entregue na sala atual" || bad "sinal move" "$OUT"
+act x moveVoiceUser "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_F36\",\"toRoomId\":null}"
+expect_eq "desconectar F36 da voz ok" "['data']['ok']" "True"
+act x signalPoll "{\"roomId\":\"$RID36\",\"peerId\":\"peer-f36\",\"sinceId\":$LAST_SIG,\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+ss=json.load(sys.stdin)['data']['signals']
+assert any(s['kind']=='disconnect' for s in ss), ss
+" <<<"$OUT" && ok "sinal disconnect entregue" || bad "sinal disconnect" "$OUT"
+act x voiceLeave "{\"roomId\":\"$RID36\",\"peerId\":\"peer-f36\",\"token\":\"$TOKEN_F36\"}"
+expect_eq "F36 sai da voz (limpeza)" "['data']['ok']" "True"
+# Chamada 1:1: start/respond/accept/end + duplicata + voz na sala da chamada.
+act x startCall "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\"}"
+CALL36=$(has "['data']['callId']")
+[ -n "$CALL36" ] && [ "$CALL36" != "None" ] && ok "chamada criada ($CALL36)" || bad "startCall" "$OUT"
+act x startCall "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\"}"
+expect_eq "chamada duplicada devolve o mesmo callId" "['data']['callId']" "$CALL36"
+act x respondCall "{\"token\":\"$TOKEN_E36\",\"callId\":\"$CALL36\",\"accept\":true}"
+expect_err "quem ligou não responde a própria chamada" "Só quem recebeu"
+act x listNotifications "{\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+ns=json.load(sys.stdin)['data']['notifications']
+assert any(n['kind']=='call-invite' and '$CALL36' in n['payload'] for n in ns), ns
+" <<<"$OUT" && ok "convite da chamada chega nas notificações" || bad "call-invite na lista" "$OUT"
+act x respondCall "{\"token\":\"$TOKEN_F36\",\"callId\":\"$CALL36\",\"accept\":true}"
+expect_eq "F36 aceita a chamada" "['data']['status']" "accepted"
+act x voiceJoin "{\"roomId\":\"call-$CALL36\",\"peerId\":\"peer-e36\",\"displayName\":\"Usuário E36\",\"pawn\":\"👤\",\"token\":\"$TOKEN_E36\"}"
+act x voiceJoin "{\"roomId\":\"call-$CALL36\",\"peerId\":\"peer-f36\",\"displayName\":\"Usuário F36\",\"pawn\":\"👤\",\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+ps=json.load(sys.stdin)['data']['participants']
+assert len(ps)==2 and {p['userId'] for p in ps}=={'$UID_E36','$UID_F36'}, ps
+" <<<"$OUT" && ok "voz na sala da chamada: 2 participantes com userId" || bad "voz na chamada" "$OUT"
+act x signalSend "{\"roomId\":\"call-$CALL36\",\"fromPeer\":\"peer-e36\",\"toPeer\":\"peer-f36\",\"kind\":\"offer\",\"payload\":\"{\\\"type\\\":\\\"offer\\\"}\",\"token\":\"$TOKEN_E36\"}"
+expect_eq "sinal na sala da chamada ok" "['data']['ok']" "True"
+act x signalPoll "{\"roomId\":\"call-$CALL36\",\"peerId\":\"peer-f36\",\"sinceId\":0,\"token\":\"$TOKEN_F36\"}"
+expect_eq "sinal da chamada chega" "['data']['signals'].__len__()" "1"
+act x endCall "{\"token\":\"$TOKEN_E36\",\"callId\":\"$CALL36\"}"
+expect_eq "encerrar chamada ok" "['data']['ok']" "True"
+python3 - <<PYEOF
+import sqlite3
+c = sqlite3.connect("$DB")
+n = c.execute("select count(*) from voice_signals where room_id=? and kind='call-end'", ("call-$CALL36",)).fetchone()[0]
+assert n == 1, n
+n2 = c.execute("select count(*) from voice_participants where room_id=?", ("call-$CALL36",)).fetchone()[0]
+assert n2 == 0, n2
+print("call-end ok")
+PYEOF
+[ "$?" == "0" ] && ok "endCall: sinal call-end + participantes limpos" || bad "endCall no banco" ""
+act x startCall "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\"}"
+CALL36B=$(has "['data']['callId']")
+[ "$CALL36B" != "$CALL36" ] && [ -n "$CALL36B" ] && ok "nova chamada após encerrar tem outro id" || bad "nova chamada id" "$CALL36B"
+act x respondCall "{\"token\":\"$TOKEN_F36\",\"callId\":\"$CALL36B\",\"accept\":false}"
+expect_eq "F36 recusa a segunda chamada" "['data']['status']" "declined"
+act x startCall "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_E36\"}"
+expect_err "ligar para si mesmo rejeitado" "si mesmo"
+# Pedido de transmissão: send/respond + payload; sem grupo/amizade rejeitado.
+act x requestStream "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\",\"groupId\":\"$GID36\",\"roomId\":\"$RID36\"}"
+NTF36=$(has "['data']['notificationId']")
+[ -n "$NTF36" ] && [ "$NTF36" != "None" ] && ok "pedido de transmissão criado ($NTF36)" || bad "requestStream" "$OUT"
+act x listNotifications "{\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+ns=json.load(sys.stdin)['data']['notifications']
+assert any(n['id']=='$NTF36' and n['kind']=='stream-request' for n in ns), ns
+" <<<"$OUT" && ok "pedido aparece nas notificações de F36" || bad "stream-request na lista" "$OUT"
+act x respondStreamRequest "{\"token\":\"$TOKEN_F36\",\"notificationId\":\"$NTF36\",\"accept\":true}"
+expect_eq "responder stream: fromUserId" "['data']['payload']['fromUserId']" "$UID_E36"
+expect_eq "responder stream: groupId" "['data']['payload']['groupId']" "$GID36"
+act x respondStreamRequest "{\"token\":\"$TOKEN_F36\",\"notificationId\":\"$NTF36\",\"accept\":true}"
+expect_err "responder stream duas vezes rejeitado" "já foi respondido"
+act x requestStream "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_E36\"}"
+expect_err "pedir stream para si mesmo rejeitado" "si mesmo"
+act x requestStream "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_D\"}"
+expect_err "pedir stream sem grupo/amizade rejeitado" "compartilhar um grupo ou serem amigos"
+act x dismissNotification "{\"token\":\"$TOKEN_E36\",\"notificationId\":\"$NTF36\"}"
+expect_err "dispensar notificação alheia rejeitado" "não encontrada"
+# Dispensar notificação: some da lista de pendentes.
+act x listNotifications "{\"token\":\"$TOKEN_F36\"}"
+NTF_CALL2=$(python3 -c "
+import sys,json
+ns=json.load(sys.stdin)['data']['notifications']
+xs=[n['id'] for n in ns if n['kind']=='call-invite' and '$CALL36B' in n['payload']]
+print(xs[0] if xs else '')
+" <<<"$OUT")
+[ -n "$NTF_CALL2" ] && ok "convite da 2ª chamada na lista ($NTF_CALL2)" || bad "convite 2ª chamada" "$OUT"
+act x dismissNotification "{\"token\":\"$TOKEN_F36\",\"notificationId\":\"$NTF_CALL2\"}"
+expect_eq "dispensar notificação ok" "['data']['ok']" "True"
+act x listNotifications "{\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+ns=json.load(sys.stdin)['data']['notifications']
+assert all(n['id']!='$NTF_CALL2' for n in ns), ns
+" <<<"$OUT" && ok "notificação dispensada some da lista" || bad "dismiss na lista" "$OUT"
+# Denúncia de servidor: reportar, listar (só admin) e resolver.
+act x reportServer "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\",\"reason\":\"Teste de denúncia\",\"details\":\"detalhes\"}"
+REP36=$(has "['data']['reportId']")
+[ -n "$REP36" ] && [ "$REP36" != "None" ] && ok "denúncia criada ($REP36)" || bad "reportServer" "$OUT"
+act x listServerReports "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\"}"
+expect_err "F36 não lista denúncias (só admin)" "Só o admin"
+act x listServerReports "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\"}"
+expect_eq "admin lista 1 denúncia" "['data']['reports'].__len__()" "1"
+expect_eq "denúncia: relator" "['data']['reports'][0]['reporterName']" "Usuário F36"
+expect_eq "denúncia: motivo" "['data']['reports'][0]['reason']" "Teste de denúncia"
+act x resolveServerReport "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\",\"reportId\":\"$REP36\",\"status\":\"resolved\"}"
+expect_err "F36 não resolve denúncia" "Só o admin"
+act x resolveServerReport "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"reportId\":\"$REP36\",\"status\":\"resolved\"}"
+expect_eq "admin resolve denúncia" "['data']['ok']" "True"
+act x listServerReports "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\"}"
+expect_eq "denúncia resolvida" "['data']['reports'][0]['status']" "resolved"
+# Exportação LGPD com as seções novas (1.0.6).
+act x setUserNote "{\"token\":\"$TOKEN_E36\",\"targetUserId\":\"$UID_F36\",\"note\":\"Nota para exportar\"}"
+act x exportMyData "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+for k in ['notes','friendNicknames','blocks','serverProfiles','groupSettings','roomSettings','readState','myEvents','myRsvps','folders','myReports','calls','notifications']:
+    assert k in d, k
+assert any(n['targetUserId']=='$UID_F36' for n in d['notes']), d['notes']
+assert len(d['calls'])==2, d['calls']
+" <<<"$OUT" && ok "exportMyData: seções 1.0.6 + nota + 2 chamadas" || bad "exportMyData 1.0.6" "$OUT"
+# Sair do grupo / transferir admin: membro sai, único admin é rejeitado, transferência resolve.
+act x leaveGroup "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\"}"
+act x getState "{\"token\":\"$TOKEN_F36\"}"
+expect_eq "F36 saiu do grupo" "['data']['groups'].__len__()" "0"
+act x joinByInvite "{\"code\":\"$CODE36\",\"token\":\"$TOKEN_F36\"}"
+expect_eq "F36 volta ao grupo" "['data']['groupId']" "$GID36"
+act x leaveGroup "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\"}"
+expect_err "único admin não sai" "único admin"
+act x transferAdmin "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_F36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert g['isAdmin'] is False, g
+" <<<"$OUT" && ok "E36 deixa de ser admin após transferir" || bad "transferAdmin (E36)" "$OUT"
+act x getState "{\"token\":\"$TOKEN_F36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert g['isAdmin'] is True, g
+" <<<"$OUT" && ok "F36 passa a ser admin" || bad "transferAdmin (F36)" "$OUT"
+act x leaveGroup "{\"token\":\"$TOKEN_E36\",\"groupId\":\"$GID36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+expect_eq "E36 saiu após transferir o admin" "['data']['groups'].__len__()" "0"
+act x joinByInvite "{\"code\":\"$CODE36\",\"token\":\"$TOKEN_E36\"}"
+expect_eq "E36 volta ao grupo" "['data']['groupId']" "$GID36"
+act x transferAdmin "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\",\"targetUserId\":\"$UID_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert g['isAdmin'] is True, g
+" <<<"$OUT" && ok "admin volta para E36" || bad "transferAdmin de volta" "$OUT"
+act x leaveGroup "{\"token\":\"$TOKEN_F36\",\"groupId\":\"$GID36\"}"
+act x getState "{\"token\":\"$TOKEN_F36\"}"
+expect_eq "F36 sai (E36 é admin de novo)" "['data']['groups'].__len__()" "0"
+act x joinByInvite "{\"code\":\"$CODE36\",\"token\":\"$TOKEN_F36\"}"
+expect_eq "F36 volta ao grupo (final)" "['data']['groupId']" "$GID36"
+# Apagar sala (admin) e exclusão de conta com as linhas novas (1.0.6).
+act x deleteRoom "{\"groupId\":\"$GID36\",\"roomId\":\"$RID36B\",\"token\":\"$TOKEN_E36\"}"
+act x getState "{\"token\":\"$TOKEN_E36\"}"
+python3 -c "
+import sys,json
+g=[x for x in json.load(sys.stdin)['data']['groups'] if x['id']=='$GID36'][0]
+assert len(g['rooms'])==1, g['rooms']
+" <<<"$OUT" && ok "admin apaga a sala extra" || bad "apagar sala extra" "$OUT"
+act x registerAccount '{"displayName":"Usuário G36","username":"usuario_g36","email":"g36@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_G36=$(has "['data']['token']")
+UID_G36=$(python3 -c "import sqlite3; print(sqlite3.connect('$DB').execute(\"select id from users where username='usuario_g36'\").fetchone()[0])")
+act x setUserNote "{\"token\":\"$TOKEN_G36\",\"targetUserId\":\"$UID_E36\",\"note\":\"nota de G\"}"
+act x createGroupFolder "{\"name\":\"Pasta G\",\"token\":\"$TOKEN_G36\"}"
+act x blockUser "{\"token\":\"$TOKEN_G36\",\"targetUserId\":\"$UID_E36\",\"kind\":\"block\"}"
+act x deleteMyAccount "{\"token\":\"$TOKEN_G36\",\"confirm\":true}"
+expect_eq "G36 exclui a conta" "['data']['ok']" "True"
+python3 - <<PYEOF
+import sqlite3
+c = sqlite3.connect("$DB")
+checks = [
+    ("users", "id", "$UID_G36"),
+    ("user_notes", "owner_id", "$UID_G36"),
+    ("user_notes", "target_user_id", "$UID_G36"),
+    ("friend_nicknames", "owner_id", "$UID_G36"),
+    ("user_blocks", "blocker_id", "$UID_G36"),
+    ("user_blocks", "blocked_user_id", "$UID_G36"),
+    ("member_profiles", "user_id", "$UID_G36"),
+    ("user_group_settings", "user_id", "$UID_G36"),
+    ("user_room_settings", "user_id", "$UID_G36"),
+    ("user_room_read", "user_id", "$UID_G36"),
+    ("event_rsvps", "user_id", "$UID_G36"),
+    ("group_folders", "user_id", "$UID_G36"),
+    ("server_reports", "reporter_id", "$UID_G36"),
+    ("calls", "caller_id", "$UID_G36"),
+    ("calls", "callee_id", "$UID_G36"),
+    ("notifications", "user_id", "$UID_G36"),
+]
+for t, col, val in checks:
+    n = c.execute(f"select count(*) from {t} where {col}=?", (val,)).fetchone()[0]
+    assert n == 0, (t, col, n)
+print("deleteMyAccount 1.0.6 ok")
+PYEOF
+[ "$?" == "0" ] && ok "deleteMyAccount apaga as linhas novas da conta" || bad "deleteMyAccount 1.0.6" ""
+
 # 15. banco sem dados de demonstração: só o grupo criado
 python3 - <<PYEOF
 import sqlite3
