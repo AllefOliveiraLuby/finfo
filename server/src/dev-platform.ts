@@ -6,7 +6,7 @@
 // - Um bot é uma linha de membro com id `bot-<appId>` e userId NULL: não
 //   é conta de usuário, não faz login e nunca é reivindicado pelo caminho
 //   de reivindicação de linha legada (actions.ts filtra ids `bot-*`).
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { db } from "./db";
 import * as schema from "./schema";
 
@@ -153,8 +153,10 @@ export async function requireOwnedDevApp(userId: string, appId: string): Promise
 }
 
 // ---------------------------------------------------------------------------
-// Admin de grupo: quem tem a tag "Admin" do grupo. O fundador recebe a tag
-// na criação do grupo (actions.ts / createGroup), então criador = admin.
+// Admin de grupo: quem tem o cargo "Admin" do grupo (1.0.9: cargos vivem
+// em `roles`/`member_roles`; a migração 0021 copiou as tags para lá com
+// o mesmo id). O fundador recebe o cargo na criação do grupo
+// (actions.ts / createGroup), então criador = admin.
 // ---------------------------------------------------------------------------
 export async function isGroupAdmin(userId: string, groupId: string): Promise<boolean> {
   const member = (
@@ -164,17 +166,65 @@ export async function isGroupAdmin(userId: string, groupId: string): Promise<boo
       .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
   )[0];
   if (!member) return false;
-  const adminTags = await db
+  const adminRoles = await db
     .select()
-    .from(schema.tags)
-    .where(and(eq(schema.tags.groupId, groupId), eq(schema.tags.name, "Admin")));
-  if (adminTags.length === 0) return false;
-  const adminTagIds = new Set(adminTags.map((t) => t.id));
-  const memberTags = await db
+    .from(schema.roles)
+    .where(and(eq(schema.roles.groupId, groupId), eq(schema.roles.name, "Admin")));
+  if (adminRoles.length === 0) return false;
+  const adminRoleIds = new Set(adminRoles.map((r) => r.id));
+  const memberRoles = await db
     .select()
-    .from(schema.memberTags)
-    .where(and(eq(schema.memberTags.groupId, groupId), eq(schema.memberTags.memberId, member.id)));
-  return memberTags.some((mt) => adminTagIds.has(mt.tagId));
+    .from(schema.memberRoles)
+    .where(and(eq(schema.memberRoles.groupId, groupId), eq(schema.memberRoles.memberId, member.id)));
+  return memberRoles.some((mr) => adminRoleIds.has(mr.roleId));
+}
+
+// ---------------------------------------------------------------------------
+// Admin do app (1.0.9 — "admin invisível"): a conta do Allef, identificada
+// pela variável de ambiente FINFO_ADMIN_USER_ID. Aceita o id da conta ou
+// o username (o id é um `usr-...` aleatório; o username é mais fácil de
+// configurar na RTCloud). Sem a variável, o recurso fica desligado.
+// A resolução é por chamada (sem cache): o usuário pode ser criado
+// depois do servidor subir e passar a ser reconhecido.
+// ---------------------------------------------------------------------------
+export async function appAdminUserId(): Promise<string | null> {
+  const raw = (process.env.FINFO_ADMIN_USER_ID ?? "").trim();
+  if (!raw) return null;
+  const byId = (await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, raw)))[0];
+  if (byId) return byId.id;
+  const byName = (
+    await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.username, raw.toLowerCase()))
+  )[0];
+  return byName?.id ?? null;
+}
+
+export async function isAppAdmin(userId: string | null | undefined): Promise<boolean> {
+  if (!userId) return false;
+  const adminId = await appAdminUserId();
+  return adminId !== null && adminId === userId;
+}
+
+// Conta que criou o grupo: groups.created_by (migração 0021, com
+// backfill). Sem ele (grupo legado sem fundador identificável), cai
+// para a linha do fundador (" (Fundador)") ou o membro de menor sort.
+export async function groupCreatorId(groupId: string): Promise<string | null> {
+  const group = (await db.select({ createdBy: schema.groups.createdBy }).from(schema.groups).where(eq(schema.groups.id, groupId)))[0];
+  if (group?.createdBy) return group.createdBy;
+  const founder = (
+    await db.select().from(schema.members).where(eq(schema.members.groupId, groupId)).orderBy(asc(schema.members.sort))
+  ).find((m) => m.name.endsWith(" (Fundador)") && m.userId);
+  if (founder?.userId) return founder.userId;
+  const first = (await db.select().from(schema.members).where(eq(schema.members.groupId, groupId)).orderBy(asc(schema.members.sort)))[0];
+  return first?.userId ?? null;
+}
+
+// True quando o usuário é o admin do app E não criou este grupo: ele vê
+// o grupo mas é invisível nele (não aparece na lista de membros, sem
+// presença, sem aviso de entrada, fora das contagens).
+export async function isInvisibleAdminInGroup(userId: string, groupId: string): Promise<boolean> {
+  if (!(await isAppAdmin(userId))) return false;
+  const creator = await groupCreatorId(groupId);
+  return creator !== userId;
 }
 
 // ---------------------------------------------------------------------------
@@ -221,12 +271,12 @@ export async function installBot(app: DevAppRow, groupId: string, addedByUserId:
     .onConflictDoNothing();
 }
 
-/** Remove o bot de um grupo: linha de membro, suas tags e a membership. */
+/** Remove o bot de um grupo: linha de membro, seus cargos e a membership. */
 export async function removeBot(appId: string, groupId: string): Promise<void> {
   const memberId = botMemberId(appId);
   await db
-    .delete(schema.memberTags)
-    .where(and(eq(schema.memberTags.groupId, groupId), eq(schema.memberTags.memberId, memberId)));
+    .delete(schema.memberRoles)
+    .where(and(eq(schema.memberRoles.groupId, groupId), eq(schema.memberRoles.memberId, memberId)));
   await db
     .delete(schema.members)
     .where(and(eq(schema.members.groupId, groupId), eq(schema.members.id, memberId)));

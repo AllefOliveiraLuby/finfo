@@ -30,7 +30,7 @@ import type { ServerWebSocket } from "bun";
 import { eq } from "drizzle-orm";
 import { db } from "./db";
 import * as schema from "./schema";
-import { botMemberId, randomHex, validateOAuthToken } from "./dev-platform";
+import { appAdminUserId, botMemberId, randomHex, validateOAuthToken } from "./dev-platform";
 
 export type GatewaySocket = ServerWebSocket<{ connId: string }>;
 
@@ -114,7 +114,15 @@ async function groupsForIdentity(identity: GatewayIdentity): Promise<string[]> {
       .select({ groupId: schema.members.groupId })
       .from(schema.members)
       .where(eq(schema.members.userId, identity.userId));
-    return rows.map((r) => r.groupId);
+    const ids = rows.map((r) => r.groupId);
+    // Admin invisível (1.0.9): a conexão dele recebe eventos de TODOS
+    // os grupos (fiscalização em tempo real, não só no REST).
+    const adminId = await appAdminUserId();
+    if (adminId === identity.userId) {
+      const all = await db.select({ id: schema.groups.id }).from(schema.groups);
+      for (const g of all) if (!ids.includes(g.id)) ids.push(g.id);
+    }
+    return ids;
   }
   const rows = await db
     .select({ groupId: schema.botMemberships.groupId })

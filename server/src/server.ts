@@ -11,7 +11,7 @@
 //   presença + sinalização, como antes. A TELA (Go Live) usa o SFU LiveKit
 //   quando configurado (POST /livekit/token) e cai para P2P quando não.
 import { join } from "node:path";
-import { Actions } from "./actions";
+import { Actions, sweepTemporaryMembers } from "./actions";
 import { db } from "./db";
 import { POWERS_CATALOG } from "./powers";
 import * as schema from "./schema";
@@ -488,10 +488,13 @@ console.log(`[finfo] Powers no catálogo: ${POWERS_CATALOG.length} | Google OAut
 // limpeza): sinais de voz órfãos (nunca lidos) somem após 10 min e
 // presenças fantasmas (crash/aba fechada sem leave) após 60 s sem
 // heartbeat. A exibição já filtra por 25 s; isto limpa o banco.
+// 1.0.9 — a faxina também expulsa membros temporários sem cargo e sem
+// presença fresca na voz (ver sweepTemporaryMembers em actions.ts).
 setInterval(() => {
   void (async () => {
     try {
       const now = Date.now();
+      await sweepTemporaryMembers();
       await db.delete(schema.voiceSignals).where(lt(schema.voiceSignals.createdAt, now - 10 * 60_000));
       await db.delete(schema.voiceParticipants).where(lt(schema.voiceParticipants.lastSeen, now - 60_000));
     } catch {

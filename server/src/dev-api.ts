@@ -39,7 +39,9 @@ import { POWERS_CATALOG } from "./powers";
 import { broadcastPresence, broadcastToGroup, gatewayMessagePayload, getGatewayUrl } from "./dev-gateway";
 import { getPresence, parsePresenceInput, presencesForUserIds, setPresence } from "./dev-presence";
 import {
+  appAdminUserId,
   botMemberId,
+  groupCreatorId,
   isBotMemberId,
   isGroupAdmin,
   parseScopes,
@@ -48,7 +50,7 @@ import {
   type DevScope,
   type ValidOAuthToken,
 } from "./dev-platform";
-import { inviteCode, resolveUsedPowers, validChatImage } from "./actions";
+import { effectiveOwnedMagics, inviteCode, resolveUsedPowers, validChatImage, validateGroupIcon } from "./actions";
 
 type UserRow = typeof schema.users.$inferSelect;
 type GroupRow = typeof schema.groups.$inferSelect;
@@ -343,12 +345,17 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
   if (ident.kind === "app") throw new ApiError(403, "Tokens de aplicação não podem criar grupos.");
   const body = await readJsonBody(req);
   const name = validName(body.name, "name");
-  const icon = typeof body.icon === "string" && body.icon.length >= 1 && body.icon.length <= 8 ? body.icon : "🛡️";
-  if (body.icon !== undefined && (typeof body.icon !== "string" || body.icon.length < 1 || body.icon.length > 8)) {
-    throw new ApiError(400, "icon precisa ter de 1 a 8 caracteres.");
+  // Ícone (1.0.9): emoji curto ou imagem (GIF incluso), como no createGroup.
+  const icon = typeof body.icon === "string" && body.icon.length >= 1 ? body.icon : "🛡️";
+  if (body.icon !== undefined) {
+    if (typeof body.icon !== "string" || body.icon.length < 1 || body.icon.length > 450000) {
+      throw new ApiError(400, "icon precisa ter de 1 a 450000 caracteres.");
+    }
+    const iconErr = validateGroupIcon(body.icon);
+    if (iconErr) throw new ApiError(400, iconErr);
   }
   // Mesmo esqueleto do createGroup (tier standard): sem custo em Coins,
-  // o criador vira fundador (tag Admin + VIP) e ganha a Sala Principal.
+  // o criador vira fundador (cargo Admin + VIP) e ganha a Sala Principal.
   const stamp = Date.now();
   const groupId = `grp-${stamp}`;
   const roomId = `room-${stamp}`;
@@ -363,10 +370,11 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
     isSupreme: 0,
     sort: sortRows.length,
     createdAt: stamp,
+    createdBy: ident.user.id,
   });
-  await db.insert(schema.tags).values([
-    { id: `tag-admin-${stamp}`, groupId, name: "Admin", color: "rose" },
-    { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "amber" },
+  await db.insert(schema.roles).values([
+    { id: `tag-admin-${stamp}`, groupId, name: "Admin", color: "#f43f5e", position: 0, hoist: 1, permissions: '{"createInvite":true,"manageRoles":true,"manageChannels":true,"kick":true,"moveMembers":true,"manageGroup":true,"editTags":true}' },
+    { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "#f59e0b", position: 1, hoist: 0, permissions: "{}" },
   ]);
   const founderId = `mem-${ident.user.id}`;
   const founderName = `${ident.user.displayName} (Fundador)`;
@@ -380,10 +388,22 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
     sort: 0,
     userId: ident.user.id,
   });
-  await db.insert(schema.memberTags).values([
-    { groupId, memberId: founderId, tagId: `tag-admin-${stamp}` },
-    { groupId, memberId: founderId, tagId: `tag-vip-${stamp}` },
+  await db.insert(schema.memberRoles).values([
+    { groupId, memberId: founderId, roleId: `tag-admin-${stamp}` },
+    { groupId, memberId: founderId, roleId: `tag-vip-${stamp}` },
   ]);
+  await db.insert(schema.groupInvites).values({
+    id: `inv-${groupId}`,
+    groupId,
+    code,
+    createdBy: ident.user.id,
+    createdAt: stamp,
+    expiresAt: null,
+    maxUses: null,
+    uses: 0,
+    temporary: 0,
+    canCreateBy: "admin",
+  });
   await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", restricted: 0, sort: 0 });
   await db.insert(schema.messages).values({
     roomId,
@@ -401,20 +421,29 @@ async function handleGetGroup(ident: Identity, groupId: string): Promise<Respons
   requireScope(ident, "groups.read");
   const group = await groupForIdentity(ident, groupId);
   const memberRows = await db
-    .select({ id: schema.members.id })
+    .select({ id: schema.members.id, userId: schema.members.userId })
     .from(schema.members)
     .where(eq(schema.members.groupId, group.id));
-  return apiJson({ ...publicGroup(group), inviteCode: group.inviteCode, memberCount: memberRows.length });
+  // Admin invisível (1.0.9): a linha dele não conta nos grupos que ele
+  // não criou.
+  const adminId = await appAdminUserId();
+  const creator = adminId ? await groupCreatorId(group.id) : null;
+  const memberCount = memberRows.filter((m) => !(adminId && creator !== adminId && m.userId === adminId)).length;
+  return apiJson({ ...publicGroup(group), inviteCode: group.inviteCode, memberCount });
 }
 
 async function handleListMembers(ident: Identity, groupId: string): Promise<Response> {
   requireScope(ident, "members.read");
   const group = await groupForIdentity(ident, groupId);
-  const rows = await db
+  const allRows = await db
     .select()
     .from(schema.members)
     .where(eq(schema.members.groupId, group.id))
     .orderBy(asc(schema.members.sort));
+  // Admin invisível (1.0.9): fora da lista nos grupos que não criou.
+  const adminId = await appAdminUserId();
+  const creator = adminId ? await groupCreatorId(group.id) : null;
+  const rows = allRows.filter((m) => !(adminId && creator !== adminId && m.userId === adminId));
   // Rich Presence (Fase 4, em memória): linhas de bot (userId null)
   // nunca têm presença na v1.
   const presences = presencesForUserIds(rows.map((m) => m.userId).filter((u): u is string => u !== null));
@@ -511,18 +540,18 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
     throw new ApiError(400, "Imagem inválida: envie um print em PNG, JPEG, GIF ou WebP com no máximo 2 MB.");
   }
   if (!text && !image) throw new ApiError(400, "Escreva uma mensagem ou anexe um print.");
-  // Sala restrita: mesma regra do chat normal — sem a Tag exigida, não
-  // fala (bots não têm tags, então também não falam nessas salas).
+  // Sala restrita: mesma regra do chat normal — sem o cargo exigido, não
+  // fala (bots não têm cargos, então também não falam nessas salas).
   if (room.restricted === 1) {
     const allowed = await db.select().from(schema.roomTags).where(eq(schema.roomTags.roomId, room.id));
     if (allowed.length > 0) {
       const mine = await db
         .select()
-        .from(schema.memberTags)
-        .where(and(eq(schema.memberTags.groupId, group.id), eq(schema.memberTags.memberId, sender.id)));
+        .from(schema.memberRoles)
+        .where(and(eq(schema.memberRoles.groupId, group.id), eq(schema.memberRoles.memberId, sender.id)));
       const allowedIds = new Set(allowed.map((t) => t.tagId));
-      if (!mine.some((mt) => allowedIds.has(mt.tagId))) {
-        throw new ApiError(403, "Você não possui a Tag necessária para falar nesta sala.");
+      if (!mine.some((mt) => allowedIds.has(mt.roleId))) {
+        throw new ApiError(403, "Você não possui o cargo necessário para falar nesta sala.");
       }
     }
   }
@@ -536,7 +565,7 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
     authorId = ident.user.id;
     const usableOwned = group.isSupreme === 1
       ? new Set(POWERS_CATALOG.map((p) => p.id))
-      : new Set((await db.select().from(schema.ownedMagics)).map((o) => o.magicId));
+      : await effectiveOwnedMagics(ident.user.id);
     usedPowers = resolveUsedPowers(text, usableOwned);
     const profRow = (await db.select().from(schema.profile).limit(1))[0];
     magic = profRow && (profRow.lifetimeActive === 1 || group.isSupreme === 1) ? profRow.equippedMagic : null;
@@ -615,7 +644,18 @@ async function groupIdsForUser(userId: string): Promise<string[]> {
     .select({ groupId: schema.members.groupId })
     .from(schema.members)
     .where(eq(schema.members.userId, userId));
-  return rows.map((r) => r.groupId);
+  const ids = rows.map((r) => r.groupId);
+  // Admin invisível (1.0.9): a presença dele NÃO é anunciada nos grupos
+  // que ele não criou.
+  const adminId = await appAdminUserId();
+  if (adminId === userId) {
+    const visible: string[] = [];
+    for (const groupId of ids) {
+      if ((await groupCreatorId(groupId)) === userId) visible.push(groupId);
+    }
+    return visible;
+  }
+  return ids;
 }
 
 async function broadcastMyPresence(userId: string, presence: { name: string; details: string; state: string } | null): Promise<void> {
@@ -665,11 +705,15 @@ async function handleClearMyPresence(ident: Identity): Promise<Response> {
 async function handleListGroupPresence(ident: Identity, groupId: string): Promise<Response> {
   requireScope(ident, "members.read");
   const group = await groupForIdentity(ident, groupId);
-  const rows = await db
+  const allRows = await db
     .select()
     .from(schema.members)
     .where(eq(schema.members.groupId, group.id))
     .orderBy(asc(schema.members.sort));
+  // Admin invisível (1.0.9): sem presença nos grupos que não criou.
+  const adminId = await appAdminUserId();
+  const creator = adminId ? await groupCreatorId(group.id) : null;
+  const rows = allRows.filter((m) => !(adminId && creator !== adminId && m.userId === adminId));
   const presences = presencesForUserIds(rows.map((m) => m.userId).filter((u): u is string => u !== null));
   const out: { user_id: string; member_id: string; presence: { name: string; details: string; state: string } }[] = [];
   for (const m of rows) {

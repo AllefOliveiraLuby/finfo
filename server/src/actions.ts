@@ -9,11 +9,15 @@ import { and, asc, desc, eq, gt, inArray, isNull, like, lt, max, ne, or } from "
 import * as schema from "./schema";
 import {
   BOT_TOKEN_TTL_MS,
+  appAdminUserId,
   botMemberId,
   deleteDevAppEverywhere,
   getDevAppById,
+  groupCreatorId,
+  isAppAdmin,
   isBotMemberId,
   isGroupAdmin,
+  isInvisibleAdminInGroup,
   publicDevActivity,
   publicDevApp,
   randomHex,
@@ -402,6 +406,33 @@ function parseUsedPowers(raw: string | null): string[] {
 // Shared response shapes
 // ---------------------------------------------------------------------------
 const tagShape = z.object({ id: z.string(), name: z.string(), color: z.string() });
+// Cargo (1.0.9): cor em hex, position (menor = mais alto), hoist
+// (separar por cargo) e permissions (mapa permissão -> true).
+const roleShape = z.object({
+  id: z.string(),
+  name: z.string(),
+  color: z.string(),
+  position: z.number(),
+  hoist: z.boolean(),
+  permissions: z.record(z.string(), z.boolean()),
+});
+// Convite (1.0.9): expiresAt/maxUses null = nunca/sem limite; uses null
+// no convite legado (não rastreado); legacy marca o código primário do
+// grupo (groups.invite_code).
+const inviteShape = z.object({
+  id: z.string(),
+  code: z.string(),
+  groupId: z.string(),
+  createdBy: z.string().nullable(),
+  createdByName: z.string().nullable(),
+  createdAt: z.number(),
+  expiresAt: z.number().nullable(),
+  maxUses: z.number().nullable(),
+  uses: z.number().nullable(),
+  temporary: z.boolean(),
+  canCreateBy: z.string(),
+  legacy: z.boolean(),
+});
 const presenceShape = z.object({
   name: z.string(),
   details: z.string(),
@@ -414,11 +445,23 @@ const memberShape = z.object({
   magic: z.string().nullable(),
   isSelf: z.boolean(),
   tagIds: z.array(z.string()),
+  // Cargos (1.0.9): roleIds é a fonte nova (mesmos ids das tags antigas,
+  // que a migração copiou); tagIds continua por compat com o cliente.
+  // highestRoleColor é a cor do cargo mais alto do membro (null sem
+  // cargo) — o cliente pinta o nome com ela. temporary marca quem entrou
+  // por convite temporário e ainda não tem cargo.
+  roleIds: z.array(z.string()),
+  highestRoleColor: z.string().nullable(),
+  temporary: z.boolean(),
   // Conta dona da linha (null em linhas de bot/legadas sem dono). O
   // cliente usa para o botão "Adicionar amigo" no perfil e na lista.
   userId: z.string().nullable(),
   // Permissão de editar tags concedida pelo admin (migração 0015).
   canEditTags: z.boolean(),
+  // Banner do perfil do membro (1.0.9 — migração 0022: users.banner_url
+  // da conta dona da linha; null sem banner ou em linha sem dono). O
+  // cliente usa para o fundo animado da linha na lista de membros.
+  bannerUrl: z.string().nullable(),
   // Powers liberados para os 100 primeiros (migração 0016): true quando
   // a conta dona da linha está entre as 100 primeiras criadas. O card
   // de perfil mostra o selo "Liberado — primeiros 100" para qualquer
@@ -469,7 +512,16 @@ const groupShape = z.object({
   unlocked: z.boolean(),
   inviteCode: z.string(),
   isSupreme: z.boolean(),
+  // Tags legadas, derivadas dos cargos (1.0.9): o cliente antigo lê
+  // `tags`; o novo lê `roles`. A cor volta para o nome antigo quando
+  // conhecida (hex fora do mapa vira "sky").
   tags: z.array(tagShape),
+  roles: z.array(roleShape),
+  // Conta que criou o grupo (null em legado sem fundador identificável)
+  // e ghostView: true quando o admin do app vê o grupo sem ser membro
+  // (fiscalização — leitura, sem escrever).
+  createdBy: z.string().nullable(),
+  ghostView: z.boolean(),
   members: z.array(memberShape),
   rooms: z.array(roomShape),
   // Menus de contexto (1.0.6): categorias de salas, eventos do grupo,
@@ -516,6 +568,14 @@ const profileShape = z.object({
   statusText: z.string().nullable(),
   pawnFx: z.string().nullable(),
   avatarUrl: z.string().nullable(),
+  // Banner do perfil e "sobre mim" (1.0.9 — migração 0022: por usuário,
+  // em users.banner_url / users.about; sem sessão, null).
+  bannerUrl: z.string().nullable(),
+  about: z.string().nullable(),
+  // Banners do catálogo que a conta possui (tabela owned_banners);
+  // fonte da verdade da Loja de Banners (o cliente usa localStorage só
+  // como fallback quando a lista não vem). [] sem sessão.
+  ownedBanners: z.array(z.string()),
 });
 const collectionShape = z.object({
   id: z.string(),
@@ -589,6 +649,16 @@ export const COINS_PAUSED_MESSAGE =
   "Coins em breve: a compra com Coins ainda não foi liberada.";
 function assertCoinsAvailable(): void {
   if (COINS_PAUSED) throw new Error(COINS_PAUSED_MESSAGE);
+}
+
+// Loja de Banners Animados (1.0.9): cada banner do catálogo custa 5.000
+// Coins. O id é o slug do catálogo do cliente (`<franquia>-<variante>`,
+// ex. dragonball-1, lol-3, cs2-1 — 85 no catálogo); o servidor valida
+// só o formato, não a lista (o catálogo vive no cliente).
+export const BANNER_PRICE = 5000;
+const BANNER_ID_RE = /^[a-z0-9]+-[1-9][0-9]*$/;
+function validateBannerId(bannerId: string): string | null {
+  return BANNER_ID_RE.test(bannerId) ? null : "Banner inválido.";
 }
 
 // Powers efetivos de uma conta: os comprados na loja (tabela global
@@ -894,9 +964,9 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     const [
     profileRows,
     groupRows,
-    tagRows,
+    roleRows,
     memberRows,
-    memberTagRows,
+    memberRoleRows,
     roomRows,
     roomTagRows,
     voiceRows,
@@ -919,12 +989,14 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     devActivityRows,
     userNameRows,
     lastMessageRows,
+    userBannerRows,
+    myOwnedBannerRows,
   ] = await Promise.all([
     db.select().from(schema.profile),
     db.select().from(schema.groups).orderBy(asc(schema.groups.sort), asc(schema.groups.createdAt)),
-    db.select().from(schema.tags),
+    db.select().from(schema.roles),
     db.select().from(schema.members).orderBy(asc(schema.members.sort)),
-    db.select().from(schema.memberTags),
+    db.select().from(schema.memberRoles),
     db.select().from(schema.rooms).orderBy(asc(schema.rooms.sort)),
     db.select().from(schema.roomTags),
     db.select().from(schema.voiceParticipants),
@@ -953,23 +1025,57 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       .select({ roomId: schema.messages.roomId, last: max(schema.messages.createdAt) })
       .from(schema.messages)
       .groupBy(schema.messages.roomId),
+    // Banner/"sobre mim" por usuário (migração 0022) e banners possuídos
+    // pela conta que pede o estado (tabela owned_banners).
+    db.select({ id: schema.users.id, bannerUrl: schema.users.bannerUrl, about: schema.users.about }).from(schema.users),
+    currentUserId
+      ? db.select().from(schema.ownedBanners).where(eq(schema.ownedBanners.userId, currentUserId))
+      : Promise.resolve([] as (typeof schema.ownedBanners.$inferSelect)[]),
   ]);
+  // Admin do app (1.0.9): vê todos os grupos; nos que não criou, é
+  // invisível — a linha dele é filtrada da lista de membros, da voz e
+  // das contagens (ver visibleMemberCount). O criador de cada grupo
+  // vem de groups.created_by, com fallback para a linha do fundador.
+  const adminUserId = await appAdminUserId();
+  const viewerIsAppAdmin = !!currentUserId && adminUserId === currentUserId;
+  const creatorByGroup = new Map<string, string | null>();
+  for (const g of groupRows) {
+    creatorByGroup.set(g.id, g.createdBy ?? null);
+  }
+  if (groupRows.some((g) => !g.createdBy)) {
+    const founderRows = memberRows.filter((m) => m.name.endsWith(" (Fundador)") && m.userId);
+    for (const g of groupRows) {
+      if (creatorByGroup.get(g.id)) continue;
+      const founder = founderRows.find((m) => m.groupId === g.id);
+      creatorByGroup.set(g.id, founder?.userId ?? memberRows.find((m) => m.groupId === g.id)?.userId ?? null);
+    }
+  }
+  const roomGroupById = new Map(roomRows.map((r) => [r.id, r.groupId]));
+  const isHiddenInGroup = (groupId: string, memberUserId: string | null): boolean =>
+    !!adminUserId && memberUserId === adminUserId && creatorByGroup.get(groupId) !== adminUserId;
   // Ocupantes da voz por sala (só os frescos — lastSeen dentro da janela
   // de 25s; o heartbeat do useVoice mantém o lastSeen atualizado).
   const voiceCutoff = Date.now() - VOICE_STALE_MS;
   const voiceByRoom = new Map<string, { peerId: string; displayName: string; pawn: string; muted: boolean; sharing: boolean; userId: string | null }[]>();
   for (const v of voiceRows) {
     if (v.lastSeen < voiceCutoff) continue;
+    // Admin invisível não aparece na voz dos grupos que não criou.
+    if (isHiddenInGroup(roomGroupById.get(v.roomId) ?? "", v.userId ?? null)) continue;
     const list = voiceByRoom.get(v.roomId) ?? [];
     list.push({ peerId: v.peerId, displayName: v.displayName, pawn: v.pawn, muted: v.muted === 1, sharing: v.sharing === 1, userId: v.userId ?? null });
     voiceByRoom.set(v.roomId, list);
   }
 
   // Só os grupos em que a conta tem linha de membro são visíveis. Sem
-  // conta, nenhum grupo é visível (nem o perfil/powers globais).
+  // conta, nenhum grupo é visível (nem o perfil/powers globais). O admin
+  // do app vê TODOS os grupos (fiscalização — ghostView quando não é
+  // membro).
   const visibleGroupIds = currentUserId
     ? new Set(memberRows.filter((m) => m.userId === currentUserId).map((m) => m.groupId))
     : new Set<string>();
+  if (viewerIsAppAdmin) {
+    for (const g of groupRows) visibleGroupIds.add(g.id);
+  }
   const visibleGroups = groupRows.filter((g) => visibleGroupIds.has(g.id));
 
   // Contas com o grant dos 100 primeiros (para o selo no card de perfil
@@ -978,6 +1084,10 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
 
   // Menus de contexto (1.0.6): tabelas de apoio indexadas para o estado.
   const userNameById = new Map(userNameRows.map((u) => [u.id, u.displayName]));
+  // Banner/"sobre mim" por usuário (migração 0022): banner e about de
+  // cada conta, para o perfil próprio e o banner de cada membro.
+  const userBannerById = new Map(userBannerRows.map((u) => [u.id, u]));
+  const myOwnedBanners = myOwnedBannerRows.map((r) => r.bannerId);
   const serverProfileByKey = new Map(memberProfileRows.map((p) => [`${p.groupId}:${p.userId}`, p]));
   const myNotesByTarget = new Map(
     userNoteRows.filter((n) => n.ownerId === currentUserId).map((n) => [n.targetUserId, n.note]),
@@ -1030,8 +1140,12 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   }
 
   const prof = profileRows[0];
+  // Banner/"sobre mim" POR USUÁRIO (migração 0022): vêm da linha users
+  // da conta que pede o estado — nunca mais da linha global profile
+  // (que fica como legado sem uso). Sem sessão: null / lista vazia.
+  const myUserBanner = currentUserId ? userBannerById.get(currentUserId) : undefined;
   const profile: StateResponse["profile"] = !currentUserId
-    ? { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null }
+    ? { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null, bannerUrl: null, about: null, ownedBanners: [] }
     : prof
       ? {
           coins: prof.coins,
@@ -1042,19 +1156,23 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
           statusText: prof.statusText,
           pawnFx: prof.pawnFx,
           avatarUrl: prof.avatarUrl,
+          bannerUrl: myUserBanner?.bannerUrl ?? null,
+          about: myUserBanner?.about ?? null,
+          ownedBanners: myOwnedBanners,
         }
-      : { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null };
+      : { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null, bannerUrl: null, about: null, ownedBanners: myOwnedBanners };
 
   const groups: StateResponse["groups"] = visibleGroups.map((g) => {
-    const groupTags = tagRows.filter((t) => t.groupId === g.id);
-    const adminTagIds = new Set(groupTags.filter((t) => t.name === "Admin").map((t) => t.id));
+    const groupRoles = [...roleRows.filter((t) => t.groupId === g.id)].sort((a, b) => a.position - b.position);
+    const rolesById = new Map(groupRoles.map((r) => [r.id, { color: r.color, position: r.position }]));
+    const adminRoleIds = new Set(groupRoles.filter((t) => t.name === "Admin").map((t) => t.id));
     const myMemberRow = currentUserId
       ? memberRows.find((m) => m.groupId === g.id && m.userId === currentUserId)
       : undefined;
-    const myTagIds = myMemberRow
-      ? memberTagRows
+    const myRoleIds = myMemberRow
+      ? memberRoleRows
           .filter((mt) => mt.groupId === g.id && mt.memberId === myMemberRow.id)
-          .map((mt) => mt.tagId)
+          .map((mt) => mt.roleId)
       : [];
     const myGroupSetting = myGroupSettingByGroup.get(g.id);
     const myProfile = currentUserId ? serverProfileByKey.get(`${g.id}:${currentUserId}`) : undefined;
@@ -1065,13 +1183,31 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       unlocked: g.unlocked === 1,
       inviteCode: g.inviteCode,
       isSupreme: g.isSupreme === 1,
-      tags: groupTags.map((t) => ({ id: t.id, name: t.name, color: t.color })),
+      // Tags legadas derivadas dos cargos (compat): a cor volta para o
+      // nome antigo quando conhecida; hex fora do mapa vira "sky".
+      tags: groupRoles.map((t) => ({ id: t.id, name: t.name, color: HEX_TO_TAG_COLOR[t.color.toLowerCase()] ?? "sky" })),
+      roles: groupRoles.map((t) => ({
+        id: t.id,
+        name: t.name,
+        color: t.color,
+        position: t.position,
+        hoist: t.hoist === 1,
+        permissions: parseRolePermissions(t.permissions),
+      })),
+      createdBy: creatorByGroup.get(g.id) ?? null,
+      ghostView: viewerIsAppAdmin && !myMemberRow,
       members: memberRows
         .filter((m) => m.groupId === g.id)
+        // Admin invisível: a linha dele não aparece nos grupos que ele
+        // não criou — para todo mundo, inclusive para ele mesmo.
+        .filter((m) => !isHiddenInGroup(g.id, m.userId ?? null))
         .map((m) => {
           // Apelido por servidor vale na exibição: member_profiles
           // (deste grupo + conta dona da linha) sobrepõe members.name.
           const serverNick = m.userId ? serverProfileByKey.get(`${g.id}:${m.userId}`)?.nickname : undefined;
+          const memberRoleIds = memberRoleRows
+            .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
+            .map((mt) => mt.roleId);
           return {
             id: m.id,
             // Com a conta no pedido, só a linha daquela conta é "eu" — as
@@ -1083,11 +1219,15 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
             magic: m.magic,
             isSelf: currentUserId ? m.userId === currentUserId : m.isSelf === 1,
             userId: m.userId ?? null,
-            tagIds: memberTagRows
-              .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
-              .map((mt) => mt.tagId),
+            tagIds: memberRoleIds,
+            roleIds: memberRoleIds,
+            highestRoleColor: highestRoleColor(memberRoleIds, rolesById),
+            temporary: m.temporary === 1,
             canEditTags: m.canEditTags === 1,
             powersFree: m.userId ? grantedUserIds.has(m.userId) : false,
+            // Banner do perfil do membro (migração 0022): o banner da
+            // conta dona da linha; null sem banner ou sem dono.
+            bannerUrl: m.userId ? (userBannerById.get(m.userId)?.bannerUrl ?? null) : null,
             // Rich Presence (Fase 4, em memória): a linha de bot (userId
             // null) nunca tem presença na v1.
             presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
@@ -1139,7 +1279,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
           };
         }),
       apps: appsByGroup.get(g.id) ?? [],
-      isAdmin: myTagIds.some((t) => adminTagIds.has(t)),
+      isAdmin: myRoleIds.some((t) => adminRoleIds.has(t)),
       mySettings: {
         mutedUntil: myGroupSetting?.mutedUntil ?? null,
         notifications: (myGroupSetting?.notifications === "mentions" || myGroupSetting?.notifications === "none"
@@ -1364,6 +1504,29 @@ async function requireRoomMember(userId: string, roomId: string): Promise<{ grou
   return { groupId: room.groupId, member };
 }
 
+// Leitura fantasma do admin do app (1.0.9 — fiscalização): nos grupos
+// que ele NÃO criou, o admin do app lê salas/mensagens/voz mesmo sem
+// linha de membro (ghost: true, member null). Escrita continua exigindo
+// ser membro — só as actions de LEITURA usam este helper.
+async function requireRoomMemberOrGhost(
+  userId: string,
+  roomId: string,
+): Promise<{ groupId: string; member: MemberRow | null; ghost: boolean }> {
+  const room = (await db.select().from(schema.rooms).where(eq(schema.rooms.id, roomId)))[0];
+  if (!room) throw new Error("Sala não encontrada.");
+  const member = (
+    await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, room.groupId), eq(schema.members.userId, userId)))
+  )[0];
+  if (member) return { groupId: room.groupId, member, ghost: false };
+  if (await isInvisibleAdminInGroup(userId, room.groupId)) {
+    return { groupId: room.groupId, member: null, ghost: true };
+  }
+  throw new Error("Você não é membro deste grupo.");
+}
+
 // Acesso à voz (1.0.6): salas de chamada 1:1 têm id "call-<callId>" e
 // não pertencem a nenhum grupo — o acesso é pela chamada (status
 // "accepted", caller ou callee). Qualquer outra sala segue a regra de
@@ -1486,6 +1649,11 @@ async function deleteGroupCascade(groupId: string): Promise<void> {
     await db.delete(schema.userRoomSettings).where(inArray(schema.userRoomSettings.roomId, roomIds));
     await db.delete(schema.userRoomRead).where(inArray(schema.userRoomRead.roomId, roomIds));
   }
+  await db.delete(schema.memberRoles).where(eq(schema.memberRoles.groupId, groupId));
+  await db.delete(schema.roles).where(eq(schema.roles.groupId, groupId));
+  await db.delete(schema.groupInvites).where(eq(schema.groupInvites.groupId, groupId));
+  // Legado (pré-1.0.9): as tabelas antigas ficam no banco; a cascata
+  // limpa as linhas delas também para não deixar lixo órfão.
   await db.delete(schema.memberTags).where(eq(schema.memberTags.groupId, groupId));
   await db.delete(schema.members).where(eq(schema.members.groupId, groupId));
   await db.delete(schema.tags).where(eq(schema.tags.groupId, groupId));
@@ -1505,24 +1673,344 @@ async function deleteGroupCascade(groupId: string): Promise<void> {
   await db.delete(schema.groups).where(eq(schema.groups.id, groupId));
 }
 
-// Permissão de editar tags (Parte 4): só o admin do grupo (tag "Admin")
-// ou um membro com a permissão canEditTags concedida pelo admin. Quem
-// não tem nenhum dos dois recebe um erro claro, sem revelar nada além.
+// Permissão de editar tags (Parte 4): só o admin do grupo (cargo
+// "Admin") ou um membro com a permissão canEditTags concedida pelo admin
+// (1.0.9: ou com a permissão editTags num cargo — ver requirePermission).
+// Quem não tem nenhum dos dois recebe um erro claro, sem revelar nada além.
 async function requireTagEditor(userId: string, groupId: string): Promise<MemberRow> {
-  const member = await requireGroupMember(userId, groupId);
-  if (await isGroupAdmin(userId, groupId)) return member;
-  if (member.canEditTags === 1) return member;
-  throw new Error("Só o admin ou quem tem permissão pode editar tags.");
+  return requirePermission(userId, groupId, "editTags", "editar tags");
 }
 
-// A tag "Admin" só é atribuída/removida por quem é admin: ela é o que
-// define quem manda no grupo, então nem quem tem a permissão de tags
-// pode mexer nela.
+// O cargo "Admin" só é atribuído/removido por quem é admin: ele é o que
+// define quem manda no grupo, então nem quem tem a permissão de cargos
+// pode mexer nele.
 async function requireAdminForTag(userId: string, groupId: string, tagId: string): Promise<void> {
-  const tag = (await db.select().from(schema.tags).where(and(eq(schema.tags.groupId, groupId), eq(schema.tags.id, tagId))))[0];
-  if (tag?.name === "Admin" && !(await isGroupAdmin(userId, groupId))) {
-    throw new Error("Só o admin pode atribuir ou remover a tag Admin.");
+  const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, groupId), eq(schema.roles.id, tagId))))[0];
+  if (role?.name === "Admin" && !(await isGroupAdmin(userId, groupId))) {
+    throw new Error("Só o admin pode atribuir ou remover o cargo Admin.");
   }
+}
+
+// ---------------------------------------------------------------------------
+// Cargos e permissões (1.0.9 — migração 0021).
+//
+// Permissões de cargo (JSON em roles.permissions): createInvite
+// (criar convites), manageRoles (criar/editar/apagar/atribuir cargos),
+// manageChannels (criar/apagar/renomear salas e categorias),
+// kick (expulsar — reservado, sem action ainda), moveMembers (mover /
+// desconectar da voz), manageGroup (editar/excluir o grupo — reservado,
+// as actions continuam exigindo o admin) e editTags (compat: editar
+// cargos pela API antiga de tags). O cargo "Admin" tem todas.
+// ---------------------------------------------------------------------------
+const ROLE_PERMISSIONS = [
+  "createInvite",
+  "manageRoles",
+  "manageChannels",
+  "kick",
+  "moveMembers",
+  "manageGroup",
+  "editTags",
+] as const;
+type RolePermission = (typeof ROLE_PERMISSIONS)[number];
+const ALL_PERMISSIONS_JSON = JSON.stringify(
+  Object.fromEntries(ROLE_PERMISSIONS.map((p) => [p, true])),
+);
+
+// Cores antigas das tags (nome) <-> hex dos cargos. A migração 0021
+// converteu as cores para hex; o estado continua expondo `tags` com o
+// nome antigo para o cliente não quebrar (ver loadState).
+const TAG_COLOR_TO_HEX: Record<string, string> = {
+  emerald: "#10b981",
+  sky: "#0ea5e9",
+  amber: "#f59e0b",
+  rose: "#f43f5e",
+  purple: "#a855f7",
+};
+const HEX_TO_TAG_COLOR: Record<string, string> = Object.fromEntries(
+  Object.entries(TAG_COLOR_TO_HEX).map(([name, hex]) => [hex, name]),
+);
+
+function parseRolePermissions(raw: string | null): Record<string, boolean> {
+  if (!raw) return {};
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      return Object.fromEntries(
+        Object.entries(v as Record<string, unknown>)
+          .filter(([k, val]) => (ROLE_PERMISSIONS as readonly string[]).includes(k) && val === true)
+          .map(([k]) => [k, true]),
+      );
+    }
+  } catch {
+    /* JSON inválido: sem permissões */
+  }
+  return {};
+}
+
+function rolePermissionsJson(perms: Partial<Record<RolePermission, boolean>>): string {
+  const clean: Record<string, boolean> = {};
+  for (const p of ROLE_PERMISSIONS) if (perms[p] === true) clean[p] = true;
+  return JSON.stringify(clean);
+}
+
+// Cargos (ids) de uma conta num grupo.
+async function memberRoleIds(userId: string, groupId: string): Promise<string[]> {
+  const member = (
+    await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
+  )[0];
+  if (!member) return [];
+  return roleIdsOfMember(groupId, member.id);
+}
+
+async function roleIdsOfMember(groupId: string, memberId: string): Promise<string[]> {
+  const rows = await db
+    .select()
+    .from(schema.memberRoles)
+    .where(and(eq(schema.memberRoles.groupId, groupId), eq(schema.memberRoles.memberId, memberId)));
+  return rows.map((r) => r.roleId);
+}
+
+// União das permissões dos cargos de um membro (o cargo Admin dá todas).
+async function memberPermissions(userId: string, groupId: string): Promise<Set<RolePermission>> {
+  const out = new Set<RolePermission>();
+  const roleIds = await memberRoleIds(userId, groupId);
+  if (roleIds.length === 0) return out;
+  const roles = await db
+    .select()
+    .from(schema.roles)
+    .where(and(eq(schema.roles.groupId, groupId), inArray(schema.roles.id, roleIds)));
+  for (const r of roles) {
+    if (r.name === "Admin") {
+      for (const p of ROLE_PERMISSIONS) out.add(p);
+      continue;
+    }
+    for (const [k, v] of Object.entries(parseRolePermissions(r.permissions))) {
+      if (v) out.add(k as RolePermission);
+    }
+  }
+  return out;
+}
+
+// Checagem de permissão por cargo: admin do grupo passa sempre; senão,
+// precisa da permissão num cargo. Legado (migração 0015): canEditTags
+// continua valendo para editTags e manageChannels (o que ela sempre
+// liberou: tags e salas/categorias) até o admin migrar para cargos.
+// A mensagem mantém o trecho que os testes e o cliente esperam.
+async function requirePermission(
+  userId: string,
+  groupId: string,
+  perm: RolePermission,
+  actionLabel: string,
+): Promise<MemberRow> {
+  const member = await requireGroupMember(userId, groupId);
+  if (await isGroupAdmin(userId, groupId)) return member;
+  const perms = await memberPermissions(userId, groupId);
+  if (perms.has(perm)) return member;
+  if (member.canEditTags === 1 && (perm === "editTags" || perm === "manageChannels")) return member;
+  throw new Error(`Só o admin ou quem tem permissão pode ${actionLabel}.`);
+}
+
+// Insere um cargo novo no grupo (posição = fim da lista). Usado por
+// createGroup (Admin/VIP), createRole e createTag (compat).
+async function insertRoleRow(
+  groupId: string,
+  name: string,
+  color: string,
+  opts: { hoist?: boolean; permissions?: Partial<Record<RolePermission, boolean>>; id?: string } = {},
+): Promise<string> {
+  const existing = await db.select({ position: schema.roles.position }).from(schema.roles).where(eq(schema.roles.groupId, groupId));
+  const position = existing.length === 0 ? 0 : Math.max(...existing.map((r) => r.position)) + 1;
+  const roleId = opts.id ?? `role-${Date.now()}-${randomHex(3)}`;
+  await db.insert(schema.roles).values({
+    id: roleId,
+    groupId,
+    name,
+    color,
+    position,
+    hoist: opts.hoist ? 1 : 0,
+    permissions: rolePermissionsJson(opts.permissions ?? {}),
+  });
+  return roleId;
+}
+
+// Cor do cargo mais alto de um membro (menor position): o cliente pinta
+// o nome com ela na lista de membros e no chat. null sem cargo.
+function highestRoleColor(
+  roleIds: string[],
+  rolesById: Map<string, { color: string; position: number }>,
+): string | null {
+  let best: { color: string; position: number } | null = null;
+  for (const id of roleIds) {
+    const r = rolesById.get(id);
+    if (!r) continue;
+    if (!best || r.position < best.position) best = r;
+  }
+  return best ? best.color : null;
+}
+
+// ---------------------------------------------------------------------------
+// Convites (1.0.9 — regras do Discord, tabela group_invites).
+// ---------------------------------------------------------------------------
+
+// Código novo, único nas duas tabelas (group_invites.code e o código
+// legado groups.invite_code): mesmo formato FNF-XXXX-NN de sempre, com
+// retentativas em caso de colisão (espaço de ~150M de códigos).
+async function newInviteCode(): Promise<string> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const code = inviteCode();
+    const [inInvites, inGroups] = await Promise.all([
+      db.select({ id: schema.groupInvites.id }).from(schema.groupInvites).where(eq(schema.groupInvites.code, code)),
+      db.select({ id: schema.groups.id }).from(schema.groups).where(eq(schema.groups.inviteCode, code)),
+    ]);
+    if (inInvites.length === 0 && inGroups.length === 0) return code;
+  }
+  return `FNF-${randomHex(4).toUpperCase()}-${Math.floor(10 + Math.random() * 89)}`;
+}
+
+const INVITE_EXPIRY_MS: Record<string, number | null> = {
+  "30m": 30 * 60_000,
+  "1h": 60 * 60_000,
+  "6h": 6 * 60 * 60_000,
+  "12h": 12 * 60 * 60_000,
+  "1d": 24 * 60 * 60_000,
+  "7d": 7 * 24 * 60 * 60_000,
+  never: null,
+};
+
+type ResolvedInvite =
+  | { kind: "invite"; group: typeof schema.groups.$inferSelect; row: typeof schema.groupInvites.$inferSelect }
+  | { kind: "legacy"; group: typeof schema.groups.$inferSelect }
+  | null;
+
+// Resolve um código nas duas tabelas: primeiro group_invites (com
+// expiração/usos), depois o código legado do grupo. null = inexistente.
+async function resolveInviteCode(code: string): Promise<ResolvedInvite> {
+  const normalized = code.trim().toUpperCase();
+  const rows = await db.select().from(schema.groupInvites);
+  const row = rows.find((r) => r.code.toUpperCase() === normalized);
+  if (row) {
+    const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, row.groupId)))[0];
+    if (!group) return null;
+    return { kind: "invite", group, row };
+  }
+  const groups = await db.select().from(schema.groups);
+  const legacy = groups.find((g) => g.inviteCode.toUpperCase() === normalized);
+  if (!legacy) return null;
+  return { kind: "legacy", group: legacy };
+}
+
+// Contagem de membros visível (resolveInvite e afins): a linha do admin
+// do app NÃO conta nos grupos que ele não criou (admin invisível).
+async function visibleMemberCount(groupId: string): Promise<number> {
+  const rows = await db.select().from(schema.members).where(eq(schema.members.groupId, groupId));
+  const adminId = await appAdminUserId();
+  if (!adminId) return rows.length;
+  const creator = await groupCreatorId(groupId);
+  if (creator === adminId) return rows.length;
+  return rows.filter((m) => m.userId !== adminId).length;
+}
+
+// ---------------------------------------------------------------------------
+// Membro temporário (1.0.9): quem entra por convite temporário e não tem
+// cargo é expulso ao desconectar da voz. A expulsão apaga a linha de
+// membro e os dados por grupo da conta (cargos, perfil por servidor,
+// silêncios e leituras) — sem apagar o grupo nem as mensagens.
+// ---------------------------------------------------------------------------
+async function expelTemporaryMember(userId: string, groupId: string): Promise<boolean> {
+  const member = (
+    await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
+  )[0];
+  if (!member || member.temporary !== 1) return false;
+  const roles = await roleIdsOfMember(groupId, member.id);
+  if (roles.length > 0) return false; // com cargo, virou permanente
+  // Só expulsa sem presença fresca na voz do grupo (quem ainda está
+  // falando não é expulso no meio da chamada).
+  const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, groupId))).map(
+    (r) => r.id,
+  );
+  if (roomIds.length > 0) {
+    const fresh = await db
+      .select()
+      .from(schema.voiceParticipants)
+      .where(
+        and(
+          eq(schema.voiceParticipants.userId, userId),
+          inArray(schema.voiceParticipants.roomId, roomIds),
+          gt(schema.voiceParticipants.lastSeen, Date.now() - VOICE_STALE_MS),
+        ),
+      );
+    if (fresh.length > 0) return false;
+  }
+  await db.delete(schema.memberRoles).where(and(eq(schema.memberRoles.groupId, groupId), eq(schema.memberRoles.memberId, member.id)));
+  await db.delete(schema.members).where(and(eq(schema.members.groupId, groupId), eq(schema.members.id, member.id)));
+  await db
+    .delete(schema.memberProfiles)
+    .where(and(eq(schema.memberProfiles.groupId, groupId), eq(schema.memberProfiles.userId, userId)));
+  await db
+    .delete(schema.userGroupSettings)
+    .where(and(eq(schema.userGroupSettings.groupId, groupId), eq(schema.userGroupSettings.userId, userId)));
+  if (roomIds.length > 0) {
+    await db
+      .delete(schema.userRoomSettings)
+      .where(and(eq(schema.userRoomSettings.userId, userId), inArray(schema.userRoomSettings.roomId, roomIds)));
+    await db
+      .delete(schema.userRoomRead)
+      .where(and(eq(schema.userRoomRead.userId, userId), inArray(schema.userRoomRead.roomId, roomIds)));
+  }
+  return true;
+}
+
+// Faxina periódica (chamada pelo intervalo do server.ts, a cada 5 min):
+// expulsa os membros temporários sem cargo e sem presença fresca na voz
+// do grupo. Cobre o crash/aba fechada sem voiceLeave — a presença some
+// sozinha após 60 s sem heartbeat e a faxina expulsa em seguida. Quem
+// entrou por convite temporário e nunca entrou na voz também é expulso
+// aqui: no FinFo, a permanência temporária está amarrada à sessão de
+// voz (não há "ficar online no servidor" sem voz).
+export async function sweepTemporaryMembers(): Promise<number> {
+  const tempMembers = await db.select().from(schema.members).where(eq(schema.members.temporary, 1));
+  let expelled = 0;
+  for (const m of tempMembers) {
+    if (await expelTemporaryMember(m.userId ?? "", m.groupId)) expelled++;
+  }
+  return expelled;
+}
+
+// ---------------------------------------------------------------------------
+// Ícone de grupo e banner de perfil com GIF (1.0.9).
+//
+// O ícone do grupo era só emoji (updateGroup limitava a 8 caracteres).
+// Agora aceita também imagem: data URL (PNG/JPEG/GIF/WebP) ou link
+// http(s) — o GIF animado é liberado, igual ao avatar (que já aceitava
+// GIF desde a 1.0.2). Emoji curto continua valendo.
+// ---------------------------------------------------------------------------
+export function validateGroupIcon(value: string): string | null {
+  if (!value) return "Ícone inválido.";
+  if (value.length <= 8) return null; // emoji
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) {
+    return value.length <= 450000 ? null : "Ícone muito grande (máx. ~330 KB).";
+  }
+  if (/^https?:\/\/.+/i.test(value)) return null;
+  return "Ícone inválido: use um emoji, uma imagem (GIF incluso) ou o link de uma imagem.";
+}
+
+// Banner do perfil: data URL de imagem (GIF incluso), link http(s) ou
+// "banner:<id>" do catálogo da loja (o catálogo é trabalho do cliente).
+// Vazio limpa o banner.
+function validateBannerUrl(value: string): string | null {
+  if (!value) return null;
+  if (value.startsWith("banner:")) return value.length <= 80 ? null : "Banner inválido.";
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) {
+    return value.length <= 450000 ? null : "Banner muito grande (máx. ~330 KB).";
+  }
+  if (/^https?:\/\/.+/i.test(value)) return null;
+  return "Banner inválido: envie uma imagem (GIF incluso), cole o link de uma imagem ou escolha um banner da loja.";
 }
 
 // Identidade por usuário: cada conta tem a SUA linha de membro em cada
@@ -1696,8 +2184,20 @@ async function freshParticipants(ctx: Ctx, roomId: string) {
     .from(schema.voiceParticipants)
     .where(eq(schema.voiceParticipants.roomId, roomId))
     .orderBy(asc(schema.voiceParticipants.displayName));
+  // Admin invisível (1.0.9): o peer dele não aparece na voz dos grupos
+  // que ele não criou — nem para os outros, nem para ele mesmo.
+  const room = (await db.select().from(schema.rooms).where(eq(schema.rooms.id, roomId)))[0];
+  const hiddenUserIds = new Set<string>();
+  if (room) {
+    const adminId = await appAdminUserId();
+    if (adminId) {
+      const creator = await groupCreatorId(room.groupId);
+      if (creator !== adminId) hiddenUserIds.add(adminId);
+    }
+  }
   return rows
     .filter((r) => r.lastSeen >= cutoff)
+    .filter((r) => !(r.userId && hiddenUserIds.has(r.userId)))
     .map((r) => ({
       peerId: r.peerId,
       displayName: r.displayName,
@@ -1835,6 +2335,10 @@ export const Actions = {
         // ainda há menos de 100 contas ganha o grant (é a conta nº
         // all.length + 1, por ordem de criação).
         powersFree: all.length < 100 ? 1 : 0,
+        // Banner/"sobre mim" por usuário (migração 0022): conta nova
+        // começa sem banner e sem texto.
+        bannerUrl: null,
+        about: null,
       };
       await db.insert(schema.users).values(user);
       return startAuthSession(user);
@@ -2111,17 +2615,17 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
-      const [groupRows, roomRows, memberRows, memberTagRows, tagRows, userRows] = await Promise.all([
+      const [groupRows, roomRows, memberRows, memberRoleRows, roleRows, userRows] = await Promise.all([
         db.select().from(schema.groups),
         db.select().from(schema.rooms),
         db.select().from(schema.members),
-        db.select().from(schema.memberTags),
-        db.select().from(schema.tags),
+        db.select().from(schema.memberRoles),
+        db.select().from(schema.roles),
         db.select().from(schema.users),
       ]);
       const groupById = new Map(groupRows.map((g) => [g.id, g]));
       const roomById = new Map(roomRows.map((r) => [r.id, r]));
-      const tagNameById = new Map(tagRows.map((t) => [t.id, t.name]));
+      const tagNameById = new Map(roleRows.map((t) => [t.id, t.name]));
       const userNameById = new Map(userRows.map((u) => [u.id, u.displayName]));
       const memberNameById = new Map(memberRows.map((m) => [m.id, m.name]));
       const nameOf = (id: string): string => memberNameById.get(id) ?? userNameById.get(id) ?? id;
@@ -2135,9 +2639,9 @@ export const Actions = {
         .map((m) => {
           const g = groupById.get(m.groupId);
           if (!g) return null;
-          const tags = memberTagRows
+          const tags = memberRoleRows
             .filter((mt) => mt.groupId === m.groupId && mt.memberId === m.id)
-            .map((mt) => tagNameById.get(mt.tagId) ?? mt.tagId);
+            .map((mt) => tagNameById.get(mt.roleId) ?? mt.roleId);
           return { id: g.id, name: g.name, memberName: m.name, tags };
         })
         .filter((g): g is NonNullable<typeof g> => g !== null);
@@ -2474,8 +2978,9 @@ export const Actions = {
           ne(schema.trades.status, "concluido"),
         ),
       );
-      // 7. Tags e linhas de membro da conta em todos os grupos.
+      // 7. Cargos e linhas de membro da conta em todos os grupos.
       if (ownMemberIds.length > 0) {
+        await db.delete(schema.memberRoles).where(inArray(schema.memberRoles.memberId, ownMemberIds));
         await db.delete(schema.memberTags).where(inArray(schema.memberTags.memberId, ownMemberIds));
       }
       await db.delete(schema.members).where(eq(schema.members.userId, user.id));
@@ -2622,7 +3127,8 @@ export const Actions = {
     response: z.object({ messages: z.array(messageShape) }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
-      await requireRoomMember(me.id, args.roomId);
+      // Leitura fantasma do admin do app (1.0.9): ver requireRoomMemberOrGhost.
+      await requireRoomMemberOrGhost(me.id, args.roomId);
       // Resposta efêmera (Fase 3): só quem invocou o comando vê a
       // mensagem (ephemeral_to = id da conta); os outros não a recebem.
       const rows = await db
@@ -2691,13 +3197,15 @@ export const Actions = {
       }
       // Remetente = a linha de membro DESTA conta no grupo (a associação
       // foi verificada acima). Sem linha de membro, o envio é rejeitado —
-      // enviar mensagem nunca cria a associação.
+      // enviar mensagem nunca cria a associação. Os cargos vêm do banco
+      // quando a linha não está no estado (admin invisível: a linha dele
+      // é filtrada da lista de membros dos grupos que não criou).
       const inState = group.members.find((m) => m.id === member.id);
       const sender: { id: string; name: string; pawn: string; tagIds: string[] } = {
         id: member.id,
         name: member.name,
         pawn: member.pawn,
-        tagIds: inState?.tagIds ?? [],
+        tagIds: inState?.tagIds ?? (await roleIdsOfMember(args.groupId, member.id)),
       };
       if (room.restricted && room.allowedTagIds.length > 0 && !room.allowedTagIds.some((t) => sender.tagIds.includes(t))) {
         throw new Error("Você não possui a Tag necessária para falar nesta sala.");
@@ -2898,7 +3406,8 @@ export const Actions = {
     response: z.object({ messages: z.array(messageShape) }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
-      await requireRoomMember(me.id, args.roomId);
+      // Leitura fantasma do admin do app (1.0.9).
+      await requireRoomMemberOrGhost(me.id, args.roomId);
       const rows = await db
         .select()
         .from(schema.messages)
@@ -2974,7 +3483,8 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
-      await requireRoomMember(me.id, args.roomId);
+      // Leitura fantasma do admin do app (1.0.9).
+      await requireRoomMemberOrGhost(me.id, args.roomId);
       // % e _ são curingas do LIKE: removidos da busca em vez de escapados.
       const q = args.query.replace(/[%_]/g, "").trim();
       if (!q) throw new Error("Digite uma palavra para buscar.");
@@ -3050,10 +3560,10 @@ export const Actions = {
   }),
 
   createGroup: defineAction({
-    description: "Creates a new private group with its own invite code, default tags and a main room; the supreme tier costs 2500 coins. The founder member row belongs to the creating account — a session is required.",
+    description: "Creates a new private group with its own invite code, default roles (Admin + VIP) and a main room; the supreme tier costs 2500 coins. The founder member row belongs to the creating account — a session is required.",
     request: z.object({
       name: z.string().trim().min(1).max(60),
-      icon: z.string().min(1).max(8),
+      icon: z.string().min(1).max(450000),
       tier: z.enum(["standard", "supreme"]),
       token: z.string().min(1).max(200),
     }),
@@ -3066,6 +3576,9 @@ export const Actions = {
       const isSupreme = args.tier === "supreme";
       if (isSupreme) assertCoinsAvailable();
       if (isSupreme && prof.coins < SUPREME_PRICE) throw new Error("Coins insuficientes para Grupo Supremo (2.500 Coins).");
+      // Ícone do grupo (1.0.9): emoji curto ou imagem (GIF incluso).
+      const iconErr = validateGroupIcon(args.icon);
+      if (iconErr) throw new Error(iconErr);
       const stamp = Date.now();
       const groupId = `grp-${stamp}`;
       const roomId = `room-${stamp}`;
@@ -3080,11 +3593,15 @@ export const Actions = {
         isSupreme: isSupreme ? 1 : 0,
         sort: sortRows.length,
         createdAt: stamp,
+        createdBy: creator.id,
       });
-      await db.insert(schema.tags).values([
-        { id: `tag-admin-${stamp}`, groupId, name: "Admin", color: "rose" },
-        { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "amber" },
-      ]);
+      // Cargos padrão (1.0.9): Admin (todas as permissões, hoist) + VIP.
+      const adminRoleId = await insertRoleRow(groupId, "Admin", TAG_COLOR_TO_HEX.rose!, {
+        id: `tag-admin-${stamp}`,
+        hoist: true,
+        permissions: Object.fromEntries(ROLE_PERMISSIONS.map((p) => [p, true])),
+      });
+      const vipRoleId = await insertRoleRow(groupId, "VIP", TAG_COLOR_TO_HEX.amber!, { id: `tag-vip-${stamp}` });
       // A linha do fundador pertence a quem criou o grupo (com o nome da
       // conta); a sessão é obrigatória, então não existe mais grupo sem dono.
       const founderId = memberIdForUser(creator.id);
@@ -3099,10 +3616,24 @@ export const Actions = {
         sort: 0,
         userId: creator.id,
       });
-      await db.insert(schema.memberTags).values([
-        { groupId, memberId: founderId, tagId: `tag-admin-${stamp}` },
-        { groupId, memberId: founderId, tagId: `tag-vip-${stamp}` },
+      await db.insert(schema.memberRoles).values([
+        { groupId, memberId: founderId, roleId: adminRoleId },
+        { groupId, memberId: founderId, roleId: vipRoleId },
       ]);
+      // O código primário do grupo também é um convite da tabela nova
+      // (sem expiração, sem limite de usos) — listInvites o mostra.
+      await db.insert(schema.groupInvites).values({
+        id: `inv-${groupId}`,
+        groupId,
+        code,
+        createdBy: creator.id,
+        createdAt: stamp,
+        expiresAt: null,
+        maxUses: null,
+        uses: 0,
+        temporary: 0,
+        canCreateBy: "admin",
+      });
       await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", restricted: 0, sort: 0 });
       await db.insert(schema.messages).values({
         roomId,
@@ -3125,24 +3656,45 @@ export const Actions = {
   }),
 
   joinByInvite: defineAction({
-    description: "Joins a private group using its invite code. The joining account gets its own member row in the group (with its display name) if it doesn't have one yet. A session is required — the invite alone grants nothing.",
+    description: "Joins a private group using its invite code (a row of group_invites or the group's legacy primary code). The joining account gets its own member row in the group (with its display name) if it doesn't have one yet. Expired or exhausted invites are rejected; a temporary invite marks the member as temporary (expelled on voice disconnect while roleless). A session is required — the invite alone grants nothing.",
     request: z.object({ code: z.string().trim().min(1).max(40), token: z.string().min(1).max(200) }),
-    response: z.object({ groupId: z.string(), groupName: z.string(), state: stateResponse }),
+    response: z.object({ groupId: z.string(), groupName: z.string(), temporary: z.boolean(), state: stateResponse }),
     async handler(ctx, args) {
             await seedIfEmpty(ctx);
-      const rows = await db.select().from(schema.groups);
-      const target = rows.find((g) => g.inviteCode.toUpperCase() === args.code.toUpperCase());
-      if (!target) throw new Error("Convite inválido ou revogado.");
+      const resolved = await resolveInviteCode(args.code);
+      if (!resolved) throw new Error("Convite inválido ou revogado.");
+      const target = resolved.group;
+      const now = Date.now();
+      let temporary = false;
+      if (resolved.kind === "invite") {
+        const row = resolved.row;
+        if (row.expiresAt !== null && now > row.expiresAt) throw new Error("Convite expirado.");
+        if (row.maxUses !== null && row.uses >= row.maxUses) throw new Error("Convite esgotado.");
+        temporary = row.temporary === 1;
+        await db
+          .update(schema.groupInvites)
+          .set({ uses: row.uses + 1 })
+          .where(eq(schema.groupInvites.id, row.id));
+      }
       await db.update(schema.groups).set({ unlocked: 1 }).where(eq(schema.groups.id, target.id));
       const user = await requireUser(ctx, args.token);
       // Linha nova para quem entra — sem reivindicar a linha legada do
       // fundador (isso só acontece no login).
       const member = await ensureMemberRowForUserInGroup(user, target.id, false);
+      if (temporary) {
+        await db
+          .update(schema.members)
+          .set({ temporary: 1 })
+          .where(and(eq(schema.members.groupId, target.id), eq(schema.members.id, member.id)));
+      }
       // Gateway (Fase 3): as conexões de quem entrou passam a ver o
-      // grupo e recebem a entrada do membro.
+      // grupo e recebem a entrada do membro — EXCETO o admin do app
+      // entrando num grupo que não criou: ele é invisível, sem aviso.
       await syncIdentityGroups({ kind: "user", userId: user.id, username: user.username, displayName: user.displayName, bot: false });
-      broadcastToGroup(target.id, "GROUP_MEMBER_ADD", { group_id: target.id, user_id: user.id, member_id: member.id, name: member.name });
-            return { groupId: target.id, groupName: target.name, state: await loadState(ctx, user.id) };
+      if (!(await isInvisibleAdminInGroup(user.id, target.id))) {
+        broadcastToGroup(target.id, "GROUP_MEMBER_ADD", { group_id: target.id, user_id: user.id, member_id: member.id, name: member.name });
+      }
+            return { groupId: target.id, groupName: target.name, temporary, state: await loadState(ctx, user.id) };
     },
   }),
 
@@ -3151,36 +3703,205 @@ export const Actions = {
   // para mostrar o convite — nome, ícone e quantos membros. Nada de salas,
   // mensagens, lista de membros ou qualquer outro dado do grupo. E o link
   // sozinho não dá acesso nenhum: entrar exige joinByInvite com sessão.
+  // O link continua /invite/<code>; o cliente oferece "Abrir no
+  // aplicativo" (deep link finfo://invite/<code>) ou "Continuar no
+  // navegador" — o servidor só resolve o código (aqui).
   // -------------------------------------------------------------------------
   resolveInvite: defineAction({
-    description: "Resolves an invite code to the group's public preview (name, icon, member count) for the invite landing screen. Public and unauthenticated: reveals nothing else about the group and grants no access.",
+    description: "Resolves an invite code to the group's public preview (name, icon, member count) for the invite landing screen. Public and unauthenticated: reveals nothing else about the group and grants no access. Expired or exhausted invites resolve as invalid.",
     request: z.object({ code: z.string().trim().min(1).max(40) }),
     response: z.object({
       group: z.object({ name: z.string(), icon: z.string(), memberCount: z.number() }),
     }),
     async handler(ctx, args) {
       void ctx;
-      const rows = await db.select().from(schema.groups);
-      const target = rows.find((g) => g.inviteCode.toUpperCase() === args.code.trim().toUpperCase());
-      if (!target) throw new Error("Convite inválido ou expirado.");
-      const members = await db
-        .select({ id: schema.members.id })
-        .from(schema.members)
-        .where(eq(schema.members.groupId, target.id));
-      return { group: { name: target.name, icon: target.icon, memberCount: members.length } };
+      const resolved = await resolveInviteCode(args.code);
+      if (!resolved) throw new Error("Convite inválido ou expirado.");
+      if (resolved.kind === "invite") {
+        const row = resolved.row;
+        if (row.expiresAt !== null && Date.now() > row.expiresAt) throw new Error("Convite inválido ou expirado.");
+        if (row.maxUses !== null && row.uses >= row.maxUses) throw new Error("Convite inválido ou expirado.");
+      }
+      const memberCount = await visibleMemberCount(resolved.group.id);
+      return { group: { name: resolved.group.name, icon: resolved.group.icon, memberCount } };
     },
   }),
 
   regenerateInvite: defineAction({
-    description: "Generates a new invite code for a group, revoking the previous one. Only group members can do it.",
+    description: "Generates a new invite code for a group, revoking ALL previous invites of the group (table rows and the legacy primary code). Only the group admin or a member with the createInvite role permission can do it.",
     request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ inviteCode: z.string() }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireGroupMember(user.id, args.groupId);
-      const code = inviteCode();
+      await requirePermission(user.id, args.groupId, "createInvite", "gerenciar convites");
+      const code = await newInviteCode();
+      // Invalida todos os convites anteriores do grupo (tabela + legado)
+      // e registra o novo como primário nas duas fontes.
+      await db.delete(schema.groupInvites).where(eq(schema.groupInvites.groupId, args.groupId));
       await db.update(schema.groups).set({ inviteCode: code }).where(eq(schema.groups.id, args.groupId));
+      await db.insert(schema.groupInvites).values({
+        id: `inv-${args.groupId}-${Date.now()}`,
+        groupId: args.groupId,
+        code,
+        createdBy: user.id,
+        createdAt: Date.now(),
+        expiresAt: null,
+        maxUses: null,
+        uses: 0,
+        temporary: 0,
+        canCreateBy: (await isGroupAdmin(user.id, args.groupId)) ? "admin" : "role",
+      });
             return { inviteCode: code };
+    },
+  }),
+
+  createInvite: defineAction({
+    description: "Creates a new invite for a group with Discord-style rules: expiry (30m/1h/6h/12h/1d/7d/never), max uses (1/5/10/25/50/100/unlimited) and temporary membership (joins without a role are expelled on voice disconnect). Only the group admin or a member with the createInvite role permission can do it.",
+    request: z.object({
+      groupId: z.string().min(1),
+      expiresIn: z.enum(["30m", "1h", "6h", "12h", "1d", "7d", "never"]),
+      maxUses: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(25), z.literal(50), z.literal(100), z.null()]),
+      temporary: z.boolean(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ invite: inviteShape, url: z.string() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "createInvite", "criar convites");
+      const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId)))[0];
+      if (!group) throw new Error("Grupo não encontrado.");
+      const code = await newInviteCode();
+      const now = Date.now();
+      const ttl = INVITE_EXPIRY_MS[args.expiresIn] ?? null;
+      const inviteId = `inv-${Date.now()}-${randomHex(4)}`;
+      const canCreateBy = (await isGroupAdmin(user.id, args.groupId)) ? "admin" : "role";
+      await db.insert(schema.groupInvites).values({
+        id: inviteId,
+        groupId: args.groupId,
+        code,
+        createdBy: user.id,
+        createdAt: now,
+        expiresAt: ttl === null ? null : now + ttl,
+        maxUses: args.maxUses,
+        uses: 0,
+        temporary: args.temporary ? 1 : 0,
+        canCreateBy,
+      });
+      const invite = {
+        id: inviteId,
+        code,
+        groupId: args.groupId,
+        createdBy: user.id,
+        createdByName: user.displayName,
+        createdAt: now,
+        expiresAt: ttl === null ? null : now + ttl,
+        maxUses: args.maxUses,
+        uses: 0,
+        temporary: args.temporary,
+        canCreateBy,
+        legacy: false,
+      };
+      return { invite, url: `${publicOrigin()}/invite/${code}` };
+    },
+  }),
+
+  listInvites: defineAction({
+    description: "Lists the group's active invites (not expired, not exhausted) with creator, uses and expiry, plus the group's legacy primary code. Only the group admin or a member with the createInvite role permission can see it.",
+    request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ invites: z.array(inviteShape) }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "createInvite", "ver os convites");
+      const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId)))[0];
+      if (!group) throw new Error("Grupo não encontrado.");
+      const now = Date.now();
+      const rows = await db
+        .select()
+        .from(schema.groupInvites)
+        .where(eq(schema.groupInvites.groupId, args.groupId))
+        .orderBy(desc(schema.groupInvites.createdAt));
+      const userNameById = new Map(
+        (await db.select({ id: schema.users.id, displayName: schema.users.displayName }).from(schema.users)).map((u) => [u.id, u.displayName]),
+      );
+      const invites: z.infer<typeof inviteShape>[] = rows
+        .filter((r) => (r.expiresAt === null || r.expiresAt > now) && (r.maxUses === null || r.uses < r.maxUses))
+        .map((r) => ({
+          id: r.id,
+          code: r.code,
+          groupId: r.groupId,
+          createdBy: r.createdBy,
+          createdByName: r.createdBy ? (userNameById.get(r.createdBy) ?? null) : null,
+          createdAt: r.createdAt,
+          expiresAt: r.expiresAt,
+          maxUses: r.maxUses,
+          uses: r.uses,
+          temporary: r.temporary === 1,
+          canCreateBy: r.canCreateBy,
+          legacy: false,
+        }));
+      // O código primário legado aparece junto (é a mesma linha da
+      // tabela quando o grupo foi criado/regenerado pela 1.0.9; em
+      // grupos migrados de antes, a linha importada já o cobre — o
+      // `some` abaixo evita duplicar).
+      if (!invites.some((i) => i.code.toUpperCase() === group.inviteCode.toUpperCase())) {
+        const creatorId = await groupCreatorId(args.groupId);
+        invites.unshift({
+          id: `legacy-${group.id}`,
+          code: group.inviteCode,
+          groupId: group.id,
+          createdBy: creatorId,
+          createdByName: creatorId ? (userNameById.get(creatorId) ?? null) : null,
+          createdAt: group.createdAt,
+          expiresAt: null,
+          maxUses: null,
+          uses: null,
+          temporary: false,
+          canCreateBy: "admin",
+          legacy: true,
+        });
+      }
+      return { invites };
+    },
+  }),
+
+  revokeInvite: defineAction({
+    description: "Revokes one invite by code: it stops working immediately. Revoking the group's legacy primary code rotates the primary to a fresh code so the group always has a working invite. Only the group admin or a member with the createInvite role permission can do it.",
+    request: z.object({ groupId: z.string().min(1), code: z.string().trim().min(1).max(40), token: z.string().min(1).max(200) }),
+    response: z.object({ ok: z.literal(true), inviteCode: z.string() }),
+    async handler(ctx, args): Promise<{ ok: true; inviteCode: string }> {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "createInvite", "revogar convites");
+      const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId)))[0];
+      if (!group) throw new Error("Grupo não encontrado.");
+      const normalized = args.code.trim().toUpperCase();
+      const rows = await db.select().from(schema.groupInvites).where(eq(schema.groupInvites.groupId, args.groupId));
+      const row = rows.find((r) => r.code.toUpperCase() === normalized);
+      if (!row && group.inviteCode.toUpperCase() !== normalized) {
+        throw new Error("Convite não encontrado neste grupo.");
+      }
+      if (row) {
+        await db.delete(schema.groupInvites).where(eq(schema.groupInvites.id, row.id));
+      }
+      // Revogar o primário: gira o código legado para um novo (e o
+      // registra na tabela) para o grupo continuar com um convite.
+      if (group.inviteCode.toUpperCase() === normalized) {
+        const code = await newInviteCode();
+        await db.update(schema.groups).set({ inviteCode: code }).where(eq(schema.groups.id, args.groupId));
+        await db.insert(schema.groupInvites).values({
+          id: `inv-${args.groupId}-${Date.now()}`,
+          groupId: args.groupId,
+          code,
+          createdBy: user.id,
+          createdAt: Date.now(),
+          expiresAt: null,
+          maxUses: null,
+          uses: 0,
+          temporary: 0,
+          canCreateBy: (await isGroupAdmin(user.id, args.groupId)) ? "admin" : "role",
+        });
+        return { ok: true as const, inviteCode: code };
+      }
+      return { ok: true as const, inviteCode: group.inviteCode };
     },
   }),
 
@@ -3214,7 +3935,7 @@ export const Actions = {
     response: z.object({ roomId: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireTagEditor(user.id, args.groupId);
+      await requirePermission(user.id, args.groupId, "manageChannels", "criar ou editar salas");
       let roomId = args.roomId;
       if (roomId) {
         await db
@@ -3255,7 +3976,7 @@ export const Actions = {
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireTagEditor(user.id, args.groupId);
+      await requirePermission(user.id, args.groupId, "manageChannels", "apagar salas");
       const rooms = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
       if (rooms.length <= 1) throw new Error("O grupo precisa de pelo menos uma sala.");
       await db.delete(schema.messages).where(eq(schema.messages.roomId, args.roomId));
@@ -3288,6 +4009,12 @@ export const Actions = {
     },
   }),
 
+  // -------------------------------------------------------------------------
+  // Tags (API antiga) — compat: desde a 1.0.9 as tags SÃO cargos (tabela
+  // `roles`). Estas actions continuam existindo para o cliente antigo e
+  // delegam para os cargos: a cor em nome vira hex, o id do cargo é o
+  // tagId devolvido. As actions novas (createRole etc.) são as canônicas.
+  // -------------------------------------------------------------------------
   createTag: defineAction({
     description: "Creates a new tag/role in a group. Only the group admin or a member with tag-edit permission can do it.",
     request: z.object({
@@ -3300,8 +4027,7 @@ export const Actions = {
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
       await requireTagEditor(user.id, args.groupId);
-      const tagId = `tag-${Date.now()}`;
-      await db.insert(schema.tags).values({ id: tagId, groupId: args.groupId, name: args.name, color: args.color });
+      const tagId = await insertRoleRow(args.groupId, args.name, TAG_COLOR_TO_HEX[args.color]!, { id: `tag-${Date.now()}` });
             return { tagId, state: await loadState(ctx, user.id) };
     },
   }),
@@ -3316,26 +4042,26 @@ export const Actions = {
       await requireAdminForTag(user.id, args.groupId, args.tagId);
       const existing = await db
         .select()
-        .from(schema.memberTags)
+        .from(schema.memberRoles)
         .where(
           and(
-            eq(schema.memberTags.groupId, args.groupId),
-            eq(schema.memberTags.memberId, args.memberId),
-            eq(schema.memberTags.tagId, args.tagId),
+            eq(schema.memberRoles.groupId, args.groupId),
+            eq(schema.memberRoles.memberId, args.memberId),
+            eq(schema.memberRoles.roleId, args.tagId),
           ),
         );
       if (existing.length > 0) {
         await db
-          .delete(schema.memberTags)
+          .delete(schema.memberRoles)
           .where(
             and(
-              eq(schema.memberTags.groupId, args.groupId),
-              eq(schema.memberTags.memberId, args.memberId),
-              eq(schema.memberTags.tagId, args.tagId),
+              eq(schema.memberRoles.groupId, args.groupId),
+              eq(schema.memberRoles.memberId, args.memberId),
+              eq(schema.memberRoles.roleId, args.tagId),
             ),
           );
       } else {
-        await db.insert(schema.memberTags).values({ groupId: args.groupId, memberId: args.memberId, tagId: args.tagId });
+        await db.insert(schema.memberRoles).values({ groupId: args.groupId, memberId: args.memberId, roleId: args.tagId });
       }
             return { state: await loadState(ctx, user.id) };
     },
@@ -3348,13 +4074,192 @@ export const Actions = {
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
       await requireTagEditor(user.id, args.groupId);
-      const tag = (await db.select().from(schema.tags).where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.id, args.tagId))))[0];
+      const tag = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.tagId))))[0];
       if (!tag) throw new Error("Tag não encontrada.");
       if (tag.name === "Admin") throw new Error("A tag Admin não pode ser apagada.");
-      await db.delete(schema.memberTags).where(and(eq(schema.memberTags.groupId, args.groupId), eq(schema.memberTags.tagId, args.tagId)));
+      await db.delete(schema.memberRoles).where(and(eq(schema.memberRoles.groupId, args.groupId), eq(schema.memberRoles.roleId, args.tagId)));
       await db.delete(schema.roomTags).where(eq(schema.roomTags.tagId, args.tagId));
-      await db.delete(schema.tags).where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.id, args.tagId)));
+      await db.delete(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.tagId)));
             return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  // -------------------------------------------------------------------------
+  // Cargos (1.0.9 — Tags viram Cargos, igual ao Discord): criar, editar,
+  // apagar, reordenar (hierarquia), atribuir/tirar de membro e definir
+  // permissões. Só o admin ou quem tem a permissão manageRoles num cargo.
+  // O cargo "Admin" não pode ser renomeado nem apagado (ele define quem
+  // manda no grupo); a cor, a posição e o hoist dele podem mudar.
+  // -------------------------------------------------------------------------
+  createRole: defineAction({
+    description: "Creates a role in a group (name, hex color, hoist, permissions). Only the group admin or a member with the manageRoles role permission can do it.",
+    request: z.object({
+      groupId: z.string().min(1),
+      name: z.string().trim().min(1).max(30),
+      color: z.string().regex(/^#[0-9a-fA-F]{6}$/, "A cor precisa ser hex (#rrggbb)."),
+      hoist: z.boolean().optional(),
+      permissions: z.record(z.string(), z.boolean()).optional(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ roleId: z.string(), state: stateResponse }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
+      if (args.name === "Admin") throw new Error("Já existe o cargo Admin neste grupo.");
+      const roleId = await insertRoleRow(args.groupId, args.name, args.color.toLowerCase(), {
+        hoist: args.hoist ?? false,
+        permissions: args.permissions ?? {},
+      });
+      return { roleId, state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  updateRole: defineAction({
+    description: "Edits a role (name, hex color, hoist, position). The Admin role cannot be renamed. Only the group admin or a member with the manageRoles role permission can do it.",
+    request: z.object({
+      groupId: z.string().min(1),
+      roleId: z.string().min(1),
+      name: z.string().trim().min(1).max(30).optional(),
+      color: z.string().regex(/^#[0-9a-fA-F]{6}$/, "A cor precisa ser hex (#rrggbb).").optional(),
+      hoist: z.boolean().optional(),
+      position: z.number().int().min(0).optional(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
+      const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
+      if (!role) throw new Error("Cargo não encontrado.");
+      if (role.name === "Admin" && args.name !== undefined && args.name !== "Admin") {
+        throw new Error("O cargo Admin não pode ser renomeado.");
+      }
+      const patch: { name?: string; color?: string; hoist?: number; position?: number } = {};
+      if (args.name !== undefined) patch.name = args.name;
+      if (args.color !== undefined) patch.color = args.color.toLowerCase();
+      if (args.hoist !== undefined) patch.hoist = args.hoist ? 1 : 0;
+      if (args.position !== undefined) patch.position = args.position;
+      if (Object.keys(patch).length > 0) {
+        await db.update(schema.roles).set(patch).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId)));
+      }
+      return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  deleteRole: defineAction({
+    description: "Deletes a role (and its assignments to members and rooms). The Admin role can never be deleted. Only the group admin or a member with the manageRoles role permission can do it.",
+    request: z.object({ groupId: z.string().min(1), roleId: z.string().min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
+      const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
+      if (!role) throw new Error("Cargo não encontrado.");
+      if (role.name === "Admin") throw new Error("O cargo Admin não pode ser apagado.");
+      await db.delete(schema.memberRoles).where(and(eq(schema.memberRoles.groupId, args.groupId), eq(schema.memberRoles.roleId, args.roleId)));
+      await db.delete(schema.roomTags).where(eq(schema.roomTags.tagId, args.roleId));
+      await db.delete(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId)));
+      return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  reorderRoles: defineAction({
+    description: "Reorders the group's roles (hierarchy): roleIds in order, first = highest (position 0). Only the group admin or a member with the manageRoles role permission can do it.",
+    request: z.object({ groupId: z.string().min(1), roleIds: z.array(z.string().min(1)).min(1), token: z.string().min(1).max(200) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
+      const roles = await db.select().from(schema.roles).where(eq(schema.roles.groupId, args.groupId));
+      const known = new Set(roles.map((r) => r.id));
+      const seen = new Set<string>();
+      for (const id of args.roleIds) {
+        if (!known.has(id)) throw new Error("Cargo não encontrado neste grupo.");
+        if (seen.has(id)) throw new Error("Cargo repetido na ordem.");
+        seen.add(id);
+      }
+      if (seen.size !== roles.length) throw new Error("A ordem precisa incluir todos os cargos do grupo.");
+      for (let i = 0; i < args.roleIds.length; i++) {
+        await db
+          .update(schema.roles)
+          .set({ position: i })
+          .where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleIds[i]!)));
+      }
+      return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  assignRole: defineAction({
+    description: "Gives or removes a role on a group member (assign true/false; omitted toggles). Only the group admin or a member with the manageRoles role permission can do it; the Admin role itself can only be assigned or removed by an admin. Giving any role to a temporary member makes them permanent.",
+    request: z.object({
+      groupId: z.string().min(1),
+      memberId: z.string().min(1),
+      roleId: z.string().min(1),
+      assign: z.boolean().optional(),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
+      await requireAdminForTag(user.id, args.groupId, args.roleId);
+      const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
+      if (!role) throw new Error("Cargo não encontrado.");
+      const target = (
+        await db
+          .select()
+          .from(schema.members)
+          .where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, args.memberId)))
+      )[0];
+      if (!target) throw new Error("Membro não encontrado neste grupo.");
+      const existing = await db
+        .select()
+        .from(schema.memberRoles)
+        .where(
+          and(
+            eq(schema.memberRoles.groupId, args.groupId),
+            eq(schema.memberRoles.memberId, args.memberId),
+            eq(schema.memberRoles.roleId, args.roleId),
+          ),
+        );
+      const shouldAssign = args.assign ?? existing.length === 0;
+      if (shouldAssign && existing.length === 0) {
+        await db.insert(schema.memberRoles).values({ groupId: args.groupId, memberId: args.memberId, roleId: args.roleId });
+      } else if (!shouldAssign && existing.length > 0) {
+        await db
+          .delete(schema.memberRoles)
+          .where(
+            and(
+              eq(schema.memberRoles.groupId, args.groupId),
+              eq(schema.memberRoles.memberId, args.memberId),
+              eq(schema.memberRoles.roleId, args.roleId),
+            ),
+          );
+      }
+      return { state: await loadState(ctx, user.id) };
+    },
+  }),
+
+  setRolePermissions: defineAction({
+    description: "Replaces a role's permissions (createInvite, manageRoles, manageChannels, kick, moveMembers, manageGroup, editTags). The Admin role always has all permissions. Only the group admin or a member with the manageRoles role permission can do it.",
+    request: z.object({
+      groupId: z.string().min(1),
+      roleId: z.string().min(1),
+      permissions: z.record(z.string(), z.boolean()),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
+      const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
+      if (!role) throw new Error("Cargo não encontrado.");
+      if (role.name === "Admin") throw new Error("O cargo Admin já tem todas as permissões.");
+      await db
+        .update(schema.roles)
+        .set({ permissions: rolePermissionsJson(args.permissions) })
+        .where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId)));
+      return { state: await loadState(ctx, user.id) };
     },
   }),
 
@@ -3428,6 +4333,43 @@ export const Actions = {
         .set({ coins: prof.coins - magic.price, equippedMagic: magic.id })
         .where(eq(schema.profile.id, 1));
       return { state: await loadState(ctx, me?.id ?? null) };
+    },
+  }),
+
+  buyBanner: defineAction({
+    description: "Buys an animated banner from the FinFo store catalog for 5,000 Coins and records ownership for MY account (owned_banners). Does not equip it — use setProfileBanner with \"banner:<id>\" to equip. Coins are paused while COINS_PAUSED is true, like buyMagic.",
+    request: z.object({ bannerId: z.string().min(1).max(80), token: z.string().max(200).optional() }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const fmtErr = validateBannerId(args.bannerId);
+      if (fmtErr) throw new Error(fmtErr);
+      assertCoinsAvailable();
+      const me = await requireUser(ctx, args.token);
+      const already = (
+        await db
+          .select()
+          .from(schema.ownedBanners)
+          .where(
+            and(eq(schema.ownedBanners.userId, me.id), eq(schema.ownedBanners.bannerId, args.bannerId)),
+          )
+      )[0];
+      if (already) throw new Error("Você já possui este banner.");
+      const prof = await getProfileRow(ctx);
+      if (!prof) throw new Error("Perfil não encontrado.");
+      if (prof.coins < BANNER_PRICE) throw new Error("Coins insuficientes!");
+      // LIMITAÇÃO HONESTA (pré-existente): o saldo de Coins é global
+      // (profile.coins — uma linha só para o app inteiro), então o
+      // débito sai desse saldo comum. A POSSE é por usuário
+      // (owned_banners), que é o que importa para equipar; saldo por
+      // conta é trabalho futuro (quando as Coins virarem pagas).
+      await db
+        .insert(schema.ownedBanners)
+        .values({ userId: me.id, bannerId: args.bannerId, boughtAt: Date.now() });
+      await db
+        .update(schema.profile)
+        .set({ coins: prof.coins - BANNER_PRICE })
+        .where(eq(schema.profile.id, 1));
+      return { state: await loadState(ctx, me.id) };
     },
   }),
 
@@ -3577,6 +4519,58 @@ export const Actions = {
         .where(eq(schema.profile.id, 1));
       const me = args.token ? await userForToken(ctx, args.token) : null;
             return { state: await loadState(ctx, me?.id ?? null) };
+    },
+  }),
+
+  setProfileBanner: defineAction({
+    description: "Sets MY profile banner (card background): an image (GIF included, data URL or http(s) link) or a store banner id (\"banner:<id>\"). A store banner can only be equipped if I own it (owned_banners). Empty clears it. Per-user since migration 0022 — the global profile row is no longer written.",
+    request: z.object({
+      bannerUrl: z.string().trim().max(450000),
+      token: z.string().max(200).optional(),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      await seedIfEmpty(ctx);
+      const me = await requireUser(ctx, args.token);
+      const err = validateBannerUrl(args.bannerUrl);
+      if (err) throw new Error(err);
+      // Banner do catálogo só equipa com posse (owned_banners); URL
+      // direta / data URL continua livre (é imagem do próprio usuário).
+      if (args.bannerUrl.startsWith("banner:")) {
+        const bannerId = args.bannerUrl.slice("banner:".length);
+        const owned = (
+          await db
+            .select()
+            .from(schema.ownedBanners)
+            .where(
+              and(eq(schema.ownedBanners.userId, me.id), eq(schema.ownedBanners.bannerId, bannerId)),
+            )
+        )[0];
+        if (!owned) throw new Error("Você ainda não possui este banner.");
+      }
+      await db
+        .update(schema.users)
+        .set({ bannerUrl: args.bannerUrl || null })
+        .where(eq(schema.users.id, me.id));
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  setProfileAbout: defineAction({
+    description: "Sets MY profile \"about me\" text (max 200 chars). Empty clears it. Per-user since migration 0022 (users.about).",
+    request: z.object({
+      about: z.string().trim().max(200),
+      token: z.string().max(200).optional(),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      await seedIfEmpty(ctx);
+      const me = await requireUser(ctx, args.token);
+      await db
+        .update(schema.users)
+        .set({ about: args.about || null })
+        .where(eq(schema.users.id, me.id));
+      return { state: await loadState(ctx, me.id) };
     },
   }),
 
@@ -4143,6 +5137,13 @@ export const Actions = {
       await db
         .delete(schema.voiceSignals)
         .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId)));
+      // Membro temporário (1.0.9): sem cargo, sair da voz é sair do
+      // grupo — expulso aqui; com cargo, fica. A faxina periódica cobre
+      // o crash/aba fechada sem leave.
+      const room = (await db.select().from(schema.rooms).where(eq(schema.rooms.id, args.roomId)))[0];
+      if (room) {
+        await expelTemporaryMember(user.id, room.groupId);
+      }
       return { ok: true as const };
     },
   }),
@@ -4153,7 +5154,13 @@ export const Actions = {
     response: participantsResponse,
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
-      await requireVoiceAccess(user.id, args.roomId);
+      // Leitura fantasma do admin do app (1.0.9): ver a voz sem estar
+      // nela. Entrar na voz continua exigindo ser membro (voiceJoin).
+      if (args.roomId.startsWith("call-")) {
+        await requireVoiceAccess(user.id, args.roomId);
+      } else {
+        await requireRoomMemberOrGhost(user.id, args.roomId);
+      }
       // 1.0.7.1: present diz se quem chamou tem presença fresca nesta
       // sala (espectador não tem — e está tudo bem, ele só lista).
       const mine = await db
@@ -4887,12 +5894,14 @@ export const Actions = {
       if (parsed.kind === "error") throw new Error(parsed.message);
       const presence = parsed.kind === "set" ? parsed.presence : null;
       setPresence(user.id, presence);
-      // Gateway (Fase 4): PRESENCE_UPDATE para cada grupo do usuário.
+      // Gateway (Fase 4): PRESENCE_UPDATE para cada grupo do usuário —
+      // exceto os grupos em que o admin do app é invisível (1.0.9).
       const memberships = await db
         .select({ groupId: schema.members.groupId })
         .from(schema.members)
         .where(eq(schema.members.userId, user.id));
       for (const m of memberships) {
+        if (await isInvisibleAdminInGroup(user.id, m.groupId)) continue;
         broadcastPresence(m.groupId, user.id, presence);
       }
       return { presence };
@@ -5042,12 +6051,12 @@ export const Actions = {
   }),
 
   updateGroup: defineAction({
-    description: "Edits a group's name (2–60 chars) and/or icon. Admin only.",
+    description: "Edits a group's name (2–60 chars) and/or icon (emoji or image — GIF included). Admin only.",
     request: z.object({
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
       name: z.string().trim().min(2).max(60).optional(),
-      icon: z.string().min(1).max(8).optional(),
+      icon: z.string().min(1).max(450000).optional(),
     }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
@@ -5055,7 +6064,11 @@ export const Actions = {
       await requireGroupAdmin(me.id, args.groupId, "editar o grupo");
       const patch: { name?: string; icon?: string } = {};
       if (args.name !== undefined) patch.name = args.name;
-      if (args.icon !== undefined) patch.icon = args.icon;
+      if (args.icon !== undefined) {
+        const iconErr = validateGroupIcon(args.icon);
+        if (iconErr) throw new Error(iconErr);
+        patch.icon = args.icon;
+      }
       if (Object.keys(patch).length > 0) {
         await db.update(schema.groups).set(patch).where(eq(schema.groups.id, args.groupId));
       }
@@ -5064,7 +6077,7 @@ export const Actions = {
   }),
 
   leaveGroup: defineAction({
-    description: "Leaves a group: removes my member row, tags, per-server profile, read state and settings in that group. The only admin cannot leave (transfer the Admin role or delete the group instead). When the last member leaves, the whole group is deleted.",
+    description: "Leaves a group: removes my member row, roles, per-server profile, read state and settings in that group. The only admin cannot leave (transfer the Admin role or delete the group instead). When the last member leaves, the whole group is deleted.",
     request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
@@ -5072,16 +6085,16 @@ export const Actions = {
       const member = await requireGroupMember(me.id, args.groupId);
       // Único admin não sai: alguém precisa ficar com o grupo.
       if (await isGroupAdmin(me.id, args.groupId)) {
-        const adminTags = await db
+        const adminRoles = await db
           .select()
-          .from(schema.tags)
-          .where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.name, "Admin")));
-        const adminTagIds = adminTags.map((t) => t.id);
-        if (adminTagIds.length > 0) {
+          .from(schema.roles)
+          .where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.name, "Admin")));
+        const adminRoleIds = adminRoles.map((t) => t.id);
+        if (adminRoleIds.length > 0) {
           const holders = await db
             .select()
-            .from(schema.memberTags)
-            .where(and(eq(schema.memberTags.groupId, args.groupId), inArray(schema.memberTags.tagId, adminTagIds)));
+            .from(schema.memberRoles)
+            .where(and(eq(schema.memberRoles.groupId, args.groupId), inArray(schema.memberRoles.roleId, adminRoleIds)));
           const holderIds = new Set(holders.map((h) => h.memberId));
           if (holderIds.size === 1 && holderIds.has(member.id)) {
             throw new Error(
@@ -5091,8 +6104,8 @@ export const Actions = {
         }
       }
       await db
-        .delete(schema.memberTags)
-        .where(and(eq(schema.memberTags.groupId, args.groupId), eq(schema.memberTags.memberId, member.id)));
+        .delete(schema.memberRoles)
+        .where(and(eq(schema.memberRoles.groupId, args.groupId), eq(schema.memberRoles.memberId, member.id)));
       await db.delete(schema.members).where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, member.id)));
       await db
         .delete(schema.memberProfiles)
@@ -5137,7 +6150,7 @@ export const Actions = {
   }),
 
   transferAdmin: defineAction({
-    description: "Transfers the Admin role to another member: removes my Admin tag and gives it to the target. Admin only; the target must be a member. Creates the Admin tag when the group has none.",
+    description: "Transfers the Admin role to another member: removes my Admin role and gives it to the target. Admin only; the target must be a member. Creates the Admin role when the group has none.",
     request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1), targetUserId: z.string().min(1) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
@@ -5145,36 +6158,39 @@ export const Actions = {
       const myMember = await requireGroupAdmin(me.id, args.groupId, "transferir o cargo de Admin");
       if (args.targetUserId === me.id) throw new Error("Você já é o admin deste grupo.");
       const targetMember = await requireMemberOfGroup(args.targetUserId, args.groupId);
-      let adminTag = (
+      let adminRole = (
         await db
           .select()
-          .from(schema.tags)
-          .where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.name, "Admin")))
+          .from(schema.roles)
+          .where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.name, "Admin")))
       )[0];
-      if (!adminTag) {
-        const tagId = `tag-admin-${Date.now()}`;
-        await db.insert(schema.tags).values({ id: tagId, groupId: args.groupId, name: "Admin", color: "rose" });
-        adminTag = { id: tagId, groupId: args.groupId, name: "Admin", color: "rose" };
+      if (!adminRole) {
+        const roleId = await insertRoleRow(args.groupId, "Admin", TAG_COLOR_TO_HEX.rose!, {
+          id: `tag-admin-${Date.now()}`,
+          hoist: true,
+          permissions: Object.fromEntries(ROLE_PERMISSIONS.map((p) => [p, true])),
+        });
+        adminRole = { id: roleId, groupId: args.groupId, name: "Admin", color: TAG_COLOR_TO_HEX.rose!, position: 0, hoist: 1, permissions: ALL_PERMISSIONS_JSON };
       }
       await db
-        .delete(schema.memberTags)
+        .delete(schema.memberRoles)
         .where(
           and(
-            eq(schema.memberTags.groupId, args.groupId),
-            eq(schema.memberTags.memberId, myMember.id),
-            eq(schema.memberTags.tagId, adminTag.id),
+            eq(schema.memberRoles.groupId, args.groupId),
+            eq(schema.memberRoles.memberId, myMember.id),
+            eq(schema.memberRoles.roleId, adminRole.id),
           ),
         );
       await db
-        .insert(schema.memberTags)
-        .values({ groupId: args.groupId, memberId: targetMember.id, tagId: adminTag.id })
+        .insert(schema.memberRoles)
+        .values({ groupId: args.groupId, memberId: targetMember.id, roleId: adminRole.id })
         .onConflictDoNothing();
       return { state: await loadState(ctx, me.id) };
     },
   }),
 
   createCategory: defineAction({
-    description: "Creates a room category in a group. Admin or tag-edit permission.",
+    description: "Creates a room category in a group. Admin or the manageChannels role permission.",
     request: z.object({
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
@@ -5183,7 +6199,7 @@ export const Actions = {
     response: z.object({ categoryId: z.string(), state: stateResponse }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
-      await requireTagEditor(me.id, args.groupId);
+      await requirePermission(me.id, args.groupId, "manageChannels", "criar categorias");
       const existing = await db.select().from(schema.roomCategories).where(eq(schema.roomCategories.groupId, args.groupId));
       const categoryId = `cat-${Date.now()}-${randomHex(4)}`;
       await db.insert(schema.roomCategories).values({
@@ -5198,7 +6214,7 @@ export const Actions = {
   }),
 
   renameCategory: defineAction({
-    description: "Renames a room category. Admin or tag-edit permission.",
+    description: "Renames a room category. Admin or the manageChannels role permission.",
     request: z.object({
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
@@ -5208,7 +6224,7 @@ export const Actions = {
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
-      await requireTagEditor(me.id, args.groupId);
+      await requirePermission(me.id, args.groupId, "manageChannels", "renomear categorias");
       const category = (
         await db
           .select()
@@ -5222,12 +6238,12 @@ export const Actions = {
   }),
 
   deleteCategory: defineAction({
-    description: "Deletes a room category; its rooms become uncategorized. Admin or tag-edit permission.",
+    description: "Deletes a room category; its rooms become uncategorized. Admin or the manageChannels role permission.",
     request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1), categoryId: z.string().min(1) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
-      await requireTagEditor(me.id, args.groupId);
+      await requirePermission(me.id, args.groupId, "manageChannels", "apagar categorias");
       const category = (
         await db
           .select()
@@ -5245,7 +6261,7 @@ export const Actions = {
   }),
 
   setRoomCategory: defineAction({
-    description: "Moves a room into a category (or back to uncategorized with null). Admin or tag-edit permission; the category must belong to the group.",
+    description: "Moves a room into a category (or back to uncategorized with null). Admin or the manageChannels role permission; the category must belong to the group.",
     request: z.object({
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
@@ -5255,7 +6271,7 @@ export const Actions = {
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
-      await requireTagEditor(me.id, args.groupId);
+      await requirePermission(me.id, args.groupId, "manageChannels", "mover salas para categorias");
       const room = (
         await db
           .select()
@@ -5945,7 +6961,7 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
       const me = await requireUser(ctx, args.token);
-      await requireTagEditor(me.id, args.groupId);
+      await requirePermission(me.id, args.groupId, "moveMembers", "mover ou desconectar membros da voz");
       const roomIds = (
         await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId))
       ).map((r) => r.id);
@@ -5993,6 +7009,10 @@ export const Actions = {
           lastSeen: Date.now(),
           userId: current.userId,
         });
+      } else {
+        // Desconectado pelo admin (1.0.9): membro temporário sem cargo é
+        // expulso do grupo, igual ao voiceLeave.
+        await expelTemporaryMember(args.targetUserId, args.groupId);
       }
       return { ok: true as const };
     },

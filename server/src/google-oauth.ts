@@ -272,6 +272,10 @@ export async function exchangeCodeForSession(
       // Powers liberados para os 100 primeiros (mesma regra do cadastro
       // por senha): conta nº all.length + 1.
       powersFree: all.length < 100 ? 1 : 0,
+      // Banner/"sobre mim" por usuário (migração 0022): conta nova
+      // começa sem banner e sem texto.
+      bannerUrl: null,
+      about: null,
     };
     await db.insert(schema.users).values(user);
   }

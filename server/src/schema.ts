@@ -25,6 +25,14 @@ export const users = sqliteTable("users", {
   // 100 primeiras criadas e tem todos os 171 powers liberados de graça
   // (migração 0016). A ordem é a de criação da conta, não a do login.
   powersFree: integer("powers_free").notNull().default(0),
+  // Banner do perfil e "sobre mim" POR USUÁRIO (1.0.9 — migração 0022):
+  // até a 0021 viviam na linha global `profile` (quem equipava por
+  // último vencia para todo mundo); agora cada conta tem os seus.
+  // banner_url aceita data URL, link http(s) ou "banner:<id>" do
+  // catálogo da loja (a posse é checada em owned_banners). about é
+  // texto livre (máx. 200 chars, validado na action).
+  bannerUrl: text("banner_url"),
+  about: text("about"),
 });
 
 export const sessions = sqliteTable("sessions", {
@@ -44,6 +52,16 @@ export const profile = sqliteTable("profile", {
   statusText: text("status_text"),
   pawnFx: text("pawn_fx"),
   avatarUrl: text("avatar_url"),
+  // Banner do perfil (1.0.9 — migração 0021): data URL de imagem (GIF
+  // incluso), link http(s) ou "banner:<id>" do catálogo da loja. O
+  // catálogo em si é trabalho do cliente; aqui só o campo + a action
+  // setProfileBanner. "Sobre mim" do cartão de perfil (texto livre).
+  // LEGADO desde a migração 0022: banner/about por usuário vivem em
+  // `users.banner_url` / `users.about`; estas colunas globais ficam
+  // intactas sem uso (leitura/rollback) — o servidor não escreve mais
+  // nelas.
+  bannerUrl: text("banner_url"),
+  about: text("about"),
 });
 
 export const groups = sqliteTable("groups", {
@@ -55,6 +73,11 @@ export const groups = sqliteTable("groups", {
   isSupreme: integer("is_supreme").notNull().default(0),
   sort: integer("sort").notNull().default(0),
   createdAt: integer("created_at").notNull().default(0),
+  // Conta que criou o grupo (1.0.9 — migração 0021, com backfill a
+  // partir da linha do fundador). Decide o "admin invisível": o admin
+  // do app (FINFO_ADMIN_USER_ID) é invisível nos grupos que NÃO criou
+  // e aparece normalmente nos que criou.
+  createdBy: text("created_by"),
 });
 
 export const tags = sqliteTable("tags", {
@@ -63,6 +86,68 @@ export const tags = sqliteTable("tags", {
   name: text("name").notNull(),
   color: text("color").notNull().default("sky"),
 });
+
+// ---------------------------------------------------------------------------
+// Cargos (1.0.9 — migração 0021): as Tags viram Cargos, igual ao Discord.
+//
+// - `roles`: um cargo por grupo — cor em hex livre, position (ordem /
+//   hierarquia: MENOR = mais alto), hoist (separar por cargo na lista de
+//   membros) e permissions (JSON: createInvite, manageRoles,
+//   manageChannels, kick, moveMembers, manageGroup, editTags).
+// - `member_roles`: cargos de cada membro (substitui member_tags).
+// - A migração 0021 copia tags -> roles com o MESMO id (a cor vira hex,
+//   a posição segue a ordem de criação e o Admin ganha todas as
+//   permissões) e member_tags -> member_roles. As tabelas tags /
+//   member_tags ficam congeladas como legado (leitura/rollback) — o
+//   servidor não escreve mais nelas.
+// ---------------------------------------------------------------------------
+
+export const roles = sqliteTable("roles", {
+  id: text("id").primaryKey(),
+  groupId: text("group_id").notNull(),
+  name: text("name").notNull(),
+  color: text("color").notNull().default("#0ea5e9"),
+  position: integer("position").notNull().default(0),
+  hoist: integer("hoist").notNull().default(0),
+  permissions: text("permissions").notNull().default("{}"),
+});
+
+export const memberRoles = sqliteTable(
+  "member_roles",
+  {
+    groupId: text("group_id").notNull(),
+    memberId: text("member_id").notNull(),
+    roleId: text("role_id").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.groupId, t.memberId, t.roleId] })],
+);
+
+// Convites do grupo (regras do Discord, 1.0.9 — migração 0021): um grupo
+// pode ter VÁRIOS convites ativos, cada um com código aleatório único,
+// expiração (expires_at NULL = nunca), limite de usos (max_uses NULL =
+// sem limite), contador de usos e membro temporário (temporary = 1: quem
+// entra por ele e não ganha cargo é expulso ao desconectar da voz).
+// can_create_by registra como o convite foi autorizado ("admin" quando o
+// criador é o admin do grupo, "role" quando foi pela permissão
+// createInvite de um cargo). O código legado (groups.invite_code)
+// continua funcionando até ser regenerado; a migração 0021 o importa
+// como a primeira linha desta tabela.
+export const groupInvites = sqliteTable(
+  "group_invites",
+  {
+    id: text("id").primaryKey(),
+    groupId: text("group_id").notNull(),
+    code: text("code").notNull(),
+    createdBy: text("created_by"),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at"),
+    maxUses: integer("max_uses"),
+    uses: integer("uses").notNull().default(0),
+    temporary: integer("temporary").notNull().default(0),
+    canCreateBy: text("can_create_by").notNull().default("admin"),
+  },
+  (t) => [uniqueIndex("group_invites_code_unique").on(t.code)],
+);
 
 export const members = sqliteTable(
   "members",
@@ -83,6 +168,10 @@ export const members = sqliteTable(
     // migração reivindica a linha para si. Uma conta tem no máximo uma
     // linha por grupo (índice único em 0011).
     userId: text("user_id"),
+    // Membro temporário (1.0.9 — migração 0021): entrou por um convite
+    // temporário. Sem nenhum cargo, é expulso ao desconectar da voz
+    // (voiceLeave / faxina periódica); com cargo, vira permanente.
+    temporary: integer("temporary").notNull().default(0),
   },
   (t) => [primaryKey({ columns: [t.groupId, t.id] })],
 );
@@ -142,6 +231,21 @@ export const messages = sqliteTable("messages", {
 export const ownedMagics = sqliteTable("owned_magics", {
   magicId: text("magic_id").primaryKey(),
 });
+
+// Posse de banners animados da loja, POR USUÁRIO (1.0.9 — migração
+// 0022): uma linha por (conta, banner do catálogo). O preço é fixo
+// (5.000 Coins, ver BANNER_PRICE em actions.ts); o débito usa o saldo
+// global de `profile.coins` (limitação pré-existente do app — o saldo
+// de Coins é uma linha global, não por conta), mas a POSSE é por conta.
+export const ownedBanners = sqliteTable(
+  "owned_banners",
+  {
+    userId: text("user_id").notNull(),
+    bannerId: text("banner_id").notNull(),
+    boughtAt: integer("bought_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.bannerId] })],
+);
 
 export const pvMessages = sqliteTable("pv_messages", {
   id: integer("id").primaryKey({ autoIncrement: true }),
