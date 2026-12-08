@@ -45,6 +45,11 @@ import chaosSaidaUrl from "./sounds/chaos-saida.wav";
 import sinoUrl from "./sounds/sino.wav";
 import popUrl from "./sounds/pop.wav";
 import { DEFAULT_AVATARS, defaultAvatarLabel, resolveAvatarUrl } from "./avatars";
+import { nickCss, parseNickCode, resolveXatColor } from "./nick-style";
+// Temas de nome na lista de membros / cartão de perfil (1.0.9) e banner
+// animado de perfil (Loja de Banners, em banner-shop.tsx).
+import { MemberName, highestRoleOf, memberRoleColorHex, roleColorHex } from "./name-themes";
+import { BannerShop, bannerIdFromValue, ProfileBanner } from "./banner-shop";
 
 // Sons de entrada/saída da voz que o usuário pode escolher em
 // Configurações do sistema → Voz e Vídeo. "none" = sem som.
@@ -567,180 +572,6 @@ function PowerText({ text, usedPowers, powers, memberNames, selfBaseName }: { te
       })}
     </>
   );
-}
-
-// ---------------------------------------------------------------------------
-// Nick estilo xat: o nome de exibição carrega a combinação —
-// "Nick (glow#0#grad#...#r90#o1) (hat#Ekr)". parseNickCode transforma o
-// código salvo no perfil em estilo CSS de verdade (brilho, cor sólida,
-// gradiente, onda Namewave) + chapéu/peão para o avatar.
-// ---------------------------------------------------------------------------
-type NickStyle = {
-  glow: string | null;
-  textColor: string | null;
-  grad: string[] | null;
-  gradAngle: number;
-  wave: string;
-  waveSpeed: string;
-  flag: string | null;
-  jewel: string[] | null;
-  hatBase: string | null;
-  hatColor: string | null;
-  hatPawn: string | null;
-  everyPrefix: string | null;
-};
-
-// Cores das bandeiras mais usadas no Nameflag (textura do nome). Países sem
-// entrada usam listras genéricas; o código de 2 letras segue a wiki do xat.
-const FLAG_COLORS: Record<string, string[]> = {
-  br: ["#009739", "#fedf00", "#012169"],
-  gb: ["#012169", "#ffffff", "#c8102e"],
-  au: ["#012169", "#ffffff", "#e4002b"],
-  so: ["#4189dd", "#ffffff"],
-  us: ["#b22234", "#ffffff", "#3c3b6e"],
-  lc: ["#0072c6", "#fcd116", "#000000", "#ffffff"],
-  pt: ["#046a38", "#da291c", "#ffe900"],
-  es: ["#aa151b", "#f1bf00", "#aa151b"],
-  fr: ["#0055a4", "#ffffff", "#ef4135"],
-  de: ["#000000", "#dd0000", "#ffcc00"],
-  it: ["#009246", "#ffffff", "#ce2b37"],
-  ar: ["#74acdf", "#ffffff", "#f6b40e"],
-  mx: ["#006847", "#ffffff", "#ce1126"],
-  nfl: ["#013369", "#d50a0a", "#ffffff"],
-  x: ["#111111", "#f43f5e", "#111111"],
-};
-
-function resolveXatColor(token: string): string | null {
-  const t = token.trim().toLowerCase();
-  if (!t || t === "0") return null;
-  if (/^[0-9a-f]{6}$/.test(t)) return `#${t}`;
-  if (/^[0-9a-f]{3}$/.test(t)) return `#${t.split("").map((c) => c + c).join("")}`;
-  // Letter mixes: r/g/b averaged, w = white, each + lightens, each - darkens.
-  let r = 0, g = 0, b = 0, n = 0, plus = 0, minus = 0, has = false;
-  for (const ch of t) {
-    if (ch === "r") { r += 255; n += 1; has = true; }
-    else if (ch === "g") { g += 255; n += 1; has = true; }
-    else if (ch === "b") { b += 255; n += 1; has = true; }
-    else if (ch === "w") { r += 255; g += 255; b += 255; n += 1; has = true; }
-    else if (ch === "+") plus += 1;
-    else if (ch === "-") minus += 1;
-  }
-  if (!has) return null;
-  const avg = (v: number) => Math.round(v / n);
-  let cr = avg(r), cg = avg(g), cb = avg(b);
-  for (let i = 0; i < plus; i += 1) { cr += Math.round((255 - cr) / 3); cg += Math.round((255 - cg) / 3); cb += Math.round((255 - cb) / 3); }
-  for (let i = 0; i < minus; i += 1) { cr = Math.round(cr * 0.7); cg = Math.round(cg * 0.7); cb = Math.round(cb * 0.7); }
-  return `rgb(${cr}, ${cg}, ${cb})`;
-}
-
-function parseNickCode(code: string | null | undefined): NickStyle {
-  const out: NickStyle = { glow: null, textColor: null, grad: null, gradAngle: 90, wave: "", waveSpeed: "", flag: null, jewel: null, hatBase: null, hatColor: null, hatPawn: null, everyPrefix: null };
-  if (!code) return out;
-  for (const match of code.matchAll(/\((glow|hat)(#[^()]*)?\)/gi)) {
-    const base = (match[1] ?? "").toLowerCase();
-    const parts = `${base}${match[2] ?? ""}`.split("#").map((s) => s.trim());
-    if (base === "glow") {
-      out.glow = resolveXatColor(parts[1] ?? "");
-      const second = (parts[2] ?? "").toLowerCase();
-      if (second === "flag") {
-        // (glow#GLOW#flag#xx#efeitos) ou (glow#GLOW#flag#jewel#COR)
-        const third = (parts[3] ?? "").toLowerCase();
-        if (third === "jewel") {
-          const colors: string[] = [];
-          for (const seg of parts.slice(4)) {
-            const c = resolveXatColor(seg);
-            if (c) colors.push(c);
-          }
-          out.jewel = colors.length > 0 ? colors : ["#ffffff"];
-          out.flag = "x";
-        } else {
-          out.flag = third || "br";
-        }
-      } else if (second === "jewel") {
-        // Ruby/Jewel: (glow#GLOW#jewel#COR1#COR2#efeitos)
-        const colors: string[] = [];
-        for (const seg of parts.slice(3)) {
-          const s = seg.trim().toLowerCase();
-          if (/^[refducg][0-9]*$/.test(s) && !/^[0-9a-f]{3,6}$/.test(s)) continue; // efeitos, não cores
-          const c = resolveXatColor(s);
-          if (c) colors.push(c);
-        }
-        out.jewel = colors.length > 0 ? colors : ["#e11d48"];
-      } else if (second === "grad") {
-        const colors: string[] = [];
-        for (const seg of parts.slice(3)) {
-          const s = seg.trim().toLowerCase();
-          const rot = /^r(-?\d+)$/.exec(s);
-          if (rot) { out.gradAngle = Number(rot[1]); continue; }
-          if (/^o[0-3]$/.test(s)) { out.wave = s; continue; }
-          if (/^f[134]$/.test(s)) { out.waveSpeed = s; continue; }
-          if (/^s\d+$/.test(s)) continue;
-          const c = resolveXatColor(s);
-          if (c) colors.push(c);
-        }
-        if (colors.length > 0) out.grad = colors;
-      } else if (second) {
-        out.textColor = resolveXatColor(second);
-      }
-    } else if (base === "hat") {
-      const segs = parts.slice(1);
-      const first = segs[0] ?? "";
-      if (first.length === 3 && /^e/i.test(first)) {
-        out.everyPrefix = first;
-        out.hatBase = first.slice(2) || "h";
-      } else if (first.toLowerCase() === "e") {
-        out.hatBase = "e";
-      } else {
-        out.hatBase = first || "h";
-      }
-      for (const seg of segs.slice(1)) {
-        const s = seg.trim();
-        if (/^[0-9a-f]{6}$/i.test(s)) out.hatColor = `#${s.toLowerCase()}`;
-        else if (s) out.hatPawn = s.toLowerCase();
-      }
-    }
-  }
-  return out;
-}
-
-function nickCss(style: NickStyle): { style: CSSProperties; className: string } {
-  const css: CSSProperties = {};
-  let className = "";
-  if (style.jewel && style.jewel.length > 0) {
-    // Gema facetada: gradiente cônico repetido nas cores da gema, girando.
-    const cols = style.jewel;
-    const facets = [...cols, ...cols.map((c) => c), "#ffffff", ...cols].join(", ");
-    css.backgroundImage = `conic-gradient(from 20deg, ${facets})`;
-    className = "nick-jewel";
-    if (style.glow) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
-    return { style: css, className };
-  }
-  if (style.flag) {
-    const cols = FLAG_COLORS[style.flag.toLowerCase()] ?? ["#38bdf8", "#ffffff", "#f43f5e"];
-    css.backgroundImage = `linear-gradient(100deg, ${[...cols, cols[0] ?? "#fff"].join(", ")})`;
-    className = "nick-flag";
-    if (style.glow) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
-    return { style: css, className };
-  }
-  if (style.grad && style.grad.length > 0) {
-    const colors = style.grad.length === 1 ? [style.grad[0] ?? "#fff", style.grad[0] ?? "#fff"] : style.grad;
-    // Com Namewave, o xat corta o ângulo do gradiente para −45°…+45°.
-    const angle = style.wave && style.wave !== "o0" ? Math.max(-45, Math.min(45, style.gradAngle)) : style.gradAngle;
-    css.backgroundImage = `linear-gradient(${angle}deg, ${colors.join(", ")})`;
-    css.WebkitBackgroundClip = "text";
-    css.backgroundClip = "text";
-    css.color = "transparent";
-    if (style.wave && style.wave !== "o0") {
-      className = "nick-wave";
-      css.backgroundSize = "220% 100%";
-      css.animationDuration = style.waveSpeed === "f1" ? "1s" : style.waveSpeed === "f3" ? "2s" : "4s";
-    }
-    if (style.glow) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
-  } else {
-    if (style.textColor) css.color = style.textColor;
-    if (style.glow) css.textShadow = `0 0 6px ${style.glow}, 0 0 14px ${style.glow}, 0 0 22px ${style.glow}`;
-  }
-  return { style: css, className };
 }
 
 const HAT_EMOJI: Record<string, string> = {
@@ -4610,7 +4441,7 @@ function DeveloperPortal({
                 <option value="">Escolha um grupo…</option>
                 {groups.map((g) => (
                   <option key={g.id} value={g.id}>
-                    {g.icon} {g.name}
+                    {isImageIcon(g.icon) ? "🖼️" : g.icon} {g.name}
                   </option>
                 ))}
               </select>
@@ -4636,7 +4467,7 @@ function DeveloperPortal({
               {(botGroupsQuery.data?.groups ?? []).map((g) => (
                 <div key={g.id} className="flex items-center gap-2 text-sm">
                   <span>
-                    {g.icon} {g.name}
+                    {isImageIcon(g.icon) ? "🖼️" : g.icon} {g.name}
                   </span>
                   <button
                     type="button"
@@ -5091,6 +4922,14 @@ export function App() {
   });
   useEffect(() => { try { localStorage.setItem("finfo_screen_volume", String(screenVolume)); } catch { /* ignore */ } }, [screenVolume]);
   useEffect(() => { try { localStorage.setItem("finfo_screen_muted", screenMuted ? "1" : "0"); } catch { /* ignore */ } }, [screenMuted]);
+  // Efeitos de Powers nos nomes (Clean 1.0.9): preferência pessoal, salva
+  // neste navegador — desligado, os nomes no chat ficam limpos (sem
+  // Nameglow/gradiente); os powers continuam seus, só não aparecem.
+  // O seletor de cor livre do nome já existe no Estúdio de Nick.
+  const [showEffects, setShowEffects] = useState(() => {
+    try { return localStorage.getItem("finfo_show_effects") !== "0"; } catch { return true; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_show_effects", showEffects ? "1" : "0"); } catch { /* ignore */ } }, [showEffects]);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const pipBoxRef = useRef<HTMLDivElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -5162,6 +5001,8 @@ export function App() {
   // Campos dos modais dos menus (1.0.6): inicializados ao abrir o modal.
   const [serverSettingsName, setServerSettingsName] = useState("");
   const [serverSettingsIcon, setServerSettingsIcon] = useState("🛡️");
+  const [serverSettingsIconUrl, setServerSettingsIconUrl] = useState("");
+  const [serverSettingsIconError, setServerSettingsIconError] = useState("");
   const [transferTargetId, setTransferTargetId] = useState("");
   const [serverProfileNick, setServerProfileNick] = useState("");
   const [serverProfileAvatar, setServerProfileAvatar] = useState("");
@@ -6282,6 +6123,68 @@ export function App() {
     onError: onErr,
   });
 
+  // Banners animados (1.0.9). O servidor manda o banner equipado em
+  // profile.bannerUrl (URL direta, "banner:<id>" do catálogo, ou null sem
+  // banner) e equipa via setProfileBanner — é a fonte da verdade. A
+  // POSSE também vem do servidor (profile.ownedBanners, tabela
+  // owned_banners); o localStorage abaixo só cobre o carregamento
+  // inicial, quando o estado ainda não chegou. Os banners NÃO entram no
+  // grant dos 100 primeiros (só powers).
+  const [localOwnedBanners, setLocalOwnedBanners] = useState<string[]>(() => readStoredIdList("finfo_owned_banners"));
+  const [localEquippedBannerId, setLocalEquippedBannerId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem("finfo_equipped_banner");
+    } catch {
+      return null;
+    }
+  });
+  // Fonte da verdade: o servidor. Sem estado (ou sem a lista), cai para
+  // o localStorage — que o servidor também alimenta a cada compra.
+  const ownedBanners = profile ? (profile.ownedBanners ?? localOwnedBanners) : localOwnedBanners;
+  // Valor bruto do banner equipado (URL, "banner:<id>" ou null) e o id
+  // puro do catálogo, para o estado "Equipado" dos cartões da loja.
+  const equippedBannerRaw = profile ? profile.bannerUrl : localEquippedBannerId;
+  const equippedBannerId = bannerIdFromValue(equippedBannerRaw);
+
+  // Compra (1.0.9): action real do servidor (buyBanner — 5.000 Coins,
+  // posse por usuário em owned_banners). Enquanto COINS_PAUSED, o botão
+  // nem dispara; o erro, se houver, aparece no toast padrão (onErr).
+  // api.buyBanner é tipado pelo proxy genérico (api.ts) a partir da
+  // action do servidor — sem cast.
+  const buyBannerMut = useMutation({
+    mutationFn: (bannerId: string) => api.buyBanner({ bannerId, token: sessionToken ?? undefined }),
+    onSuccess: (res, bannerId) => {
+      applyState(res.state);
+      setLocalOwnedBanners((prev) => {
+        const next = prev.includes(bannerId) ? prev : [...prev, bannerId];
+        writeStoredIdList("finfo_owned_banners", next);
+        return next;
+      });
+      equipBannerMut.mutate(bannerId);
+      notify("🖼️ Banner comprado e equipado! Ele já aparece no topo do seu perfil.");
+    },
+    onError: onErr,
+  });
+
+  // Equipar usa a action REAL do servidor (setProfileBanner): grava
+  // "banner:<id>" em users.bannerUrl. O servidor verifica a posse — só
+  // equipa banner do catálogo que a conta possui (owned_banners); URL
+  // direta / data URL continua livre.
+  const equipBannerMut = useMutation({
+    mutationFn: (bannerId: string) => api.setProfileBanner({ bannerUrl: `banner:${bannerId}`, token: sessionToken ?? undefined }),
+    onSuccess: (res, bannerId) => {
+      applyState(res.state);
+      setLocalEquippedBannerId(`banner:${bannerId}`);
+      try {
+        localStorage.setItem("finfo_equipped_banner", `banner:${bannerId}`);
+      } catch {
+        /* ignore */
+      }
+      notify("🖼️ Banner equipado! Ele já aparece no topo do seu perfil.");
+    },
+    onError: onErr,
+  });
+
   const updateNickMut = useMutation({
     mutationFn: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => api.updateNickStyle({ ...args, token: sessionToken ?? undefined }),
     onSuccess: (res) => {
@@ -6297,6 +6200,16 @@ export function App() {
     onSuccess: (res) => {
       applyState(res.state);
       notify("🖼️ Avatar salvo! Sua foto já aparece no chat, na lista de membros e no perfil.");
+    },
+    onError: onErr,
+  });
+
+  // "Sobre mim" do perfil (máx. 200 caracteres), salvo por usuário.
+  const setAboutMut = useMutation({
+    mutationFn: (about: string) => api.setProfileAbout({ about, token: sessionToken ?? undefined }),
+    onSuccess: (res) => {
+      applyState(res.state);
+      notify("✏️ \"Sobre mim\" salvo! Ele já aparece no seu perfil.");
     },
     onError: onErr,
   });
@@ -6515,7 +6428,7 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: null, canEditTags: false, powersFree: false, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: null, canEditTags: false, powersFree: false, bannerUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName };
     },
     [group],
   );
@@ -6573,7 +6486,32 @@ export function App() {
     setServerSettingsGroup(g);
     setServerSettingsName(g.name);
     setServerSettingsIcon(g.icon);
+    setServerSettingsIconUrl(isImageIcon(g.icon) ? g.icon : "");
+    setServerSettingsIconError("");
     setTransferTargetId("");
+  }, []);
+  // Ícone do grupo com GIF (1.0.9): foto/GIF enviado vira data URL (GIF
+  // vai inteiro, sem downscale, para não perder a animação); outras
+  // imagens passam pelo downscale, igual ao avatar.
+  const handleGroupIconFile = useCallback(async (file: File | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setServerSettingsIconError("Escolha um arquivo de imagem (foto ou GIF).");
+      return;
+    }
+    if (file.size > 350 * 1024) {
+      setServerSettingsIconError("Imagem muito grande: use uma foto ou GIF de até 350 KB.");
+      return;
+    }
+    try {
+      const data = file.type === "image/gif" ? await readFileAsDataURL(file) : await downscalePhoto(file);
+      if (!data) throw new Error("read");
+      setServerSettingsIcon(data);
+      setServerSettingsIconUrl(data);
+      setServerSettingsIconError("");
+    } catch {
+      setServerSettingsIconError("Não consegui ler essa imagem.");
+    }
   }, []);
   const openServerProfile = useCallback(
     (g: Group) => {
@@ -6885,7 +6823,7 @@ export function App() {
               </>
             ) : (
               <div className="mt-5 bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6 space-y-3 shadow-2xl">
-                <div className="text-5xl" aria-hidden="true">{invited.icon}</div>
+                <div className="text-5xl flex justify-center" aria-hidden="true"><GroupIcon icon={invited.icon} className="text-5xl" imgClassName="w-20 h-20 rounded-2xl object-cover" /></div>
                 <h2 className="text-xl font-bold">{invited.name}</h2>
                 <p className="text-sm text-[var(--dim)]">
                   Você foi convidado para entrar no grupo <strong className="text-[var(--text)]">{invited.name}</strong>.
@@ -6893,6 +6831,11 @@ export function App() {
                 <p className="text-xs text-[var(--dim)]">
                   {invited.memberCount} {invited.memberCount === 1 ? "membro" : "membros"}
                 </p>
+                <p className="text-xs font-semibold uppercase tracking-wider text-[var(--dim)] pt-1">Como você quer entrar?</p>
+                <a href={`finfo://invite/${pendingInvite}`} className={`${btnPrimary} w-full block text-center`}>
+                  📲 Abrir no aplicativo FinFo
+                </a>
+                <p className="text-[11px] text-[var(--dim)]">Abre o app instalado no seu computador. Se nada abrir, faça login no navegador abaixo.</p>
                 <button type="button" onClick={() => setInviteLoginRequested(true)} className={`${btnPrimary} w-full`}>
                   Fazer login para entrar
                 </button>
@@ -6986,7 +6929,7 @@ export function App() {
             </>
           ) : (
             <div className="mt-5 bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6 space-y-3 shadow-2xl">
-              <div className="text-5xl" aria-hidden="true">{invited.icon}</div>
+              <div className="text-5xl flex justify-center" aria-hidden="true"><GroupIcon icon={invited.icon} className="text-5xl" imgClassName="w-20 h-20 rounded-2xl object-cover" /></div>
               <h2 className="text-xl font-bold">{invited.name}</h2>
               <p className="text-sm text-[var(--dim)]">
                 Você foi convidado para entrar no grupo <strong className="text-[var(--text)]">{invited.name}</strong>.
@@ -6994,13 +6937,18 @@ export function App() {
               <p className="text-xs text-[var(--dim)]">
                 {invited.memberCount} {invited.memberCount === 1 ? "membro" : "membros"}
               </p>
+              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--dim)] pt-1">Como você quer entrar?</p>
+              <a href={`finfo://invite/${pendingInvite}`} className={`${btnPrimary} w-full block text-center`}>
+                📲 Abrir no aplicativo FinFo
+              </a>
+              <p className="text-[11px] text-[var(--dim)]">Abre o app instalado no seu computador. Se nada abrir, continue no navegador abaixo.</p>
               {alreadyMember ? (
                 <button type="button" onClick={openPendingInviteGroup} className={`${btnPrimary} w-full`}>
                   Abrir grupo
                 </button>
               ) : (
                 <button type="button" onClick={acceptPendingInvite} disabled={joinInviteMut.isPending} className={`${btnPrimary} w-full disabled:opacity-50`}>
-                  {joinInviteMut.isPending ? "Entrando…" : "Entrar no grupo"}
+                  {joinInviteMut.isPending ? "Entrando…" : "Continuar no navegador"}
                 </button>
               )}
               <button type="button" onClick={clearPendingInvite} className="w-full text-xs text-[var(--dim)] hover:text-white transition py-1">
@@ -7107,32 +7055,87 @@ export function App() {
   const byName = (a: (typeof group.members)[number], b: (typeof group.members)[number]) => a.name.localeCompare(b.name);
   const onlineMembers = [...group.members].sort(byName).filter((m) => memberInVoice(m));
   const offlineMembers = [...group.members].sort(byName).filter((m) => !memberInVoice(m));
+  // Lista de membros por cargo (1.0.9, estilo Discord): quem está na voz no
+  // topo; o resto atrás de um toggle, agrupado pelo cargo mais alto, com
+  // cabeçalho de cargo + contagem. Cargo mais alto = primeiro cargo do
+  // membro na ordem de group.roles (position menor = mais alto, já
+  // ordenado pelo servidor). `hoist` separa por cargo: cargos com hoist
+  // ganham seção própria; sem hoist, o membro cai na seção geral. Sem
+  // cargos no estado (compat), agrupa pela primeira tag, como antes.
   const offlineShown = offlineOpen ?? onlineMembers.length === 0;
   const offlineGroups = (() => {
-    const keys: string[] = [];
-    const map = new Map<string, (typeof offlineMembers)[number][]>();
+    type OfflineMember = (typeof offlineMembers)[number];
+    type Section = { key: string; title: string; colorHex: string | null; members: OfflineMember[] };
+    const roles = group.roles ?? [];
+    const useRoles = roles.length > 0;
+    const sections: Section[] = [];
+    const byKey = new Map<string, Section>();
+    const push = (key: string, title: string, colorHex: string | null, m: OfflineMember) => {
+      let sec = byKey.get(key);
+      if (!sec) {
+        sec = { key, title, colorHex, members: [] };
+        byKey.set(key, sec);
+        sections.push(sec);
+      }
+      sec.members.push(m);
+    };
+    let generalHasRole = false;
     for (const m of offlineMembers) {
-      const key = group.tags.find((t) => m.tagIds.includes(t.id))?.name ?? "Sem cargo";
-      if (!map.has(key)) { map.set(key, []); keys.push(key); }
-      map.get(key)!.push(m);
+      if (useRoles) {
+        const role = roles.find((r) => m.roleIds.includes(r.id)) ?? null;
+        if (role && role.hoist) {
+          push(`role:${role.id}`, role.name, role.color, m);
+        } else {
+          if (role) generalHasRole = true;
+          push("general", "Geral", null, m);
+        }
+      } else {
+        const role = highestRoleOf(m, group.tags);
+        if (role) {
+          push(`role:${role.id}`, role.name, memberRoleColorHex(m, group.tags), m);
+        } else {
+          push("general", "Sem cargo", null, m);
+        }
+      }
     }
-    keys.sort((a, b) => (a === "Sem cargo" ? 1 : b === "Sem cargo" ? -1 : 0));
-    return keys.map((k) => [k, map.get(k)!] as const);
+    // Seções de cargo na ordem dos cargos/tags; a seção geral por último.
+    const orderSource = useRoles ? roles : group.tags;
+    const order = new Map<string, number>(orderSource.map((t, i) => [`role:${t.id}`, i] as [string, number]));
+    sections.sort((a, b) => (a.key === "general" ? 1 : b.key === "general" ? -1 : (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0)));
+    // O título da seção geral depende do conteúdo (só "Sem cargo" quando
+    // ninguém nela tem cargo).
+    const general = sections.find((s) => s.key === "general");
+    if (general) general.title = generalHasRole ? "Geral" : "Sem cargo";
+    return sections;
   })();
   // Linha de membro enxuta: peão + nome + tags pequenas; ações (editar,
   // tags, PV, trade) aparecem no hover/foco, não o tempo todo.
   const renderMemberRow = (m: (typeof group.members)[number], inVoice: boolean) => {
     const mMagic = m.isSelf ? profile.equippedMagic : m.magic;
     const mDisplay = displayNameOf(m);
+    // Banner equipado do usuário: o próprio usa profile.bannerUrl (URL
+    // direta ou "banner:<id>"); os outros membros ainda não trazem banner
+    // no loadState — sem ele, a linha fica normal.
+    const memberBannerId = m.isSelf
+      ? (profile.bannerUrl ?? null)
+      : ((m as { bannerId?: string | null }).bannerId ?? (m as { bannerUrl?: string | null }).bannerUrl ?? null);
     return (
       <div
         key={m.id}
-        className="group px-2 py-1.5 rounded-lg hover:bg-white/5 flex items-center gap-2"
+        className="group relative px-2 py-1.5 rounded-lg hover:bg-white/5 overflow-hidden"
         onContextMenu={(e) => {
           e.preventDefault();
           openUserMenu(m, e.clientX, e.clientY, group.id);
         }}
       >
+        {/* Banner animado do usuário (1.0.9): aparece atrás da linha no
+            hover. Sem banner equipado, nada é renderizado. */}
+        {memberBannerId && (
+          <div className="absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none" aria-hidden="true">
+            <ProfileBanner bannerId={memberBannerId} className="absolute inset-0 w-full h-full object-cover opacity-45" />
+          </div>
+        )}
+        <div className="relative flex items-center gap-2">
         <span className={`w-2 h-2 rounded-full shrink-0 ${inVoice ? "bg-emerald-400" : "bg-zinc-600"}`} title={inVoice ? "Na voz agora" : "Offline"} />
         {m.isSelf ? (
           <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
@@ -7142,11 +7145,20 @@ export function App() {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <button type="button" onClick={() => setProfileMember(m)} title={`Ver perfil de ${mDisplay}`} className="min-w-0 flex-1 overflow-hidden hover:underline underline-offset-2 text-left">
-              {m.isSelf ? (
-                <StyledName name={mDisplay} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="block text-xs font-bold truncate" />
-              ) : (
-                <span className={`block text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{mDisplay}</span>
-              )}
+              {/* Nome com tema (1.0.9): glow/cor/gradiente do nick, senão
+                  classe do power equipado, senão cor do cargo mais alto. */}
+              <MemberName
+                user={{
+                  name: mDisplay,
+                  nickCode: m.isSelf ? profile.nickCode : ((m as { nickCode?: string | null }).nickCode ?? null),
+                  magic: mMagic,
+                  highestRoleColor: m.highestRoleColor,
+                  tagColor: (group.roles ?? []).find((r) => m.roleIds.includes(r.id))?.color ?? highestRoleOf(m, group.tags)?.color ?? null,
+                  isSupreme: group.isSupreme,
+                  lifetimeActive: profile.lifetimeActive,
+                }}
+                className="block text-xs font-bold truncate"
+              />
             </button>
             {inVoice && (
               <span className="shrink-0 inline-flex items-center justify-center text-emerald-400" title="Na voz">
@@ -7219,6 +7231,7 @@ export function App() {
             </>
           )}
         </div>
+        </div>
       </div>
     );
   };
@@ -7275,7 +7288,7 @@ export function App() {
           g.id === group.id ? "bg-white text-zinc-950 font-bold rounded-xl ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] hover:bg-white/10"
         }`}
       >
-        {g.icon}
+        <GroupIcon icon={g.icon} imgClassName="w-9 h-9 rounded-xl object-cover" />
         {unread && <span className="absolute -left-1 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-black/60" title="Mensagens não lidas" />}
         {muted && <span className="absolute -bottom-0.5 -right-0.5 text-[10px] leading-none" title="Servidor silenciado">🔇</span>}
       </button>
@@ -7313,7 +7326,7 @@ export function App() {
 
   return (
     <ZoomContext.Provider value={group.isSupreme || ownedPowerSet.has("zoom")}>
-    <div data-theme={profile.theme} className="h-screen min-w-[1180px] flex bg-[var(--bg)] text-[var(--text)] overflow-x-auto overflow-y-hidden">
+    <div data-theme={profile.theme} className={`h-screen min-w-[1180px] flex bg-[var(--bg)] text-[var(--text)] overflow-x-auto overflow-y-hidden${showEffects ? "" : " effects-off"}`}>
       <div ref={voice.registerAudioHost} className="hidden" aria-hidden="true" />
 
       {/* ===== Coluna de servidores (estilo Discord) ===== */}
@@ -7392,7 +7405,7 @@ export function App() {
           onClick={() => setModal("createGroup")}
           title="Criar grupo"
           aria-label="Criar novo grupo"
-          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-emerald-400 text-xl hover:bg-emerald-500/20 transition"
+          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-[var(--accent)] text-xl hover:bg-[var(--accent)]/20 transition"
         >
           +
         </button>
@@ -7436,10 +7449,10 @@ export function App() {
             aria-label="Selecionar grupo privado"
             className={`${btnGhost} flex items-center gap-2 font-medium`}
           >
-            <span className="text-base">{group.icon}</span>
+            <GroupIcon icon={group.icon} className="text-base" imgClassName="w-6 h-6 rounded-md object-cover" />
             <span className="max-w-[220px] truncate">{group.name}</span>
             {group.isSupreme && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold">SUPREMO</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#76B900] text-[#0F1600] font-extrabold">SUPREMO</span>
             )}
             <span className="text-[var(--dim)]">▾</span>
           </button>
@@ -7460,7 +7473,7 @@ export function App() {
                       className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center justify-between transition ${g.id === group.id ? "bg-white/10 font-semibold" : "hover:bg-white/5 text-[var(--dim)] hover:text-white"}`}
                     >
                       <span className="flex items-center gap-2 min-w-0">
-                        <span>{g.icon}</span>
+                        <GroupIcon icon={g.icon} imgClassName="w-5 h-5 rounded object-cover" />
                         <span className="truncate">{g.name}</span>
                       </span>
                       <span className="flex items-center gap-1 shrink-0">
@@ -7661,32 +7674,22 @@ export function App() {
             onClick={() => lifetimeMut.mutate()}
             aria-label="Alternar status vitalício"
             title="Status Vitalício dos Powers"
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-1.5 ${profile.lifetimeActive ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--dim)]"}`}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition flex items-center gap-1.5 ${profile.lifetimeActive ? "border-[var(--accent)]/30 bg-[var(--accent)]/10 text-[#BFE97A]" : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--dim)]"}`}
           >
             ♾️ Vitalício: {profile.lifetimeActive ? "ATIVO" : "OFF"}
           </button>
-          {/* Saldo de Coins — só exibição por enquanto: as Coins estão
-              pausadas (serão pagas futuramente) e o botão não clica. */}
-          <span
-            title={COINS_PAUSED ? "Coins em breve — as Coins serão pagas futuramente" : "Seu saldo de Coins"}
-            aria-label={`Saldo: ${profile.coins.toLocaleString("pt-BR")} Coins${COINS_PAUSED ? " — em breve" : ""}`}
-            className="bg-[var(--surface-2)] border border-[var(--border-strong)] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 opacity-70 cursor-not-allowed"
-          >
-            <span className="text-amber-400">🪙</span>
-            <span className="mono">{profile.coins.toLocaleString("pt-BR")}</span>
-            <span className="text-[10px] text-[var(--dim)]">Em breve</span>
-          </span>
+          {/* Clean 1.0.9: o saldo de Coins vive só na Loja e no perfil — fora do cabeçalho. */}
         </div>
       </header>
 
       {/* ===== Main ===== */}
       {view === "arena" ? (
         <main
-          className="flex-1 grid min-h-0"
+          className="flex-1 grid min-h-0 gap-3 p-3"
           style={{ gridTemplateColumns: navMode === "friends" || stageExpanded ? "240px 1fr" : "240px 1fr 240px" }}
         >
           {/* --- Left rail: rooms + group --- */}
-          <div className="flex flex-col min-h-0 bg-[var(--surface)] border-r border-[var(--border)]">
+          <div className="flex flex-col min-h-0 bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden">
             {navMode === "friends" ? (
               <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center gap-2 shrink-0">
                 <span className="text-base" aria-hidden="true">
@@ -7701,7 +7704,7 @@ export function App() {
               <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
                 <span className="font-bold text-sm truncate">{group.name}</span>
                 {group.isSupreme && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold shrink-0">
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#76B900] text-[#0F1600] font-extrabold shrink-0">
                     SUPREMO
                   </span>
                 )}
@@ -8028,12 +8031,12 @@ export function App() {
                 </div>
               </div>
               {!group.isSupreme && (
-                <div className="rounded-lg p-3 border border-amber-500/25 bg-amber-500/[0.06] flex items-center justify-between gap-2">
+                <div className="rounded-lg p-3 border border-[var(--accent)]/25 bg-[var(--accent)]/[0.06] flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs font-bold text-amber-300">👑 Grupo Supremo</div>
+                    <div className="text-xs font-bold text-[#BFE97A]">👑 Grupo Supremo</div>
                     <p className="text-[11px] text-[var(--dim)] mt-0.5">Ativa todos os Powers para todos os membros deste grupo.</p>
                   </div>
-                  <button type="button" onClick={() => supremeMut.mutate()} disabled={COINS_PAUSED} title={COINS_PAUSED ? COINS_PAUSED_LABEL : "Ativar Grupo Supremo por 2.500 Coins"} className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold text-xs shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                  <button type="button" onClick={() => supremeMut.mutate()} disabled={COINS_PAUSED} title={COINS_PAUSED ? COINS_PAUSED_LABEL : "Ativar Grupo Supremo por 2.500 Coins"} className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-bold text-xs shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
                     {COINS_PAUSED ? "Em breve" : "2.500 🪙"}
                   </button>
                 </div>
@@ -8064,7 +8067,7 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: f.userId, canEditTags: false, powersFree: false, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, powersFree: false, bannerUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName })}
             />
           ) : (
           <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
@@ -8073,10 +8076,10 @@ export function App() {
             <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] space-y-2.5 shrink-0 relative">
               <div className="flex items-center gap-2">
                 <span className="text-base shrink-0">{room.restricted ? (allowed ? "🔓" : "🔒") : "💬"}</span>
-                <h2 className="font-bold text-base truncate min-w-0">{room.name}</h2>
+                <h2 className="font-bold text-[15px] truncate min-w-0">{room.name}</h2>
                 {inThisRoomVoice ? (
-                  <span className="flex items-center gap-1 text-[11px] text-emerald-400 font-semibold shrink-0">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" /> Na voz
+                  <span className="flex items-center gap-1 text-[11px] text-[#76B900] font-semibold shrink-0">
+                    <span className="w-2 h-2 rounded-full bg-[#76B900] animate-pulse" /> Na voz
                   </span>
                 ) : roomParticipants.length > 0 ? (
                   <span className="text-[11px] text-[var(--dim)] shrink-0">🎙️ {roomParticipants.length} na voz</span>
@@ -8098,7 +8101,7 @@ export function App() {
                     aria-expanded={pinnedOpen}
                     title="Ver mensagens fixadas da sala"
                     aria-label="Ver mensagens fixadas da sala"
-                    className={`px-2 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-amber-500/20 text-amber-200 border-amber-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                    className={`px-2 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-[var(--accent)]/20 text-[var(--text)] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
                   >
                     📌{(pinnedQuery.data?.messages.length ?? 0) > 0 ? <span className="ml-0.5 font-bold">{pinnedQuery.data?.messages.length}</span> : ""}
                   </button>
@@ -8239,7 +8242,7 @@ export function App() {
                                   onClick={watchScreenAgain}
                                   title="Voltar a assistir à transmissão desta pessoa"
                                   aria-label="Assistir transmissão"
-                                  className="px-1.5 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-[10px] font-bold shrink-0"
+                                  className="px-1.5 py-0.5 rounded bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-[10px] font-bold shrink-0"
                                 >
                                   ▶ Assistir transmissão
                                 </button>
@@ -8306,7 +8309,7 @@ export function App() {
                           onClick={() => void voice.join(room.id)}
                           disabled={voice.joining}
                           title="Entrar na voz desta sala — o navegador vai pedir permissão para usar o microfone"
-                          className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
+                          className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
                         >
                           {voice.joining ? "🎙️ Entrando…" : "🎙️ Entrar"}
                         </button>
@@ -8470,11 +8473,12 @@ export function App() {
               )}
             </div>
 
-            {/* Screen share stage — compacto por padrão (300px): o chat
-                continua usável embaixo. Minimizar docka a tela num PiP
-                flutuante; ⛶ abre em tela cheia. */}
+            {/* Screen share stage (Clean 1.0.9) — compacto por padrão
+                (300px), contido no centro (máx. 880px) e sem cobrir o
+                chat: o chat continua usável embaixo. Minimizar docka a
+                tela num PiP no canto; ⛶ abre em tela cheia. */}
             {stageActive && allowed && !stageMinimized && (
-              <div ref={stageBoxRef} className={`stage-box border-b border-[var(--border)] bg-zinc-950 shrink-0${theaterMode === "stage" ? " stage-theater" : ""}`}>
+              <div ref={stageBoxRef} className={`stage-box mx-3 mt-3 w-[calc(100%-24px)] max-w-[880px] self-center rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shrink-0${theaterMode === "stage" ? " stage-theater" : ""}`}>
                 <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--surface-2)]/80">
                   <div className="flex items-center gap-2 text-xs min-w-0">
                     <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
@@ -8527,7 +8531,7 @@ export function App() {
                             if (v > 0) setScreenMuted(false);
                           }}
                           aria-label="Volume do áudio da transmissão"
-                          className="w-20 accent-emerald-400"
+                          className="w-20 accent-[#76B900]"
                         />
                         <span className="text-[11px] text-[var(--dim)] w-9 text-right">{screenMuted ? "Mudo" : `${screenVolume}%`}</span>
                       </span>
@@ -8578,7 +8582,7 @@ export function App() {
                         role="tab"
                         aria-selected={!displayedRemoteScreen}
                         onClick={() => voice.selectRemoteScreen(null)}
-                        className={`shrink-0 px-2 py-1 rounded-lg text-xs font-medium border ${!displayedRemoteScreen ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"}`}
+                        className={`shrink-0 px-2 py-1 rounded-lg text-xs font-medium border ${!displayedRemoteScreen ? "bg-[var(--accent)]/20 border-[var(--accent)]/40 text-[#BFE97A]" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"}`}
                       >
                         🖥️ Minha tela
                       </button>
@@ -8590,7 +8594,7 @@ export function App() {
                         role="tab"
                         aria-selected={displayedRemoteScreen?.peerId === s.peerId}
                         onClick={() => voice.selectRemoteScreen(s.peerId)}
-                        className={`shrink-0 px-2 py-1 rounded-lg text-xs font-medium border ${displayedRemoteScreen?.peerId === s.peerId ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"}`}
+                        className={`shrink-0 px-2 py-1 rounded-lg text-xs font-medium border ${displayedRemoteScreen?.peerId === s.peerId ? "bg-[var(--accent)]/20 border-[var(--accent)]/40 text-[#BFE97A]" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"}`}
                       >
                         🖥️ {sharerName(s.peerId)}
                       </button>
@@ -8616,7 +8620,7 @@ export function App() {
                       ) : remoteSharer && !voice.voiceRoomId ? (
                         <>
                           <p className="text-xs text-[var(--dim)] mt-1">Assista sem entrar na voz.</p>
-                          <button type="button" onClick={() => void voice.watchScreen(room.id)} className="mt-3 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold">
+                          <button type="button" onClick={() => void voice.watchScreen(room.id)} className="mt-3 px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold">
                             ▶ Assistir à tela
                           </button>
                         </>
@@ -8636,9 +8640,12 @@ export function App() {
               </div>
             )}
 
-            {/* PiP da tela (palco minimizado): mini-player flutuante no
-                canto do chat — a conversa continua usável enquanto assiste.
-                Fechar para de assistir; ⤢ volta ao palco; ⛶ tela cheia. */}
+            {/* PiP da tela (palco minimizado, Clean 1.0.9): mini-player
+                ancorado no canto inferior direito da coluna do chat, acima
+                do compositor — nunca sobre o texto: quando ele está ativo,
+                a lista de mensagens ganha um respiro no fim para o último
+                texto rolar para cima dele. Fechar para de assistir; ⤢ volta
+                ao palco; ⛶ tela cheia. */}
             {stageActive && allowed && stageMinimized && (
               <div ref={pipBoxRef} className={`pip-box absolute bottom-20 right-4 z-30 w-[320px] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}>
                 <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs">
@@ -8767,7 +8774,7 @@ export function App() {
                     ))}
                   </div>
                 )}
-                <div className="flex-1 p-4 space-y-0.5 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
+                <div className="flex-1 px-4 pt-4 pb-5 space-y-0.5 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
                   {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
                   {/* Bloqueados (1.0.6): as mensagens deles não renderizam. */}
                   {messages
@@ -8789,7 +8796,7 @@ export function App() {
                     // mostra com o clique.
                     if (msg.authorId && ignoredIds.has(msg.authorId) && !revealedIgnored.has(msg.id)) {
                       return (
-                        <div key={msg.id}>
+                        <div key={msg.id} className={grouped ? "" : "mt-5 first:mt-0"}>
                           {dayChanged && (
                             <div className="flex items-center gap-3 py-2" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
                               <div className="flex-1 border-t border-[var(--border)]" />
@@ -8808,7 +8815,7 @@ export function App() {
                       );
                     }
                     return (
-                      <div key={msg.id}>
+                      <div key={msg.id} className={grouped ? "" : "mt-5 first:mt-0"}>
                         {dayChanged && (
                           <div className="flex items-center gap-3 py-2" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
                             <div className="flex-1 border-t border-[var(--border)]" />
@@ -8818,7 +8825,7 @@ export function App() {
                         )}
                         <div
                           id={`msg-${msg.id}`}
-                          className={`group flex items-start gap-2.5 rounded-lg px-1.5 py-0.5 hover:bg-white/[0.03] ${highlightId === msg.id ? "bg-amber-500/15 ring-1 ring-amber-500/40" : ""} ${mentionsMe ? "bg-amber-500/10 border-l-2 border-amber-400/60" : ""}`}
+                          className={`group flex items-start gap-2.5 rounded-lg px-1.5 py-0.5 hover:bg-white/[0.03] ${highlightId === msg.id ? "bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : ""} ${mentionsMe ? "bg-[var(--accent)]/10 border-l-2 border-[var(--accent)]/60" : ""}`}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             setContextMenu({ x: e.clientX, y: e.clientY, msgId: msg.id });
@@ -8848,9 +8855,9 @@ export function App() {
                                 {(() => {
                                   const author = group.members.find((m) => m.id === msg.senderId);
                                   const nameEl = isOwn ? (
-                                    <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-xs font-bold" />
+                                    <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-[15px] font-bold" />
                                   ) : (
-                                    <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
+                                    <span className={`text-[15px] font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
                                   );
                                   return author ? (
                                     <button
@@ -8919,7 +8926,7 @@ export function App() {
                             ) : (
                               <>
                                 {msg.text && (
-                                  <p className="text-sm text-zinc-200 break-words mt-0.5 leading-relaxed">
+                                  <p className="text-[15px] leading-[1.55] text-zinc-200 break-words mt-0.5">
                                     <PowerText text={msg.text} usedPowers={msg.usedPowers} powers={powersQuery.data?.powers ?? []} memberNames={memberBaseNames} selfBaseName={selfBase} />
                                   </p>
                                 )}
@@ -9038,6 +9045,10 @@ export function App() {
                       </div>
                     );
                   })}
+                  {/* PiP ativo: respiro no fim da lista para o último texto
+                      rolar para cima do mini-player, sem ficar escondido
+                      atrás dele. */}
+                  {stageActive && allowed && stageMinimized && <div className="h-60 shrink-0" aria-hidden="true" />}
                   <div ref={messagesEndRef} />
                 </div>
                 {(typingQuery.data?.typing.length ?? 0) > 0 && (
@@ -9097,12 +9108,7 @@ export function App() {
                       ) : (
                         <div className="p-2.5 space-y-2.5 max-h-80 overflow-y-auto custom-scroll" aria-label="Powers que você pode usar neste chat">
                       {usablePowers.length === 0 ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-xs text-[var(--dim)]">Você ainda não tem powers para usar no chat. Compre na Loja de Powers e os códigos passam a funcionar aqui.</p>
-                          <button type="button" onClick={() => setView("sanctuary")} className={`${btnPrimary} text-xs`}>
-                            ⚡ Abrir Loja de Powers
-                          </button>
-                        </div>
+                        <p className="text-xs text-[var(--dim)]">Você ainda não tem powers para usar no chat. Compre na Loja de Powers (menu superior) e os códigos passam a funcionar aqui.</p>
                       ) : (
                         <>
                           <div>
@@ -9442,10 +9448,15 @@ export function App() {
                       <span>{offlineShown ? "▾" : "▸"}</span>
                     </button>
                     {offlineShown &&
-                      offlineGroups.map(([tagName, ms]) => (
-                        <div key={tagName}>
-                          <p className="px-2 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">{tagName}</p>
-                          {ms.map((m) => renderMemberRow(m, false))}
+                      offlineGroups.map((sec) => (
+                        <div key={sec.key}>
+                          <p
+                            className="px-2 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]"
+                            style={sec.colorHex ? { color: sec.colorHex } : undefined}
+                          >
+                            {sec.title} · {sec.members.length}
+                          </p>
+                          {sec.members.map((m) => renderMemberRow(m, false))}
                         </div>
                       ))}
                   </>
@@ -9469,6 +9480,14 @@ export function App() {
           buyAllPending={buyAllMut.isPending}
           onCreateSupreme={() => setModal("createGroup")}
           notify={notify}
+          bannerShop={{
+            ownedBanners,
+            equippedBannerId,
+            onBuyBanner: (id) => buyBannerMut.mutate(id),
+            onEquipBanner: (id) => equipBannerMut.mutate(id),
+            buyBannerPending: buyBannerMut.isPending,
+            equipBannerPending: equipBannerMut.isPending,
+          }}
           nickStudio={{
             displayName: account.displayName,
             pawn: state.groups[0]?.members.find((m) => m.isSelf)?.pawn ?? "👑",
@@ -9854,10 +9873,18 @@ export function App() {
             setProfileMember(null);
             openPv(m);
           }}
+          onStartCall={() => {
+            const target = profileMember;
+            setProfileMember(null);
+            void startCallFlow(target);
+          }}
           onEditAvatar={() => {
             setProfileMember(null);
             openSettings("account");
           }}
+          coins={profile.coins}
+          bannerUrl={profile?.bannerUrl ?? null}
+          about={profile?.about ?? null}
         />
       )}
 
@@ -9888,6 +9915,8 @@ export function App() {
           theme={profile.theme}
           onTheme={(t) => themeMut.mutate(t)}
           themeSaving={themeMut.isPending}
+          showEffects={showEffects}
+          onToggleEffects={() => setShowEffects((v) => !v)}
           isDesktop={isDesktopApp()}
           appVersion={appVersion}
           updateStatus={updateStatus}
@@ -9903,6 +9932,9 @@ export function App() {
           avatarUrl={profile?.avatarUrl ?? null}
           onSaveAvatar={(url) => setAvatarMut.mutate(url)}
           savingAvatar={setAvatarMut.isPending}
+          about={profile?.about ?? null}
+          onSaveAbout={(text) => setAboutMut.mutate(text)}
+          savingAbout={setAboutMut.isPending}
           lgpd={state?.lgpd ?? null}
         />
       )}
@@ -10436,7 +10468,16 @@ export function App() {
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Nome e ícone</p>
                   <div className="flex gap-2 flex-wrap">
                     <input value={serverSettingsName} onChange={(e) => setServerSettingsName(e.target.value)} type="text" aria-label="Nome do grupo" className={`${inputCls} flex-1 min-w-[200px]`} />
-                    <select value={serverSettingsIcon} onChange={(e) => setServerSettingsIcon(e.target.value)} className={inputCls + " w-32"} aria-label="Ícone do grupo">
+                    <select
+                      value={isImageIcon(serverSettingsIcon) ? "" : serverSettingsIcon}
+                      onChange={(e) => {
+                        setServerSettingsIcon(e.target.value);
+                        setServerSettingsIconUrl("");
+                      }}
+                      className={inputCls + " w-32"}
+                      aria-label="Ícone do grupo"
+                    >
+                      <option value="">Ícone…</option>
                       <option value="🛡️">🛡️ Escudo</option>
                       <option value="⚔️">⚔️ Espadas</option>
                       <option value="👑">👑 Coroa</option>
@@ -10448,7 +10489,8 @@ export function App() {
                       onClick={() => {
                         const args: { groupId: string; name?: string; icon?: string } = { groupId: g.id };
                         if (serverSettingsName.trim() && serverSettingsName.trim() !== g.name) args.name = serverSettingsName.trim();
-                        if (serverSettingsIcon !== g.icon) args.icon = serverSettingsIcon;
+                        const iconToSave = serverSettingsIconUrl.trim() ? serverSettingsIconUrl.trim() : serverSettingsIcon;
+                        if (iconToSave !== g.icon) args.icon = iconToSave;
                         if (args.name || args.icon) updateGroupMut.mutate(args);
                       }}
                       disabled={updateGroupMut.isPending}
@@ -10457,6 +10499,48 @@ export function App() {
                       Salvar
                     </button>
                   </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <label className="px-3 py-2 rounded-xl bg-white/5 border border-[var(--border)] text-xs font-semibold cursor-pointer hover:bg-white/10">
+                      🖼️ Enviar foto ou GIF
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        aria-label="Enviar foto ou GIF de ícone do grupo"
+                        onChange={(e) => {
+                          void handleGroupIconFile(e.target.files?.[0]);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                    <input
+                      value={serverSettingsIconUrl}
+                      onChange={(e) => setServerSettingsIconUrl(e.target.value)}
+                      type="url"
+                      placeholder="…ou cole o link da imagem/GIF"
+                      aria-label="Link da foto ou GIF de ícone do grupo"
+                      className={`${inputCls} flex-1 min-w-[180px]`}
+                    />
+                    {isImageIcon(serverSettingsIcon) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setServerSettingsIcon("🛡️");
+                          setServerSettingsIconUrl("");
+                        }}
+                        className="px-2 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs"
+                      >
+                        Remover imagem
+                      </button>
+                    )}
+                  </div>
+                  {isImageIcon(serverSettingsIcon) && (
+                    <div className="flex items-center gap-2">
+                      <GroupIcon icon={serverSettingsIcon} imgClassName="w-10 h-10 rounded-xl object-cover" />
+                      <p className="text-[11px] text-[var(--dim)]">Prévia do ícone — o GIF anima sozinho. Clique em Salvar para aplicar.</p>
+                    </div>
+                  )}
+                  {serverSettingsIconError && <p className="text-[11px] text-rose-300">{serverSettingsIconError}</p>}
                 </section>
                 <section className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Convite</p>
@@ -10484,6 +10568,9 @@ export function App() {
                   </div>
                   <p className="text-[11px] text-[var(--dim)]">Regenerar revoga o convite anterior e copia o link novo.</p>
                 </section>
+                {/* Convites com expiração/uso (1.0.9): gerenciar os convites
+                    ativos do grupo; o código principal continua acima. */}
+                <GroupInvitesSection groupId={g.id} token={sessionToken ?? ""} notify={notify} />
                 <section className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Tags &amp; Cargos</p>
                   <TagManager
@@ -11750,6 +11837,7 @@ function PowersStore({
   onCreateSupreme,
   notify,
   nickStudio,
+  bannerShop,
 }: {
   powers: PowerItem[];
   sources: PowerSource[];
@@ -11775,10 +11863,21 @@ function PowersStore({
     onSave: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => void;
     saving: boolean;
   };
+  /** Loja de Banners Animados (1.0.9): posse/equipado e as mutations. */
+  bannerShop: {
+    ownedBanners: string[];
+    equippedBannerId: string | null;
+    onBuyBanner: (id: string) => void;
+    onEquipBanner: (id: string) => void;
+    buyBannerPending: boolean;
+    equipBannerPending: boolean;
+  };
 }) {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("Todas");
   const [onlyOwned, setOnlyOwned] = useState(false);
+  // Aba da loja (1.0.9): Powers ou Banners Animados.
+  const [shopTab, setShopTab] = useState<"powers" | "banners">("powers");
   // Painéis pesados começam recolhidos (Task 3): um toggle abre cada um.
   // O estado é lembrado; o conteúdo fica montado (hidden) para não perder
   // o rascunho ao recolher.
@@ -11853,6 +11952,43 @@ function PowersStore({
   return (
     <main className="flex-1 overflow-y-auto custom-scroll p-4 min-h-0">
       <div className="max-w-6xl mx-auto space-y-4">
+        {/* Abas da loja (1.0.9): Powers e Banners Animados. */}
+        <div className="flex gap-1.5" role="tablist" aria-label="Seções da loja">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={shopTab === "powers"}
+            onClick={() => setShopTab("powers")}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "powers" ? "bg-white text-zinc-950" : "text-[var(--dim)] hover:text-white"}`}
+          >
+            ⚡ Powers
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={shopTab === "banners"}
+            onClick={() => setShopTab("banners")}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "banners" ? "bg-white text-zinc-950" : "text-[var(--dim)] hover:text-white"}`}
+          >
+            🖼️ Banners Animados
+            {bannerShop.ownedBanners.length > 0 && <span className="ml-1.5 text-[11px] opacity-70">({bannerShop.ownedBanners.length})</span>}
+          </button>
+        </div>
+        {shopTab === "banners" ? (
+          <BannerShop
+            ownedBanners={bannerShop.ownedBanners}
+            equippedBannerId={bannerShop.equippedBannerId}
+            coins={coins}
+            coinsPaused={COINS_PAUSED}
+            buyPending={bannerShop.buyBannerPending}
+            equipPending={bannerShop.equipBannerPending}
+            displayName={nickStudio.displayName}
+            avatarUrl={nickStudio.savedAvatar}
+            onBuy={bannerShop.onBuyBanner}
+            onEquip={bannerShop.onEquipBanner}
+          />
+        ) : (
+          <>
         <section className="bg-[var(--surface)] border border-amber-500/25 rounded-2xl overflow-hidden" aria-label="Estúdio de Nick estilo xat">
           <button
             type="button"
@@ -12343,6 +12479,8 @@ function PowersStore({
             </p>
           )}
         </section>
+          </>
+        )}
       </div>
     </main>
   );
@@ -12709,6 +12847,187 @@ function TagManager({
 // que ela tem (ícone + nome). Os powers do FinFo são da conta (a loja é
 // global), então a lista é a coleção disponível — o power equipado da
 // pessoa aparece em destaque no topo.
+// Ícone do grupo (1.0.9): emoji curto ou imagem (data URL/link, GIF
+// incluso — o servidor aceita desde a migração 0021). Imagem renderiza
+// <img> (o GIF anima sozinho); emoji renderiza o texto, herdando o
+// tamanho do pai.
+export function isImageIcon(icon: string | null | undefined): boolean {
+  if (!icon) return false;
+  return /^(data:image\/|https?:\/\/|blob:)/i.test(icon.trim());
+}
+export function GroupIcon({ icon, className, imgClassName }: { icon: string; className?: string; imgClassName?: string }) {
+  if (isImageIcon(icon)) {
+    return <img src={icon} alt="" aria-hidden="true" className={imgClassName ?? "w-8 h-8 rounded-lg object-cover"} />;
+  }
+  return <span className={className}>{icon}</span>;
+}
+
+// Convites do grupo (1.0.9, estilo Discord): criar com expiração e limite
+// de usos, listar os ativos e revogar individualmente. As actions
+// createInvite/listInvites/revokeInvite existem no servidor — o acesso é
+// via cast de `api` porque os tipos do proxy genérico não cobrem o
+// formato do pedido aqui. A resposta de listInvites segue o inviteShape
+// do servidor: `{ invites: [{ id, code, groupId, createdBy,
+// createdByName, createdAt, expiresAt, maxUses, uses, temporary,
+// canCreateBy, legacy }] }` — campos ausentes aparecem como "—". O
+// pedido de createInvite usa o enum do servidor (`expiresIn`:
+// "30m"/"1h"/"6h"/"12h"/"1d"/"7d"/"never").
+type InviteRow = {
+  id?: string;
+  code: string;
+  groupId?: string;
+  createdBy?: string | null;
+  createdByName?: string | null;
+  createdAt?: number;
+  expiresAt?: number | string | null;
+  maxUses?: number | null;
+  uses?: number | null;
+  temporary?: boolean | null;
+  legacy?: boolean;
+};
+type InvitesApi = {
+  createInvite: (args: { groupId: string; token: string; expiresIn: "30m" | "1h" | "6h" | "12h" | "1d" | "7d" | "never"; maxUses: number | null; temporary: boolean }) => Promise<unknown>;
+  listInvites: (args: { groupId: string; token: string }) => Promise<{ invites: InviteRow[] }>;
+  revokeInvite: (args: { groupId: string; token: string; code: string }) => Promise<unknown>;
+};
+const invitesApi = api as unknown as InvitesApi;
+
+const INVITE_EXPIRY_OPTIONS: { value: string; label: string; expiresIn: "30m" | "1h" | "6h" | "12h" | "1d" | "7d" | "never" }[] = [
+  { value: "30", label: "30 minutos", expiresIn: "30m" },
+  { value: "60", label: "1 hora", expiresIn: "1h" },
+  { value: "360", label: "6 horas", expiresIn: "6h" },
+  { value: "720", label: "12 horas", expiresIn: "12h" },
+  { value: "1440", label: "1 dia", expiresIn: "1d" },
+  { value: "10080", label: "7 dias", expiresIn: "7d" },
+  { value: "never", label: "Nunca", expiresIn: "never" },
+];
+const INVITE_MAX_USES_OPTIONS: { value: string; label: string; maxUses: number | null }[] = [
+  { value: "unlimited", label: "Sem limite", maxUses: null },
+  { value: "1", label: "1 uso", maxUses: 1 },
+  { value: "5", label: "5 usos", maxUses: 5 },
+  { value: "10", label: "10 usos", maxUses: 10 },
+  { value: "25", label: "25 usos", maxUses: 25 },
+  { value: "50", label: "50 usos", maxUses: 50 },
+  { value: "100", label: "100 usos", maxUses: 100 },
+];
+
+function formatInviteExpiry(expiresAt: number | string | null | undefined): string {
+  if (expiresAt === null || expiresAt === undefined) return "Nunca expira";
+  const d = new Date(typeof expiresAt === "number" ? expiresAt : expiresAt);
+  if (Number.isNaN(d.getTime())) return "Nunca expira";
+  return `Expira ${d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} às ${d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+function GroupInvitesSection({ groupId, token, notify }: { groupId: string; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const [expires, setExpires] = useState("never");
+  const [maxUses, setMaxUses] = useState("unlimited");
+  const [temporary, setTemporary] = useState(false);
+  const invitesQuery = useQuery({
+    queryKey: ["group-invites", groupId],
+    queryFn: () => invitesApi.listInvites({ groupId, token }),
+    enabled: Boolean(token),
+    retry: false,
+  });
+  const createMut = useMutation({
+    mutationFn: () => {
+      const expiresIn = INVITE_EXPIRY_OPTIONS.find((o) => o.value === expires)?.expiresIn ?? "never";
+      const max = INVITE_MAX_USES_OPTIONS.find((o) => o.value === maxUses)?.maxUses ?? null;
+      return invitesApi.createInvite({ groupId, token, expiresIn, maxUses: max, temporary });
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["group-invites", groupId] });
+      notify("Convite criado.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Não consegui criar o convite."),
+  });
+  const revokeMut = useMutation({
+    mutationFn: (code: string) => invitesApi.revokeInvite({ groupId, token, code }),
+    onSuccess: (_res, code) => {
+      void queryClient.invalidateQueries({ queryKey: ["group-invites", groupId] });
+      notify(`Convite ${code} revogado.`);
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Não consegui revogar o convite."),
+  });
+  const invites = invitesQuery.data?.invites ?? [];
+  return (
+    <section className="space-y-2">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Convites ativos</p>
+      <div className="flex gap-2 flex-wrap items-end">
+        <label className="text-[11px] text-[var(--dim)]">
+          Expira em
+          <select value={expires} onChange={(e) => setExpires(e.target.value)} className={`${inputCls} mt-1 w-32`} aria-label="Expiração do convite">
+            {INVITE_EXPIRY_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="text-[11px] text-[var(--dim)]">
+          Limite de usos
+          <select value={maxUses} onChange={(e) => setMaxUses(e.target.value)} className={`${inputCls} mt-1 w-32`} aria-label="Limite de usos do convite">
+            {INVITE_MAX_USES_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] pb-2 cursor-pointer">
+          <input type="checkbox" checked={temporary} onChange={(e) => setTemporary(e.target.checked)} />
+          Membro temporário
+        </label>
+        <button type="button" onClick={() => createMut.mutate()} disabled={createMut.isPending} className={`${btnPrimary} disabled:opacity-50`}>
+          {createMut.isPending ? "Criando…" : "+ Criar convite"}
+        </button>
+      </div>
+      <p className="text-[11px] text-[var(--dim)]">Membro temporário: quem entra por este convite e não ganha cargo é expulso ao desconectar.</p>
+      {invitesQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando convites…</p>
+      ) : invitesQuery.isError ? (
+        <p className="text-xs text-[var(--dim)]">A lista de convites ainda não está disponível no servidor — as actions de convite estão sendo publicadas.</p>
+      ) : invites.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Nenhum convite ativo além do código principal do grupo.</p>
+      ) : (
+        <div className="space-y-1.5">
+          {invites.map((inv) => (
+            <div key={inv.code} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)] flex items-center gap-2 flex-wrap">
+              <span className="mono text-xs font-bold break-all">{inv.code}</span>
+              <span className="text-[11px] text-[var(--dim)]">
+                por {inv.createdByName ?? inv.createdBy ?? "—"} · {inv.uses ?? 0}
+                {inv.maxUses ? `/${inv.maxUses}` : ""} usos · {formatInviteExpiry(inv.expiresAt)}
+                {inv.temporary ? " · temporário" : ""}
+              </span>
+              <span className="flex gap-1.5 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = `${window.location.origin}/invite/${inv.code}`;
+                    void navigator.clipboard?.writeText(url).catch(() => undefined);
+                    notify("Link de convite copiado");
+                  }}
+                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
+                >
+                  🔗 Copiar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => revokeMut.mutate(inv.code)}
+                  disabled={revokeMut.isPending}
+                  className="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] disabled:opacity-50"
+                >
+                  Revogar
+                </button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function MemberProfileCard({
   member,
   group,
@@ -12725,7 +13044,11 @@ function MemberProfileCard({
   onClose,
   onOpenShop,
   onOpenPv,
+  onStartCall,
   onEditAvatar,
+  coins,
+  bannerUrl,
+  about,
 }: {
   member: Member;
   group: Group;
@@ -12743,8 +13066,16 @@ function MemberProfileCard({
   onClose: () => void;
   onOpenShop: () => void;
   onOpenPv: (m: Member) => void;
+  /** Liga para a pessoa (chamada 1:1, startCallFlow do App). */
+  onStartCall: () => void;
   /** Só para o próprio perfil: abre Minha Conta no seletor de avatar. */
   onEditAvatar: () => void;
+  /** Coins da conta — só o próprio perfil mostra (o servidor ainda não
+      manda Coins dos outros membros). */
+  coins: number;
+  /** Banner e "sobre mim" do próprio perfil (profile.bannerUrl/about). */
+  bannerUrl: string | null;
+  about: string | null;
 }) {
   const equipped = catalog.find((p) => p.id === member.magic) ?? null;
   const owned = ownedMagics
@@ -12753,46 +13084,116 @@ function MemberProfileCard({
   // Nome exibido (1.0.6): apelido de amigo tem prioridade sobre o nome
   // (que já vem com o apelido por servidor).
   const displayName = member.friendNickname ?? member.name;
+  // Campos que o servidor ainda não manda por membro no loadState (1.0.9):
+  // banner equipado, "sobre mim" e selo Turbo. O próprio perfil usa os
+  // dados de profile (bannerUrl/about); quando o servidor mandar por
+  // membro, o card passa a mostrá-los sem outra mudança.
+  const memberBannerId = isSelf
+    ? bannerUrl
+    : ((member as { bannerId?: string | null }).bannerId ?? (member as { bannerUrl?: string | null }).bannerUrl ?? null);
+  const memberAbout = isSelf ? about : ((member as { about?: string | null }).about ?? null);
+  const isTurbo = (member as { turbo?: boolean | null }).turbo === true;
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label={`Perfil de ${displayName}`}>
       <button type="button" aria-label="Fechar perfil" className="absolute inset-0 cursor-default" onClick={onClose} />
-      <div className="relative bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-sm p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            {isSelf ? (
-              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} big />
-            ) : (
-              <span className="w-14 h-14 rounded-xl bg-[var(--surface-3)] border border-[var(--border)] flex items-center justify-center text-3xl shrink-0">{member.pawn}</span>
-            )}
-            <div className="min-w-0">
-              <div className="text-base font-bold truncate">
-                {isSelf ? (
-                  <StyledName name={displayName} nickCode={nickCode} fallbackClass={magicNameClass(member.magic, group.isSupreme, true)} />
-                ) : (
-                  <span className={magicNameClass(member.magic, group.isSupreme, true)}>{displayName}</span>
-                )}
-              </div>
-              {member.friendNickname && member.friendNickname !== member.name && (
-                <p className="text-[11px] text-[var(--dim)] truncate">Nome no servidor: {member.name}</p>
-              )}
-              {isSelf && statusText ? (
-                <p className="text-xs text-[var(--dim)] italic truncate">
-                  <StyledStatus raw={statusText} />
-                </p>
-              ) : member.presence ? (
-                <p className="text-xs text-emerald-300/90 truncate">
-                  🎮 Jogando {member.presence.name}
-                  {member.presence.details ? ` — ${member.presence.details}` : ""}
-                </p>
-              ) : (
-                <p className="text-xs text-[var(--dim)]">{group.name}</p>
-              )}
-            </div>
-          </div>
-          <button type="button" onClick={onClose} aria-label="Fechar perfil" className="text-[var(--dim)] hover:text-white text-lg px-2 shrink-0">
+      <div className="relative bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-sm max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl">
+        {/* Banner animado no topo (1.0.9, estilo Discord): o banner
+            equipado do usuário; sem banner, um gradiente neutro. */}
+        <div className="relative h-28 shrink-0">
+          {memberBannerId ? (
+            <ProfileBanner bannerId={memberBannerId} className="absolute inset-0 w-full h-full object-cover" />
+          ) : (
+            <div className="absolute inset-0" style={{ backgroundImage: "linear-gradient(120deg, #312e81, #831843, #78350f)" }} aria-hidden="true" />
+          )}
+          <button type="button" onClick={onClose} aria-label="Fechar perfil" className="absolute top-2 right-2 w-8 h-8 rounded-full bg-black/60 text-white text-sm flex items-center justify-center hover:bg-black/80">
             ✕
           </button>
         </div>
+        <div className="p-5 pt-0 space-y-4">
+        <div className="flex items-end justify-between gap-3 -mt-8 relative">
+          <div className="relative shrink-0">
+            {isSelf ? (
+              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} big />
+            ) : (
+              <span className="w-16 h-16 rounded-2xl bg-[var(--surface-3)] border-4 border-[var(--surface-2)] flex items-center justify-center text-3xl shrink-0">{member.pawn}</span>
+            )}
+            {/* Bolinha de status: verde quando há atividade (jogando);
+                o servidor ainda não manda online/offline por membro. */}
+            <span
+              className={`absolute bottom-0 right-0 w-4 h-4 rounded-full border-[3px] border-[var(--surface-2)] ${member.presence ? "bg-emerald-400" : "bg-zinc-500"}`}
+              title={member.presence ? `Jogando ${member.presence.name}` : "Offline"}
+            />
+          </div>
+          <div className="flex items-center gap-1.5 pb-1 flex-wrap justify-end">
+            {isTurbo && (
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40" title="FinFo Turbo">
+                ⚡ TURBO
+              </span>
+            )}
+            {group.isSupreme && (
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30" title="Grupo Supremo">
+                👑 SUPREMO
+              </span>
+            )}
+            {isSelf && (
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30" title="Seus Coins">
+                🪙 {coins.toLocaleString("pt-BR")}
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="min-w-0">
+          <div className="text-lg font-bold truncate">
+            <MemberName
+              user={{
+                name: displayName,
+                nickCode: isSelf ? nickCode : ((member as { nickCode?: string | null }).nickCode ?? null),
+                magic: member.magic,
+                highestRoleColor: member.highestRoleColor,
+                tagColor: (group.roles ?? []).find((r) => member.roleIds.includes(r.id))?.color ?? highestRoleOf(member, group.tags)?.color ?? null,
+                isSupreme: group.isSupreme,
+                lifetimeActive: true,
+              }}
+            />
+          </div>
+          <p className="text-xs text-[var(--dim)] truncate">
+            @{member.baseName}
+            {member.friendNickname && member.friendNickname !== member.name && ` · Nome no servidor: ${member.name}`}
+          </p>
+          {isSelf && statusText ? (
+            <p className="text-xs text-[var(--dim)] italic truncate mt-0.5">
+              <StyledStatus raw={statusText} />
+            </p>
+          ) : member.presence ? (
+            <p className="text-xs text-emerald-300/90 truncate mt-0.5">
+              🎮 Jogando {member.presence.name}
+              {member.presence.details ? ` — ${member.presence.details}` : ""}
+            </p>
+          ) : (
+            <p className="text-xs text-[var(--dim)] mt-0.5">{group.name}</p>
+          )}
+        </div>
+
+        {/* "Sobre mim": o texto do usuário quando o servidor mandar
+            (member.about); por enquanto, o status (próprio) ou a
+            atividade (jogando) já aparece acima do nome. */}
+        {memberAbout && (
+          <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Sobre mim</p>
+            <p className="text-sm mt-1 break-words">{memberAbout}</p>
+          </div>
+        )}
+
+        {member.presence && (
+          <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Atividade</p>
+            <p className="text-sm mt-1">
+              🎮 Jogando {member.presence.name}
+              {member.presence.details ? ` — ${member.presence.details}` : ""}
+              {member.presence.state ? ` (${member.presence.state})` : ""}
+            </p>
+          </div>
+        )}
 
         {/* Selo dos 100 primeiros: só aparece quando ESTA pessoa tem o
             grant (users.powers_free) — todos os powers liberados, de
@@ -12805,16 +13206,25 @@ function MemberProfileCard({
         )}
 
         {member.tagIds.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {member.tagIds.map((tid) => {
-              const t = group.tags.find((x) => x.id === tid);
-              if (!t) return null;
-              return (
-                <span key={tid} className={`text-[11px] px-2 py-0.5 rounded border ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
-                  {t.name}
-                </span>
-              );
-            })}
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] mb-1.5">Cargos</p>
+            <div className="flex flex-wrap gap-1.5">
+              {member.tagIds.map((tid) => {
+                const t = group.tags.find((x) => x.id === tid);
+                if (!t) return null;
+                const hex = roleColorHex(t.color);
+                return (
+                  <span
+                    key={tid}
+                    className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full border font-semibold"
+                    style={hex ? { color: hex, borderColor: `${hex}55`, backgroundColor: `${hex}1a` } : undefined}
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: hex ?? "#38bdf8" }} aria-hidden="true" />
+                    {t.name}
+                  </span>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -12886,7 +13296,12 @@ function MemberProfileCard({
         <div className="grid grid-cols-2 gap-2">
           {!isSelf && (
             <button type="button" onClick={() => onOpenPv(member)} className={btnPrimary}>
-              💬 Conversa privada
+              💬 Mensagem
+            </button>
+          )}
+          {!isSelf && (
+            <button type="button" onClick={onStartCall} className={btnGhost} title={`Ligar para ${displayName}`}>
+              📞 Ligar
             </button>
           )}
           {isSelf && (
@@ -12897,6 +13312,7 @@ function MemberProfileCard({
           <button type="button" onClick={onOpenShop} className={isSelf ? btnPrimary : btnGhost}>
             ⚡ Loja de Powers
           </button>
+        </div>
         </div>
       </div>
     </div>
@@ -13683,6 +14099,8 @@ function SystemSettings({
   theme,
   onTheme,
   themeSaving,
+  showEffects,
+  onToggleEffects,
   isDesktop,
   appVersion,
   updateStatus,
@@ -13698,6 +14116,9 @@ function SystemSettings({
   avatarUrl,
   onSaveAvatar,
   savingAvatar,
+  about,
+  onSaveAbout,
+  savingAbout,
   lgpd,
 }: {
   tab: SettingsTab;
@@ -13713,6 +14134,9 @@ function SystemSettings({
   theme: string;
   onTheme: (t: "dark" | "graphite" | "nebula") => void;
   themeSaving: boolean;
+  /** Efeitos de Powers nos nomes (preferência pessoal, Clean 1.0.9). */
+  showEffects: boolean;
+  onToggleEffects: () => void;
   /** true só no app de desktop (.exe); no web a aba Atualizações é só aviso. */
   isDesktop: boolean;
   /** Versão do app instalado (package.json); null enquanto carrega. */
@@ -13738,6 +14162,11 @@ function SystemSettings({
   /** Salva só o avatar (setAvatar), sem mexer no nick. */
   onSaveAvatar: (avatarUrl: string) => void;
   savingAvatar: boolean;
+  /** "Sobre mim" atual do perfil (null sem texto). */
+  about: string | null;
+  /** Salva o "sobre mim" (setProfileAbout, máx. 200 caracteres). */
+  onSaveAbout: (about: string) => void;
+  savingAbout: boolean;
   /** Bloco LGPD do estado (versão da política, DPO e registro de
    * consentimento da conta); null enquanto o estado carrega. */
   lgpd: State["lgpd"] | null;
@@ -13862,6 +14291,9 @@ function SystemSettings({
               avatarUrl={avatarUrl}
               onSaveAvatar={onSaveAvatar}
               savingAvatar={savingAvatar}
+              about={about}
+              onSaveAbout={onSaveAbout}
+              savingAbout={savingAbout}
             />
           )}
           {tab === "voice" && (
@@ -14074,6 +14506,24 @@ function SystemSettings({
                   </button>
                 ))}
               </div>
+              <section className="space-y-3">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Efeitos de Powers no chat</h5>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showEffects}
+                  onClick={onToggleEffects}
+                  className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-xl border border-[var(--border)] bg-black/30 text-left transition hover:bg-white/5"
+                >
+                  <span>
+                    <span className="block text-sm font-semibold">✨ Efeitos de Powers</span>
+                    <span className="block text-[11px] text-[var(--dim)] mt-0.5">Ligado: nomes com Nameglow, gradiente e cores. Desligado: nomes limpos, sem brilho — os powers continuam seus, só não aparecem no chat.</span>
+                  </span>
+                  <span className={`relative w-11 h-6 rounded-full shrink-0 transition ${showEffects ? "bg-[var(--accent)]" : "bg-white/15"}`}>
+                    <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${showEffects ? "left-[22px]" : "left-0.5"}`} />
+                  </span>
+                </button>
+              </section>
             </div>
           )}
           {tab === "privacy" && (
@@ -14361,6 +14811,9 @@ function AccountPanel({
   avatarUrl,
   onSaveAvatar,
   savingAvatar,
+  about,
+  onSaveAbout,
+  savingAbout,
 }: {
   account: AccountInfo;
   token: string;
@@ -14373,12 +14826,19 @@ function AccountPanel({
   /** Salva só o avatar (setAvatar), sem mexer no nick. */
   onSaveAvatar: (avatarUrl: string) => void;
   savingAvatar: boolean;
+  /** "Sobre mim" atual do perfil (null sem texto). */
+  about: string | null;
+  /** Salva o "sobre mim" (setProfileAbout, máx. 200 caracteres). */
+  onSaveAbout: (about: string) => void;
+  savingAbout: boolean;
 }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [error, setError] = useState("");
   const [newName, setNewName] = useState(account.displayName);
   const [nameError, setNameError] = useState("");
+  const [aboutText, setAboutText] = useState(about ?? "");
+  const [aboutError, setAboutError] = useState("");
 
   const changeMut = useMutation({
     mutationFn: async () => api.changePassword({ token, currentPassword: current, newPassword: next }),
@@ -14462,6 +14922,41 @@ function AccountPanel({
         </div>
         {nameError && <p className="text-xs text-rose-300">{nameError}</p>}
         <p className="text-[11px] text-[var(--dim)]">O nome novo aparece no chat, na lista de membros e na barra de voz para todo mundo, inclusive nas mensagens já enviadas.</p>
+      </form>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const text = aboutText.trim();
+          if (text.length > 200) {
+            setAboutError("O \"sobre mim\" tem no máximo 200 caracteres.");
+            return;
+          }
+          setAboutError("");
+          onSaveAbout(text);
+        }}
+        className="space-y-2 pt-1"
+      >
+        <label htmlFor="account-about" className="block text-xs font-semibold">
+          Sobre mim
+        </label>
+        <textarea
+          id="account-about"
+          value={aboutText}
+          onChange={(e) => setAboutText(e.target.value.slice(0, 200))}
+          rows={3}
+          maxLength={200}
+          placeholder="Conte um pouco sobre você…"
+          aria-label="Sobre mim"
+          className={`${inputCls} resize-y`}
+        />
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[11px] text-[var(--dim)]">{aboutText.length}/200 caracteres — aparece no seu perfil.</p>
+          <button type="submit" className={btnPrimary} disabled={savingAbout || aboutText.trim() === (about ?? "")}>
+            {savingAbout ? "Salvando…" : "Salvar"}
+          </button>
+        </div>
+        {aboutError && <p className="text-xs text-rose-300">{aboutError}</p>}
       </form>
 
       <dl className="space-y-1.5">
