@@ -103,6 +103,8 @@ export const rooms = sqliteTable("rooms", {
   name: text("name").notNull(),
   restricted: integer("restricted").notNull().default(0),
   sort: integer("sort").notNull().default(0),
+  // Categoria da sala (migração 0019): NULL = sem categoria.
+  categoryId: text("category_id"),
 });
 
 export const roomTags = sqliteTable(
@@ -202,6 +204,9 @@ export const voiceParticipants = sqliteTable(
     muted: integer("muted").notNull().default(0),
     sharing: integer("sharing").notNull().default(0),
     lastSeen: integer("last_seen").notNull(),
+    // Conta dona do peer (migração 0019): NULL nas linhas antigas, que
+    // o heartbeat preenche quando o dono volta à voz.
+    userId: text("user_id"),
   },
   (t) => [primaryKey({ columns: [t.roomId, t.peerId] })],
 );
@@ -350,3 +355,174 @@ export const devAppActivities = sqliteTable(
   },
   (t) => [uniqueIndex("dev_app_activities_app_name_unique").on(t.appId, t.name)],
 );
+
+// ---------------------------------------------------------------------------
+// Menus de contexto estilo Discord (1.0.6 — migração 0019).
+//
+// - room_categories: categorias de salas dentro de um grupo.
+// - group_events / event_rsvps: eventos do grupo + RSVP por usuário.
+// - group_folders / group_folder_items: pastas de grupos do usuário.
+// - user_notes / friend_nicknames: nota e apelido de amigo por usuário.
+// - user_blocks: bloqueio (block) ou ignorar (ignore) por usuário.
+// - member_profiles: apelido e avatar por servidor (por usuário+grupo).
+// - user_group_settings: silêncio, notificações e esconder canais
+//   silenciados por usuário+grupo.
+// - user_room_settings: silêncio por usuário+sala.
+// - user_room_read: última leitura por usuário+sala (não lidas).
+// - server_reports: denúncias de servidor.
+// - calls: chamadas 1:1 (ringing/accepted/declined/ended).
+// - notifications: notificações (stream-request, call-invite...).
+// ---------------------------------------------------------------------------
+
+export const roomCategories = sqliteTable("room_categories", {
+  id: text("id").primaryKey(),
+  groupId: text("group_id").notNull(),
+  name: text("name").notNull(),
+  sort: integer("sort").notNull().default(0),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const groupEvents = sqliteTable("group_events", {
+  id: text("id").primaryKey(),
+  groupId: text("group_id").notNull(),
+  roomId: text("room_id"),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  startsAt: integer("starts_at").notNull(),
+  createdBy: text("created_by").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const eventRsvps = sqliteTable(
+  "event_rsvps",
+  {
+    eventId: text("event_id").notNull(),
+    userId: text("user_id").notNull(),
+    status: text("status").notNull().default("going"),
+  },
+  (t) => [primaryKey({ columns: [t.eventId, t.userId] })],
+);
+
+export const groupFolders = sqliteTable("group_folders", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  name: text("name").notNull(),
+  sort: integer("sort").notNull().default(0),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const groupFolderItems = sqliteTable(
+  "group_folder_items",
+  {
+    folderId: text("folder_id").notNull(),
+    groupId: text("group_id").notNull(),
+    sort: integer("sort").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.folderId, t.groupId] })],
+);
+
+export const userNotes = sqliteTable(
+  "user_notes",
+  {
+    ownerId: text("owner_id").notNull(),
+    targetUserId: text("target_user_id").notNull(),
+    note: text("note").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.ownerId, t.targetUserId] })],
+);
+
+export const friendNicknames = sqliteTable(
+  "friend_nicknames",
+  {
+    ownerId: text("owner_id").notNull(),
+    friendUserId: text("friend_user_id").notNull(),
+    nickname: text("nickname").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.ownerId, t.friendUserId] })],
+);
+
+export const userBlocks = sqliteTable(
+  "user_blocks",
+  {
+    blockerId: text("blocker_id").notNull(),
+    blockedUserId: text("blocked_user_id").notNull(),
+    kind: text("kind").notNull().default("block"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.blockerId, t.blockedUserId] })],
+);
+
+export const memberProfiles = sqliteTable(
+  "member_profiles",
+  {
+    groupId: text("group_id").notNull(),
+    userId: text("user_id").notNull(),
+    nickname: text("nickname"),
+    avatarUrl: text("avatar_url"),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.groupId, t.userId] })],
+);
+
+export const userGroupSettings = sqliteTable(
+  "user_group_settings",
+  {
+    userId: text("user_id").notNull(),
+    groupId: text("group_id").notNull(),
+    mutedUntil: integer("muted_until"),
+    notifications: text("notifications").notNull().default("all"),
+    hideMutedChannels: integer("hide_muted_channels").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.groupId] })],
+);
+
+export const userRoomSettings = sqliteTable(
+  "user_room_settings",
+  {
+    userId: text("user_id").notNull(),
+    roomId: text("room_id").notNull(),
+    muted: integer("muted").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.roomId] })],
+);
+
+export const userRoomRead = sqliteTable(
+  "user_room_read",
+  {
+    userId: text("user_id").notNull(),
+    roomId: text("room_id").notNull(),
+    lastReadAt: integer("last_read_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.roomId] })],
+);
+
+export const serverReports = sqliteTable("server_reports", {
+  id: text("id").primaryKey(),
+  groupId: text("group_id").notNull(),
+  reporterId: text("reporter_id").notNull(),
+  reason: text("reason").notNull(),
+  details: text("details").notNull().default(""),
+  status: text("status").notNull().default("open"),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const calls = sqliteTable("calls", {
+  id: text("id").primaryKey(),
+  callerId: text("caller_id").notNull(),
+  calleeId: text("callee_id").notNull(),
+  status: text("status").notNull().default("ringing"),
+  createdAt: integer("created_at").notNull(),
+  endedAt: integer("ended_at"),
+});
+
+export const notifications = sqliteTable("notifications", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  kind: text("kind").notNull(),
+  payload: text("payload").notNull().default("{}"),
+  status: text("status").notNull().default("pending"),
+  createdAt: integer("created_at").notNull(),
+  readAt: integer("read_at"),
+});

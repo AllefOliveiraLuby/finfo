@@ -3,8 +3,9 @@
 // shared; voice is real WebRTC with presence + signaling stored server-side.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "./space-sdk-shim";
+import { createHash } from "node:crypto";
 import { db } from "./db";
-import { and, asc, desc, eq, gt, inArray, isNull, like, lt, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, like, lt, max, ne, or } from "drizzle-orm";
 import * as schema from "./schema";
 import {
   BOT_TOKEN_TTL_MS,
@@ -55,6 +56,135 @@ export function inviteCode(): string {
   const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
   const num = Math.floor(10 + Math.random() * 89);
   return `FNF-${rand}-${num}`;
+}
+
+// ---------------------------------------------------------------------------
+// Menus de contexto estilo Discord (1.0.6)
+// ---------------------------------------------------------------------------
+
+// Código de verificação (safety number) de um usuário: SHA-256 de
+// "finfo-verify:" + userId; os 16 primeiros bytes do digest viram 16
+// dígitos decimais (byte % 10 cada), no formato "XXXX XXXX XXXX XXXX".
+// Determinístico e estável por usuário — duas pessoas com o mesmo código
+// na tela estão falando com a mesma conta.
+export function verificationCodeFor(userId: string): string {
+  const digest = createHash("sha256").update(`finfo-verify:${userId}`).digest();
+  const digits = [...digest.subarray(0, 16)].map((b) => String(b % 10)).join("");
+  return `${digits.slice(0, 4)} ${digits.slice(4, 8)} ${digits.slice(8, 12)} ${digits.slice(12, 16)}`;
+}
+
+// Origem pública do app para montar links de convite (mesma ordem do
+// canonicalOrigin de google-oauth.ts, sem acesso ao Request aqui).
+function publicOrigin(): string {
+  const fromEnv = (process.env.PUBLIC_URL ?? process.env.RTCLOUD_URL ?? "").trim().replace(/\/+$/, "");
+  return fromEnv || "https://finfo.rtsystems.app";
+}
+
+// Bloqueio (kind "block"): true quando `blockerId` bloqueou `userId`.
+// O "ignore" NÃO bloqueia envio — só oculta no cliente.
+async function isBlockedBy(blockerId: string, userId: string): Promise<boolean> {
+  const rows = await db
+    .select()
+    .from(schema.userBlocks)
+    .where(
+      and(
+        eq(schema.userBlocks.blockerId, blockerId),
+        eq(schema.userBlocks.blockedUserId, userId),
+        eq(schema.userBlocks.kind, "block"),
+      ),
+    );
+  return rows.length > 0;
+}
+
+// Recusa o envio quando o destinatário bloqueou o remetente.
+async function requireNotBlockedBy(recipientId: string, senderId: string): Promise<void> {
+  if (await isBlockedBy(recipientId, senderId)) {
+    throw new Error("Esta pessoa bloqueou você.");
+  }
+}
+
+// Resolve um peerId de PV (id de conta ou id de linha de membro) para o
+// id da conta dona — null quando não há conta (bot/linha legada).
+async function userIdForPvPeer(peerId: string): Promise<string | null> {
+  const user = (await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, peerId)))[0];
+  if (user) return user.id;
+  const member = (
+    await db.select({ userId: schema.members.userId }).from(schema.members).where(eq(schema.members.id, peerId))
+  )[0];
+  return member?.userId ?? null;
+}
+
+// Chave da conversa de PV para uma mensagem do servidor ao alvo: o PV
+// é endereçado pelo id com que o DESTINATÁRIO abriria a conversa — a
+// linha de membro de quem envia num grupo compartilhado (o cliente abre
+// o PV pela lista de membros com esse id), ou o id da conta de quem
+// envia quando não há grupo em comum (o cliente abre pela lista de
+// amigos com o id da conta). Assim o convite aparece na lista de
+// conversas do alvo com o nome de quem convidou.
+async function invitePvPeerId(fromUserId: string, targetUserId: string): Promise<string> {
+  const fromRows = await db
+    .select({ groupId: schema.members.groupId, id: schema.members.id })
+    .from(schema.members)
+    .where(eq(schema.members.userId, fromUserId));
+  if (fromRows.length === 0) return fromUserId;
+  const targetGroupIds = new Set(
+    (
+      await db
+        .select({ groupId: schema.members.groupId })
+        .from(schema.members)
+        .where(eq(schema.members.userId, targetUserId))
+    ).map((r) => r.groupId),
+  );
+  const shared = fromRows.find((r) => targetGroupIds.has(r.groupId));
+  return shared ? shared.id : fromUserId;
+}
+
+// Envia uma mensagem PV do servidor (convite de grupo): mesma tabela do
+// sendPv, com authorId de quem envia — o outro lado vê fromSelf false.
+async function sendServerPv(fromUserId: string, peerId: string, text: string): Promise<void> {
+  await db.insert(schema.pvMessages).values({
+    peerId,
+    fromSelf: 1,
+    text,
+    image: null,
+    authorId: fromUserId,
+    edited: 0,
+    replyTo: null,
+    usedPowers: "[]",
+    createdAt: Date.now(),
+  });
+}
+
+// Notificação para um usuário (stream-request, call-invite...).
+async function createNotification(userId: string, kind: string, payload: Record<string, unknown>): Promise<string> {
+  const id = `ntf-${Date.now()}-${randomHex(4)}`;
+  await db.insert(schema.notifications).values({
+    id,
+    userId,
+    kind,
+    payload: JSON.stringify(payload),
+    status: "pending",
+    createdAt: Date.now(),
+    readAt: null,
+  });
+  return id;
+}
+
+// Notificações pendentes de um usuário, mais recentes primeiro (máx. 20).
+async function pendingNotifications(userId: string) {
+  const rows = await db
+    .select()
+    .from(schema.notifications)
+    .where(and(eq(schema.notifications.userId, userId), eq(schema.notifications.status, "pending")))
+    .orderBy(desc(schema.notifications.createdAt))
+    .limit(20);
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    payload: r.payload,
+    status: r.status,
+    createdAt: r.createdAt,
+  }));
 }
 
 function timeLabel(ms: number): string {
@@ -297,6 +427,14 @@ const memberShape = z.object({
   // Rich Presence (Fase 4): null quando a conta não definiu presença.
   // Linhas de bot (userId null) nunca têm presença na v1.
   presence: presenceShape.nullable(),
+  // Menus de contexto (1.0.6): código de verificação da conta (null em
+  // linhas sem dono), minha nota sobre a pessoa, meu apelido de amigo
+  // para ela, e o nome original da linha (baseName) — `name` já vem com
+  // o apelido por servidor aplicado (member_profiles.nickname).
+  verificationCode: z.string().nullable(),
+  note: z.string().nullable(),
+  friendNickname: z.string().nullable(),
+  baseName: z.string(),
 });
 const voiceOccupantShape = z.object({
   peerId: z.string(),
@@ -304,6 +442,8 @@ const voiceOccupantShape = z.object({
   pawn: z.string(),
   muted: z.boolean(),
   sharing: z.boolean(),
+  // Conta dona do peer (null em linhas antigas sem user_id).
+  userId: z.string().nullable(),
 });
 const roomShape = z.object({
   id: z.string(),
@@ -315,6 +455,12 @@ const roomShape = z.object({
   // sala atual usa os participantes ao vivo do useVoice (com fala); as
   // outras usam este retrato, atualizado a cada refetch do estado.
   voice: z.array(voiceOccupantShape),
+  // Menus de contexto (1.0.6): categoria da sala, meu silêncio nela,
+  // quando chegou a última mensagem e se há algo não lido para mim.
+  categoryId: z.string().nullable(),
+  muted: z.boolean(),
+  lastMessageAt: z.number().nullable(),
+  unread: z.boolean(),
 });
 const groupShape = z.object({
   id: z.string(),
@@ -326,6 +472,40 @@ const groupShape = z.object({
   tags: z.array(tagShape),
   members: z.array(memberShape),
   rooms: z.array(roomShape),
+  // Menus de contexto (1.0.6): categorias de salas, eventos do grupo,
+  // apps instalados (atividades dos bots do grupo), se eu sou admin, e
+  // minhas configurações e perfil por servidor.
+  categories: z.array(z.object({ id: z.string(), name: z.string(), sort: z.number() })),
+  events: z.array(
+    z.object({
+      id: z.string(),
+      roomId: z.string().nullable(),
+      name: z.string(),
+      description: z.string(),
+      startsAt: z.number(),
+      createdBy: z.string(),
+      createdByName: z.string(),
+      rsvpCount: z.number(),
+      myRsvp: z.enum(["going", "interested", "none"]),
+    }),
+  ),
+  apps: z.array(
+    z.object({
+      appId: z.string(),
+      name: z.string(),
+      iconUrl: z.string().nullable(),
+      activities: z.array(
+        z.object({ id: z.string(), name: z.string(), description: z.string(), url: z.string() }),
+      ),
+    }),
+  ),
+  isAdmin: z.boolean(),
+  mySettings: z.object({
+    mutedUntil: z.number().nullable(),
+    notifications: z.enum(["all", "mentions", "none"]),
+    hideMutedChannels: z.boolean(),
+  }),
+  myServerProfile: z.object({ nickname: z.string().nullable(), avatarUrl: z.string().nullable() }),
 });
 const profileShape = z.object({
   coins: z.number(),
@@ -378,6 +558,23 @@ const stateResponse = z.object({
       })
       .nullable(),
   }),
+  // Menus de contexto (1.0.6): meu código de verificação, minhas pastas
+  // de grupos, quem eu bloqueei/ignorei e minhas notificações pendentes.
+  myVerificationCode: z.string(),
+  folders: z.array(
+    z.object({ id: z.string(), name: z.string(), sort: z.number(), groupIds: z.array(z.string()) }),
+  ),
+  blockedUserIds: z.array(z.string()),
+  ignoredUserIds: z.array(z.string()),
+  notifications: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.string(),
+      payload: z.string(),
+      status: z.string(),
+      createdAt: z.number(),
+    }),
+  ),
 });
 type StateResponse = z.infer<typeof stateResponse>;
 
@@ -694,26 +891,77 @@ function roomMessageFields(r: typeof schema.messages.$inferSelect) {
 // grupos, zero powers) — ninguém vê os grupos de ninguém sem entrar neles.
 // ---------------------------------------------------------------------------
 async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<StateResponse> {
-    const [profileRows, groupRows, tagRows, memberRows, memberTagRows, roomRows, roomTagRows, voiceRows, userGrantRows] =
-    await Promise.all([
-      db.select().from(schema.profile),
-      db.select().from(schema.groups).orderBy(asc(schema.groups.sort), asc(schema.groups.createdAt)),
-      db.select().from(schema.tags),
-      db.select().from(schema.members).orderBy(asc(schema.members.sort)),
-      db.select().from(schema.memberTags),
-      db.select().from(schema.rooms).orderBy(asc(schema.rooms.sort)),
-      db.select().from(schema.roomTags),
-      db.select().from(schema.voiceParticipants),
-      db.select({ id: schema.users.id, powersFree: schema.users.powersFree }).from(schema.users),
-    ]);
+    const [
+    profileRows,
+    groupRows,
+    tagRows,
+    memberRows,
+    memberTagRows,
+    roomRows,
+    roomTagRows,
+    voiceRows,
+    userGrantRows,
+    categoryRows,
+    eventRows,
+    eventRsvpRows,
+    memberProfileRows,
+    userNoteRows,
+    friendNicknameRows,
+    userGroupSettingRows,
+    userRoomSettingRows,
+    userRoomReadRows,
+    groupFolderRows,
+    groupFolderItemRows,
+    userBlockRows,
+    notificationRows,
+    botMembershipRows,
+    devAppRows,
+    devActivityRows,
+    userNameRows,
+    lastMessageRows,
+  ] = await Promise.all([
+    db.select().from(schema.profile),
+    db.select().from(schema.groups).orderBy(asc(schema.groups.sort), asc(schema.groups.createdAt)),
+    db.select().from(schema.tags),
+    db.select().from(schema.members).orderBy(asc(schema.members.sort)),
+    db.select().from(schema.memberTags),
+    db.select().from(schema.rooms).orderBy(asc(schema.rooms.sort)),
+    db.select().from(schema.roomTags),
+    db.select().from(schema.voiceParticipants),
+    db.select({ id: schema.users.id, powersFree: schema.users.powersFree }).from(schema.users),
+    db.select().from(schema.roomCategories).orderBy(asc(schema.roomCategories.sort)),
+    db.select().from(schema.groupEvents).orderBy(asc(schema.groupEvents.startsAt)),
+    db.select().from(schema.eventRsvps),
+    db.select().from(schema.memberProfiles),
+    db.select().from(schema.userNotes),
+    db.select().from(schema.friendNicknames),
+    db.select().from(schema.userGroupSettings),
+    db.select().from(schema.userRoomSettings),
+    db.select().from(schema.userRoomRead),
+    db.select().from(schema.groupFolders).orderBy(asc(schema.groupFolders.sort)),
+    db.select().from(schema.groupFolderItems).orderBy(asc(schema.groupFolderItems.sort)),
+    db.select().from(schema.userBlocks),
+    db
+      .select()
+      .from(schema.notifications)
+      .orderBy(desc(schema.notifications.createdAt)),
+    db.select().from(schema.botMemberships),
+    db.select().from(schema.devApps),
+    db.select().from(schema.devAppActivities).orderBy(asc(schema.devAppActivities.createdAt)),
+    db.select({ id: schema.users.id, displayName: schema.users.displayName }).from(schema.users),
+    db
+      .select({ roomId: schema.messages.roomId, last: max(schema.messages.createdAt) })
+      .from(schema.messages)
+      .groupBy(schema.messages.roomId),
+  ]);
   // Ocupantes da voz por sala (só os frescos — lastSeen dentro da janela
   // de 25s; o heartbeat do useVoice mantém o lastSeen atualizado).
   const voiceCutoff = Date.now() - VOICE_STALE_MS;
-  const voiceByRoom = new Map<string, { peerId: string; displayName: string; pawn: string; muted: boolean; sharing: boolean }[]>();
+  const voiceByRoom = new Map<string, { peerId: string; displayName: string; pawn: string; muted: boolean; sharing: boolean; userId: string | null }[]>();
   for (const v of voiceRows) {
     if (v.lastSeen < voiceCutoff) continue;
     const list = voiceByRoom.get(v.roomId) ?? [];
-    list.push({ peerId: v.peerId, displayName: v.displayName, pawn: v.pawn, muted: v.muted === 1, sharing: v.sharing === 1 });
+    list.push({ peerId: v.peerId, displayName: v.displayName, pawn: v.pawn, muted: v.muted === 1, sharing: v.sharing === 1, userId: v.userId ?? null });
     voiceByRoom.set(v.roomId, list);
   }
 
@@ -727,6 +975,59 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // Contas com o grant dos 100 primeiros (para o selo no card de perfil
   // de qualquer membro, não só de quem pede o estado).
   const grantedUserIds = new Set(userGrantRows.filter((u) => u.powersFree === 1).map((u) => u.id));
+
+  // Menus de contexto (1.0.6): tabelas de apoio indexadas para o estado.
+  const userNameById = new Map(userNameRows.map((u) => [u.id, u.displayName]));
+  const serverProfileByKey = new Map(memberProfileRows.map((p) => [`${p.groupId}:${p.userId}`, p]));
+  const myNotesByTarget = new Map(
+    userNoteRows.filter((n) => n.ownerId === currentUserId).map((n) => [n.targetUserId, n.note]),
+  );
+  const myFriendNicknames = new Map(
+    friendNicknameRows.filter((n) => n.ownerId === currentUserId).map((n) => [n.friendUserId, n.nickname]),
+  );
+  const myGroupSettingByGroup = new Map(
+    userGroupSettingRows.filter((s) => s.userId === currentUserId).map((s) => [s.groupId, s]),
+  );
+  const myRoomMuted = new Map(
+    userRoomSettingRows.filter((s) => s.userId === currentUserId).map((s) => [s.roomId, s.muted === 1]),
+  );
+  const myRoomRead = new Map(
+    userRoomReadRows.filter((s) => s.userId === currentUserId).map((s) => [s.roomId, s.lastReadAt]),
+  );
+  const lastMessageByRoom = new Map(lastMessageRows.map((r) => [r.roomId, r.last ?? null]));
+  const rsvpsByEvent = new Map<string, typeof eventRsvpRows>();
+  for (const r of eventRsvpRows) {
+    const list = rsvpsByEvent.get(r.eventId) ?? [];
+    list.push(r);
+    rsvpsByEvent.set(r.eventId, list);
+  }
+  // Apps do grupo (mesma regra de listGroupActivities): atividades das
+  // aplicações cujo bot está instalado no grupo.
+  const devAppById = new Map(devAppRows.map((a) => [a.id, a]));
+  const activitiesByApp = new Map<string, typeof devActivityRows>();
+  for (const a of devActivityRows) {
+    const list = activitiesByApp.get(a.appId) ?? [];
+    list.push(a);
+    activitiesByApp.set(a.appId, list);
+  }
+  const appsByGroup = new Map<string, { appId: string; name: string; iconUrl: string | null; activities: { id: string; name: string; description: string; url: string }[] }[]>();
+  for (const m of botMembershipRows) {
+    const app = devAppById.get(m.appId);
+    if (!app) continue;
+    const list = appsByGroup.get(m.groupId) ?? [];
+    list.push({
+      appId: app.id,
+      name: app.name,
+      iconUrl: app.iconUrl ?? null,
+      activities: (activitiesByApp.get(app.id) ?? []).map((a) => ({
+        id: a.id,
+        name: a.name,
+        description: a.description,
+        url: a.url,
+      })),
+    });
+    appsByGroup.set(m.groupId, list);
+  }
 
   const prof = profileRows[0];
   const profile: StateResponse["profile"] = !currentUserId
@@ -744,45 +1045,114 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
         }
       : { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null };
 
-  const groups: StateResponse["groups"] = visibleGroups.map((g) => ({
-    id: g.id,
-    name: g.name,
-    icon: g.icon,
-    unlocked: g.unlocked === 1,
-    inviteCode: g.inviteCode,
-    isSupreme: g.isSupreme === 1,
-    tags: tagRows.filter((t) => t.groupId === g.id).map((t) => ({ id: t.id, name: t.name, color: t.color })),
-    members: memberRows
-      .filter((m) => m.groupId === g.id)
-      .map((m) => ({
-        id: m.id,
-        name: m.name,
-        pawn: m.pawn,
-        magic: m.magic,
-        // Com a conta no pedido, só a linha daquela conta é "eu" — as
-        // linhas dos outros usuários nunca aparecem como isSelf, mesmo
-        // que o isSelf gravado seja 1 (linha legada "me" de outro dono).
-        isSelf: currentUserId ? m.userId === currentUserId : m.isSelf === 1,
-        userId: m.userId ?? null,
-        tagIds: memberTagRows
-          .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
-          .map((mt) => mt.tagId),
-        canEditTags: m.canEditTags === 1,
-        powersFree: m.userId ? grantedUserIds.has(m.userId) : false,
-        // Rich Presence (Fase 4, em memória): a linha de bot (userId
-        // null) nunca tem presença na v1.
-        presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
-      })),
-    rooms: roomRows
-      .filter((r) => r.groupId === g.id)
-      .map((r) => ({
-        id: r.id,
-        name: r.name,
-        restricted: r.restricted === 1,
-        allowedTagIds: roomTagRows.filter((rt) => rt.roomId === r.id).map((rt) => rt.tagId),
-        voice: voiceByRoom.get(r.id) ?? [],
-      })),
-  }));
+  const groups: StateResponse["groups"] = visibleGroups.map((g) => {
+    const groupTags = tagRows.filter((t) => t.groupId === g.id);
+    const adminTagIds = new Set(groupTags.filter((t) => t.name === "Admin").map((t) => t.id));
+    const myMemberRow = currentUserId
+      ? memberRows.find((m) => m.groupId === g.id && m.userId === currentUserId)
+      : undefined;
+    const myTagIds = myMemberRow
+      ? memberTagRows
+          .filter((mt) => mt.groupId === g.id && mt.memberId === myMemberRow.id)
+          .map((mt) => mt.tagId)
+      : [];
+    const myGroupSetting = myGroupSettingByGroup.get(g.id);
+    const myProfile = currentUserId ? serverProfileByKey.get(`${g.id}:${currentUserId}`) : undefined;
+    return {
+      id: g.id,
+      name: g.name,
+      icon: g.icon,
+      unlocked: g.unlocked === 1,
+      inviteCode: g.inviteCode,
+      isSupreme: g.isSupreme === 1,
+      tags: groupTags.map((t) => ({ id: t.id, name: t.name, color: t.color })),
+      members: memberRows
+        .filter((m) => m.groupId === g.id)
+        .map((m) => {
+          // Apelido por servidor vale na exibição: member_profiles
+          // (deste grupo + conta dona da linha) sobrepõe members.name.
+          const serverNick = m.userId ? serverProfileByKey.get(`${g.id}:${m.userId}`)?.nickname : undefined;
+          return {
+            id: m.id,
+            // Com a conta no pedido, só a linha daquela conta é "eu" — as
+            // linhas dos outros usuários nunca aparecem como isSelf, mesmo
+            // que o isSelf gravado seja 1 (linha legada "me" de outro dono).
+            name: serverNick ?? m.name,
+            baseName: m.name,
+            pawn: m.pawn,
+            magic: m.magic,
+            isSelf: currentUserId ? m.userId === currentUserId : m.isSelf === 1,
+            userId: m.userId ?? null,
+            tagIds: memberTagRows
+              .filter((mt) => mt.groupId === g.id && mt.memberId === m.id)
+              .map((mt) => mt.tagId),
+            canEditTags: m.canEditTags === 1,
+            powersFree: m.userId ? grantedUserIds.has(m.userId) : false,
+            // Rich Presence (Fase 4, em memória): a linha de bot (userId
+            // null) nunca tem presença na v1.
+            presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
+            verificationCode: m.userId ? verificationCodeFor(m.userId) : null,
+            note: m.userId ? (myNotesByTarget.get(m.userId) ?? null) : null,
+            friendNickname: m.userId ? (myFriendNicknames.get(m.userId) ?? null) : null,
+          };
+        }),
+      rooms: roomRows
+        .filter((r) => r.groupId === g.id)
+        .map((r) => {
+          const lastAt = lastMessageByRoom.get(r.id) ?? null;
+          const lastRead = myRoomRead.get(r.id);
+          return {
+            id: r.id,
+            name: r.name,
+            restricted: r.restricted === 1,
+            allowedTagIds: roomTagRows.filter((rt) => rt.roomId === r.id).map((rt) => rt.tagId),
+            voice: voiceByRoom.get(r.id) ?? [],
+            categoryId: r.categoryId ?? null,
+            muted: myRoomMuted.get(r.id) ?? false,
+            lastMessageAt: lastAt,
+            // Sem linha de leitura e com mensagens => não lida; sem
+            // mensagens => lida; senão, compara com a última leitura.
+            unread: lastAt === null ? false : lastRead === undefined ? true : lastAt > lastRead,
+          };
+        }),
+      categories: categoryRows
+        .filter((c) => c.groupId === g.id)
+        .map((c) => ({ id: c.id, name: c.name, sort: c.sort })),
+      events: eventRows
+        .filter((e) => e.groupId === g.id)
+        .map((e) => {
+          const rsvps = rsvpsByEvent.get(e.id) ?? [];
+          const mine = currentUserId ? rsvps.find((r) => r.userId === currentUserId) : undefined;
+          return {
+            id: e.id,
+            roomId: e.roomId ?? null,
+            name: e.name,
+            description: e.description,
+            startsAt: e.startsAt,
+            createdBy: e.createdBy,
+            createdByName: userNameById.get(e.createdBy) ?? e.createdBy,
+            rsvpCount: rsvps.length,
+            myRsvp: (mine?.status === "going" || mine?.status === "interested" ? mine.status : "none") as
+              | "going"
+              | "interested"
+              | "none",
+          };
+        }),
+      apps: appsByGroup.get(g.id) ?? [],
+      isAdmin: myTagIds.some((t) => adminTagIds.has(t)),
+      mySettings: {
+        mutedUntil: myGroupSetting?.mutedUntil ?? null,
+        notifications: (myGroupSetting?.notifications === "mentions" || myGroupSetting?.notifications === "none"
+          ? myGroupSetting.notifications
+          : "all") as "all" | "mentions" | "none",
+        hideMutedChannels: (myGroupSetting?.hideMutedChannels ?? 0) === 1,
+      },
+      myServerProfile: {
+        nickname: myProfile?.nickname ?? null,
+        avatarUrl: myProfile?.avatarUrl ?? null,
+      },
+    };
+  });
 
   const ownedIds = currentUserId ? [...(await effectiveOwnedMagics(currentUserId))] : [];
   const ownedSet = new Set(ownedIds);
@@ -821,6 +1191,30 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       dpoEmail: DPO_EMAIL,
       consent: lgpdConsentInfo(lgpdUser),
     },
+    // Menus de contexto (1.0.6): sem sessão, tudo vazio.
+    myVerificationCode: currentUserId ? verificationCodeFor(currentUserId) : "",
+    folders: currentUserId
+      ? groupFolderRows
+          .filter((f) => f.userId === currentUserId)
+          .map((f) => ({
+            id: f.id,
+            name: f.name,
+            sort: f.sort,
+            groupIds: groupFolderItemRows.filter((i) => i.folderId === f.id).map((i) => i.groupId),
+          }))
+      : [],
+    blockedUserIds: currentUserId
+      ? userBlockRows.filter((b) => b.blockerId === currentUserId && b.kind === "block").map((b) => b.blockedUserId)
+      : [],
+    ignoredUserIds: currentUserId
+      ? userBlockRows.filter((b) => b.blockerId === currentUserId && b.kind === "ignore").map((b) => b.blockedUserId)
+      : [],
+    notifications: currentUserId
+      ? notificationRows
+          .filter((n) => n.userId === currentUserId && n.status === "pending")
+          .slice(0, 20)
+          .map((n) => ({ id: n.id, kind: n.kind, payload: n.payload, status: n.status, createdAt: n.createdAt }))
+      : [],
   };
 }
 
@@ -838,6 +1232,8 @@ async function createFriendRequest(
   target: typeof schema.users.$inferSelect,
 ): Promise<{ ok: true; toDisplayName: string }> {
   if (target.id === me.id) throw new Error("Você não pode adicionar a si mesmo como amigo.");
+  // Bloqueio: quem foi bloqueado não consegue pedir amizade.
+  await requireNotBlockedBy(target.id, me.id);
   const existing = await db.select().from(schema.friendships).where(
     or(
       and(eq(schema.friendships.requesterId, me.id), eq(schema.friendships.addresseeId, target.id)),
@@ -966,6 +1362,147 @@ async function requireRoomMember(userId: string, roomId: string): Promise<{ grou
   if (!room) throw new Error("Sala não encontrada.");
   const member = await requireGroupMember(userId, room.groupId);
   return { groupId: room.groupId, member };
+}
+
+// Acesso à voz (1.0.6): salas de chamada 1:1 têm id "call-<callId>" e
+// não pertencem a nenhum grupo — o acesso é pela chamada (status
+// "accepted", caller ou callee). Qualquer outra sala segue a regra de
+// membro do grupo. Usado por voiceJoin/heartbeat/leave/participants e
+// signalSend/signalPoll.
+async function requireVoiceAccess(userId: string, roomId: string): Promise<{ groupId: string | null }> {
+  if (roomId.startsWith("call-")) {
+    const callId = roomId.slice("call-".length);
+    const call = (await db.select().from(schema.calls).where(eq(schema.calls.id, callId)))[0];
+    if (!call) throw new Error("Chamada não encontrada.");
+    if (call.status !== "accepted") throw new Error("A chamada ainda não foi aceita.");
+    if (call.callerId !== userId && call.calleeId !== userId) {
+      throw new Error("Você não participa desta chamada.");
+    }
+    return { groupId: null };
+  }
+  const { groupId } = await requireRoomMember(userId, roomId);
+  return { groupId };
+}
+
+// Perfil por servidor (1.0.6): upsert da linha (grupo, usuário) com os
+// campos passados — os outros campos da linha são preservados.
+async function upsertMemberProfile(
+  groupId: string,
+  userId: string,
+  patch: { nickname?: string | null; avatarUrl?: string | null },
+): Promise<void> {
+  const now = Date.now();
+  const existing = (
+    await db
+      .select()
+      .from(schema.memberProfiles)
+      .where(and(eq(schema.memberProfiles.groupId, groupId), eq(schema.memberProfiles.userId, userId)))
+  )[0];
+  if (existing) {
+    await db
+      .update(schema.memberProfiles)
+      .set({ ...patch, updatedAt: now })
+      .where(and(eq(schema.memberProfiles.groupId, groupId), eq(schema.memberProfiles.userId, userId)));
+    return;
+  }
+  await db.insert(schema.memberProfiles).values({
+    groupId,
+    userId,
+    nickname: patch.nickname ?? null,
+    avatarUrl: patch.avatarUrl ?? null,
+    updatedAt: now,
+  });
+}
+
+// Configurações de um usuário num grupo (1.0.6): upsert preservando os
+// campos não passados (silêncio, notificações, esconder silenciados).
+async function upsertGroupSettings(
+  userId: string,
+  groupId: string,
+  patch: { mutedUntil?: number | null; notifications?: string; hideMutedChannels?: number },
+): Promise<void> {
+  const existing = (
+    await db
+      .select()
+      .from(schema.userGroupSettings)
+      .where(and(eq(schema.userGroupSettings.userId, userId), eq(schema.userGroupSettings.groupId, groupId)))
+  )[0];
+  if (existing) {
+    await db
+      .update(schema.userGroupSettings)
+      .set(patch)
+      .where(and(eq(schema.userGroupSettings.userId, userId), eq(schema.userGroupSettings.groupId, groupId)));
+    return;
+  }
+  await db.insert(schema.userGroupSettings).values({
+    userId,
+    groupId,
+    mutedUntil: patch.mutedUntil ?? null,
+    notifications: patch.notifications ?? "all",
+    hideMutedChannels: patch.hideMutedChannels ?? 0,
+  });
+}
+
+// Só o admin do grupo, com a mensagem de erro da ação que chamou.
+async function requireGroupAdmin(userId: string, groupId: string, action: string): Promise<MemberRow> {
+  const member = await requireGroupMember(userId, groupId);
+  if (!(await isGroupAdmin(userId, groupId))) {
+    throw new Error(`Só o admin do grupo pode ${action}.`);
+  }
+  return member;
+}
+
+// Conta alvo de uma ação entre usuários — ou o erro, sem vazar nada.
+async function requireTargetUser(userId: string): Promise<UserRow> {
+  const row = (await db.select().from(schema.users).where(eq(schema.users.id, userId)))[0];
+  if (!row) throw new Error("Usuário não encontrado.");
+  return row;
+}
+
+// A linha de membro de uma conta num grupo — ou o erro.
+async function requireMemberOfGroup(userId: string, groupId: string): Promise<MemberRow> {
+  const row = (
+    await db
+      .select()
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
+  )[0];
+  if (!row) throw new Error("O usuário não é membro deste grupo.");
+  return row;
+}
+
+// Cascata de exclusão de um grupo (tudo que pertence a ele, incluindo as
+// tabelas da 0019): usada pelo deleteGroup (só admin) e pelo leaveGroup
+// quando o último membro sai. Não faz broadcast nem sync — quem chama
+// decide o que avisar.
+async function deleteGroupCascade(groupId: string): Promise<void> {
+  const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, groupId))).map((r) => r.id);
+  if (roomIds.length > 0) {
+    await db.delete(schema.messages).where(inArray(schema.messages.roomId, roomIds));
+    await db.delete(schema.roomTags).where(inArray(schema.roomTags.roomId, roomIds));
+    await db.delete(schema.voiceParticipants).where(inArray(schema.voiceParticipants.roomId, roomIds));
+    await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.roomId, roomIds));
+    await db.delete(schema.typingIndicators).where(inArray(schema.typingIndicators.roomId, roomIds));
+    await db.delete(schema.userRoomSettings).where(inArray(schema.userRoomSettings.roomId, roomIds));
+    await db.delete(schema.userRoomRead).where(inArray(schema.userRoomRead.roomId, roomIds));
+  }
+  await db.delete(schema.memberTags).where(eq(schema.memberTags.groupId, groupId));
+  await db.delete(schema.members).where(eq(schema.members.groupId, groupId));
+  await db.delete(schema.tags).where(eq(schema.tags.groupId, groupId));
+  await db.delete(schema.rooms).where(eq(schema.rooms.groupId, groupId));
+  await db.delete(schema.botMemberships).where(eq(schema.botMemberships.groupId, groupId));
+  await db.delete(schema.devInteractions).where(eq(schema.devInteractions.groupId, groupId));
+  await db.delete(schema.roomCategories).where(eq(schema.roomCategories.groupId, groupId));
+  // Eventos do grupo + seus RSVPs (os RSVPs vão antes dos eventos).
+  const eventIds = (await db.select({ id: schema.groupEvents.id }).from(schema.groupEvents).where(eq(schema.groupEvents.groupId, groupId))).map((e) => e.id);
+  if (eventIds.length > 0) {
+    await db.delete(schema.eventRsvps).where(inArray(schema.eventRsvps.eventId, eventIds));
+  }
+  await db.delete(schema.groupEvents).where(eq(schema.groupEvents.groupId, groupId));
+  await db.delete(schema.memberProfiles).where(eq(schema.memberProfiles.groupId, groupId));
+  await db.delete(schema.userGroupSettings).where(eq(schema.userGroupSettings.groupId, groupId));
+  await db.delete(schema.serverReports).where(eq(schema.serverReports.groupId, groupId));
+  await db.delete(schema.groups).where(eq(schema.groups.id, groupId));
 }
 
 // Permissão de editar tags (Parte 4): só o admin do grupo (tag "Admin")
@@ -1167,6 +1704,7 @@ async function freshParticipants(ctx: Ctx, roomId: string) {
       pawn: r.pawn,
       muted: r.muted === 1,
       sharing: r.sharing === 1,
+      userId: r.userId ?? null,
     }));
 }
 
@@ -1176,6 +1714,7 @@ const participantShape = z.object({
   pawn: z.string(),
   muted: z.boolean(),
   sharing: z.boolean(),
+  userId: z.string().nullable(),
 });
 const participantsResponse = z.object({ participants: z.array(participantShape) });
 
@@ -1441,6 +1980,98 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
+      // Menus de contexto (1.0.6): notas, apelidos de amigo, bloqueios,
+      // perfis por servidor, configurações de grupo/sala, leitura,
+      // eventos e RSVPs, pastas, denúncias, chamadas e notificações.
+      notes: z.array(
+        z.object({ targetUserId: z.string(), targetName: z.string(), note: z.string(), updatedAt: z.string() }),
+      ),
+      friendNicknames: z.array(
+        z.object({ friendUserId: z.string(), friendName: z.string(), nickname: z.string(), updatedAt: z.string() }),
+      ),
+      blocks: z.array(
+        z.object({ blockedUserId: z.string(), blockedName: z.string(), kind: z.string(), createdAt: z.string() }),
+      ),
+      serverProfiles: z.array(
+        z.object({
+          groupId: z.string(),
+          groupName: z.string(),
+          nickname: z.string().nullable(),
+          avatarUrl: z.string().nullable(),
+          updatedAt: z.string(),
+        }),
+      ),
+      groupSettings: z.array(
+        z.object({
+          groupId: z.string(),
+          groupName: z.string(),
+          mutedUntil: z.string().nullable(),
+          notifications: z.string(),
+          hideMutedChannels: z.boolean(),
+        }),
+      ),
+      roomSettings: z.array(
+        z.object({ roomId: z.string(), roomName: z.string(), groupId: z.string(), muted: z.boolean() }),
+      ),
+      readState: z.array(
+        z.object({ roomId: z.string(), roomName: z.string(), groupId: z.string(), lastReadAt: z.string() }),
+      ),
+      myEvents: z.array(
+        z.object({
+          id: z.string(),
+          groupId: z.string(),
+          groupName: z.string(),
+          roomId: z.string().nullable(),
+          name: z.string(),
+          description: z.string(),
+          startsAt: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      myRsvps: z.array(
+        z.object({ eventId: z.string(), eventName: z.string(), groupId: z.string(), status: z.string() }),
+      ),
+      folders: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          sort: z.number(),
+          groupIds: z.array(z.string()),
+          createdAt: z.string(),
+        }),
+      ),
+      myReports: z.array(
+        z.object({
+          id: z.string(),
+          groupId: z.string(),
+          groupName: z.string(),
+          reason: z.string(),
+          details: z.string(),
+          status: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      calls: z.array(
+        z.object({
+          id: z.string(),
+          otherUserId: z.string(),
+          otherName: z.string(),
+          direction: z.enum(["outgoing", "incoming"]),
+          status: z.string(),
+          createdAt: z.string(),
+          endedAt: z.string().nullable(),
+        }),
+      ),
+      notifications: z.array(
+        z.object({
+          id: z.string(),
+          kind: z.string(),
+          payload: z.string(),
+          status: z.string(),
+          createdAt: z.string(),
+          readAt: z.string().nullable(),
+        }),
+      ),
     }),
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
@@ -1554,6 +2185,145 @@ export const Actions = {
         createdAt: new Date(t.createdAt).toISOString(),
       }));
 
+      // Menus de contexto (1.0.6): só as linhas DESTA conta.
+      const [
+        noteRows,
+        friendNicknameRows,
+        blockRows,
+        serverProfileRows,
+        groupSettingRows,
+        roomSettingRows,
+        readRows,
+        myEventRows,
+        myRsvpRows,
+        folderRows,
+        folderItemRows,
+        myReportRows,
+        callRows,
+        notificationRows,
+      ] = await Promise.all([
+        db.select().from(schema.userNotes).where(eq(schema.userNotes.ownerId, user.id)),
+        db.select().from(schema.friendNicknames).where(eq(schema.friendNicknames.ownerId, user.id)),
+        db.select().from(schema.userBlocks).where(eq(schema.userBlocks.blockerId, user.id)),
+        db.select().from(schema.memberProfiles).where(eq(schema.memberProfiles.userId, user.id)),
+        db.select().from(schema.userGroupSettings).where(eq(schema.userGroupSettings.userId, user.id)),
+        db.select().from(schema.userRoomSettings).where(eq(schema.userRoomSettings.userId, user.id)),
+        db.select().from(schema.userRoomRead).where(eq(schema.userRoomRead.userId, user.id)),
+        db.select().from(schema.groupEvents).where(eq(schema.groupEvents.createdBy, user.id)),
+        db.select().from(schema.eventRsvps).where(eq(schema.eventRsvps.userId, user.id)),
+        db.select().from(schema.groupFolders).where(eq(schema.groupFolders.userId, user.id)),
+        db.select().from(schema.groupFolderItems),
+        db.select().from(schema.serverReports).where(eq(schema.serverReports.reporterId, user.id)),
+        db
+          .select()
+          .from(schema.calls)
+          .where(or(eq(schema.calls.callerId, user.id), eq(schema.calls.calleeId, user.id))),
+        db.select().from(schema.notifications).where(eq(schema.notifications.userId, user.id)),
+      ]);
+      const allEventRows = await db.select().from(schema.groupEvents);
+      const allEventById = new Map(allEventRows.map((e) => [e.id, e]));
+      const notes = noteRows.map((n) => ({
+        targetUserId: n.targetUserId,
+        targetName: userNameById.get(n.targetUserId) ?? n.targetUserId,
+        note: n.note,
+        updatedAt: new Date(n.updatedAt).toISOString(),
+      }));
+      const friendNicknames = friendNicknameRows.map((n) => ({
+        friendUserId: n.friendUserId,
+        friendName: userNameById.get(n.friendUserId) ?? n.friendUserId,
+        nickname: n.nickname,
+        updatedAt: new Date(n.updatedAt).toISOString(),
+      }));
+      const blocks = blockRows.map((b) => ({
+        blockedUserId: b.blockedUserId,
+        blockedName: userNameById.get(b.blockedUserId) ?? b.blockedUserId,
+        kind: b.kind,
+        createdAt: new Date(b.createdAt).toISOString(),
+      }));
+      const serverProfiles = serverProfileRows.map((p) => ({
+        groupId: p.groupId,
+        groupName: groupById.get(p.groupId)?.name ?? "",
+        nickname: p.nickname ?? null,
+        avatarUrl: p.avatarUrl ?? null,
+        updatedAt: new Date(p.updatedAt).toISOString(),
+      }));
+      const groupSettings = groupSettingRows.map((s) => ({
+        groupId: s.groupId,
+        groupName: groupById.get(s.groupId)?.name ?? "",
+        mutedUntil: s.mutedUntil === null ? null : new Date(s.mutedUntil).toISOString(),
+        notifications: s.notifications,
+        hideMutedChannels: s.hideMutedChannels === 1,
+      }));
+      const roomSettings = roomSettingRows.map((s) => {
+        const room = roomById.get(s.roomId);
+        return { roomId: s.roomId, roomName: room?.name ?? "", groupId: room?.groupId ?? "", muted: s.muted === 1 };
+      });
+      const readState = readRows.map((s) => {
+        const room = roomById.get(s.roomId);
+        return {
+          roomId: s.roomId,
+          roomName: room?.name ?? "",
+          groupId: room?.groupId ?? "",
+          lastReadAt: new Date(s.lastReadAt).toISOString(),
+        };
+      });
+      const myEvents = myEventRows.map((e) => ({
+        id: e.id,
+        groupId: e.groupId,
+        groupName: groupById.get(e.groupId)?.name ?? "",
+        roomId: e.roomId ?? null,
+        name: e.name,
+        description: e.description,
+        startsAt: new Date(e.startsAt).toISOString(),
+        createdAt: new Date(e.createdAt).toISOString(),
+      }));
+      const myRsvps = myRsvpRows.map((r) => {
+        const e = allEventById.get(r.eventId);
+        return {
+          eventId: r.eventId,
+          eventName: e?.name ?? "",
+          groupId: e?.groupId ?? "",
+          status: r.status,
+        };
+      });
+      const folders = folderRows.map((f) => ({
+        id: f.id,
+        name: f.name,
+        sort: f.sort,
+        groupIds: folderItemRows.filter((i) => i.folderId === f.id).map((i) => i.groupId),
+        createdAt: new Date(f.createdAt).toISOString(),
+      }));
+      const myReports = myReportRows.map((r) => ({
+        id: r.id,
+        groupId: r.groupId,
+        groupName: groupById.get(r.groupId)?.name ?? "",
+        reason: r.reason,
+        details: r.details,
+        status: r.status,
+        createdAt: new Date(r.createdAt).toISOString(),
+      }));
+      const calls = callRows.map((c) => {
+        const outgoing = c.callerId === user.id;
+        const otherId = outgoing ? c.calleeId : c.callerId;
+        return {
+          id: c.id,
+          otherUserId: otherId,
+          otherName: userNameById.get(otherId) ?? otherId,
+          direction: (outgoing ? "outgoing" : "incoming") as "outgoing" | "incoming",
+          status: c.status,
+          createdAt: new Date(c.createdAt).toISOString(),
+          endedAt: c.endedAt === null ? null : new Date(c.endedAt).toISOString(),
+        };
+      });
+      const notifications = notificationRows.map((n) => ({
+        id: n.id,
+        kind: n.kind,
+        payload: n.payload,
+        status: n.status,
+        createdAt: new Date(n.createdAt).toISOString(),
+        readAt: n.readAt === null ? null : new Date(n.readAt).toISOString(),
+      }));
+
       return {
         exportedAt: new Date().toISOString(),
         policyVersion: LGPD_POLICY_VERSION,
@@ -1576,6 +2346,19 @@ export const Actions = {
         privateMessages,
         friends,
         trades,
+        notes,
+        friendNicknames,
+        blocks,
+        serverProfiles,
+        groupSettings,
+        roomSettings,
+        readState,
+        myEvents,
+        myRsvps,
+        folders,
+        myReports,
+        calls,
+        notifications,
       };
     },
   }),
@@ -1660,6 +2443,41 @@ export const Actions = {
         await db.delete(schema.memberTags).where(inArray(schema.memberTags.memberId, ownMemberIds));
       }
       await db.delete(schema.members).where(eq(schema.members.userId, user.id));
+      // 7b. Menus de contexto (1.0.6): todas as linhas novas com a conta.
+      await db.delete(schema.userNotes).where(
+        or(eq(schema.userNotes.ownerId, user.id), eq(schema.userNotes.targetUserId, user.id)),
+      );
+      await db.delete(schema.friendNicknames).where(
+        or(eq(schema.friendNicknames.ownerId, user.id), eq(schema.friendNicknames.friendUserId, user.id)),
+      );
+      await db.delete(schema.userBlocks).where(
+        or(eq(schema.userBlocks.blockerId, user.id), eq(schema.userBlocks.blockedUserId, user.id)),
+      );
+      await db.delete(schema.memberProfiles).where(eq(schema.memberProfiles.userId, user.id));
+      await db.delete(schema.userGroupSettings).where(eq(schema.userGroupSettings.userId, user.id));
+      await db.delete(schema.userRoomSettings).where(eq(schema.userRoomSettings.userId, user.id));
+      await db.delete(schema.userRoomRead).where(eq(schema.userRoomRead.userId, user.id));
+      // Eventos criados pela conta (+ seus RSVPs) e RSVPs dela em
+      // eventos alheios.
+      const ownEventIds = (
+        await db.select({ id: schema.groupEvents.id }).from(schema.groupEvents).where(eq(schema.groupEvents.createdBy, user.id))
+      ).map((e) => e.id);
+      if (ownEventIds.length > 0) {
+        await db.delete(schema.eventRsvps).where(inArray(schema.eventRsvps.eventId, ownEventIds));
+      }
+      await db.delete(schema.groupEvents).where(eq(schema.groupEvents.createdBy, user.id));
+      await db.delete(schema.eventRsvps).where(eq(schema.eventRsvps.userId, user.id));
+      // Pastas da conta (+ itens) — os grupos continuam existindo.
+      const ownFolderIds = (
+        await db.select({ id: schema.groupFolders.id }).from(schema.groupFolders).where(eq(schema.groupFolders.userId, user.id))
+      ).map((f) => f.id);
+      if (ownFolderIds.length > 0) {
+        await db.delete(schema.groupFolderItems).where(inArray(schema.groupFolderItems.folderId, ownFolderIds));
+      }
+      await db.delete(schema.groupFolders).where(eq(schema.groupFolders.userId, user.id));
+      await db.delete(schema.serverReports).where(eq(schema.serverReports.reporterId, user.id));
+      await db.delete(schema.calls).where(or(eq(schema.calls.callerId, user.id), eq(schema.calls.calleeId, user.id)));
+      await db.delete(schema.notifications).where(eq(schema.notifications.userId, user.id));
       // 8. Tokens OAuth2 da conta (acesso/bot) e códigos pendentes.
       await db.delete(schema.oauthTokens).where(eq(schema.oauthTokens.userId, user.id));
       await db.delete(schema.oauthCodes).where(eq(schema.oauthCodes.userId, user.id));
@@ -2348,7 +3166,7 @@ export const Actions = {
   }),
 
   saveRoom: defineAction({
-    description: "Creates or edits a room (linked text + voice) with optional tag-restricted access. Only group members can do it.",
+    description: "Creates or edits a room (linked text + voice) with optional tag-restricted access. Only the group admin or a member with tag-edit permission can do it.",
     request: z.object({
       groupId: z.string().min(1),
       roomId: z.string().nullable(),
@@ -2360,7 +3178,7 @@ export const Actions = {
     response: z.object({ roomId: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireGroupMember(user.id, args.groupId);
+      await requireTagEditor(user.id, args.groupId);
       let roomId = args.roomId;
       if (roomId) {
         await db
@@ -2396,12 +3214,12 @@ export const Actions = {
   }),
 
   deleteRoom: defineAction({
-    description: "Deletes a room and its messages; a group always keeps at least one room. Only group members can do it.",
+    description: "Deletes a room and its messages; a group always keeps at least one room. Only the group admin or a member with tag-edit permission can do it.",
     request: z.object({ groupId: z.string().min(1), roomId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireGroupMember(user.id, args.groupId);
+      await requireTagEditor(user.id, args.groupId);
       const rooms = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
       if (rooms.length <= 1) throw new Error("O grupo precisa de pelo menos uma sala.");
       await db.delete(schema.messages).where(eq(schema.messages.roomId, args.roomId));
@@ -2426,21 +3244,7 @@ export const Actions = {
       // Avisa quem está conectado no grupo antes de apagar (o cliente
       // web recarrega o estado pela resposta; bots recebem o evento).
       broadcastToGroup(args.groupId, "GROUP_DELETE", { group_id: args.groupId });
-      const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId))).map((r) => r.id);
-      if (roomIds.length > 0) {
-        await db.delete(schema.messages).where(inArray(schema.messages.roomId, roomIds));
-        await db.delete(schema.roomTags).where(inArray(schema.roomTags.roomId, roomIds));
-        await db.delete(schema.voiceParticipants).where(inArray(schema.voiceParticipants.roomId, roomIds));
-        await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.roomId, roomIds));
-        await db.delete(schema.typingIndicators).where(inArray(schema.typingIndicators.roomId, roomIds));
-      }
-      await db.delete(schema.memberTags).where(eq(schema.memberTags.groupId, args.groupId));
-      await db.delete(schema.members).where(eq(schema.members.groupId, args.groupId));
-      await db.delete(schema.tags).where(eq(schema.tags.groupId, args.groupId));
-      await db.delete(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
-      await db.delete(schema.botMemberships).where(eq(schema.botMemberships.groupId, args.groupId));
-      await db.delete(schema.devInteractions).where(eq(schema.devInteractions.groupId, args.groupId));
-      await db.delete(schema.groups).where(eq(schema.groups.id, args.groupId));
+      await deleteGroupCascade(args.groupId);
       // Gateway (Fase 3): as conexões de quem excluiu deixam de ver o
       // grupo; os outros membros o perdem no próximo estado carregado.
       await syncIdentityGroups({ kind: "user", userId: user.id, username: user.username, displayName: user.displayName, bot: false });
@@ -2834,6 +3638,11 @@ export const Actions = {
         replyTo = t.id;
       }
       const author = args.token ? await userForToken(ctx, args.token) : null;
+      // Bloqueio: quem foi bloqueado não consegue mandar PV.
+      if (author) {
+        const recipientUserId = await userIdForPvPeer(args.peerId);
+        if (recipientUserId) await requireNotBlockedBy(recipientUserId, author.id);
+      }
       const ownedRows = await db.select().from(schema.ownedMagics);
       const usedPowers = resolveUsedPowers(args.text, new Set(ownedRows.map((o) => o.magicId)));
       await db.insert(schema.pvMessages).values({
@@ -3212,14 +4021,14 @@ export const Actions = {
     response: participantsResponse,
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireRoomMember(user.id, args.roomId);
+      await requireVoiceAccess(user.id, args.roomId);
       const now = Date.now();
       await db
         .insert(schema.voiceParticipants)
-        .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, lastSeen: now })
+        .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, lastSeen: now, userId: user.id })
         .onConflictDoUpdate({
           target: [schema.voiceParticipants.roomId, schema.voiceParticipants.peerId],
-          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now },
+          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now, userId: user.id },
         });
       // Rejoin limpo: sinais antigos endereçados a este peer (de uma
       // sessão anterior — ex. se o voiceLeave falhou na saída) não podem
@@ -3244,10 +4053,10 @@ export const Actions = {
     response: participantsResponse,
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireRoomMember(user.id, args.roomId);
+      await requireVoiceAccess(user.id, args.roomId);
       await db
         .update(schema.voiceParticipants)
-        .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0 })
+        .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0, userId: user.id })
         .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
       return { participants: await freshParticipants(ctx, args.roomId) };
     },
@@ -3259,7 +4068,7 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
             const user = await requireUser(ctx, args.token);
-      await requireRoomMember(user.id, args.roomId);
+      await requireVoiceAccess(user.id, args.roomId);
       await db
         .delete(schema.voiceParticipants)
         .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
@@ -3279,7 +4088,7 @@ export const Actions = {
     response: participantsResponse,
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
-      await requireRoomMember(user.id, args.roomId);
+      await requireVoiceAccess(user.id, args.roomId);
       return { participants: await freshParticipants(ctx, args.roomId) };
     },
   }),
@@ -3290,14 +4099,14 @@ export const Actions = {
       roomId: z.string().min(1),
       fromPeer: z.string().min(1).max(80),
       toPeer: z.string().min(1).max(80),
-      kind: z.enum(["offer", "answer", "ice"]),
+      kind: z.enum(["offer", "answer", "ice", "move", "disconnect", "call-end"]),
       payload: z.string().min(1).max(60000),
       token: z.string().min(1).max(200),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
             const user = await requireUser(ctx, args.token);
-      await requireRoomMember(user.id, args.roomId);
+      await requireVoiceAccess(user.id, args.roomId);
       await db.insert(schema.voiceSignals).values({
         roomId: args.roomId,
         fromPeer: args.fromPeer,
@@ -3320,7 +4129,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
-      await requireRoomMember(user.id, args.roomId);
+      await requireVoiceAccess(user.id, args.roomId);
       const rows = await db
         .select()
         .from(schema.voiceSignals)
@@ -3992,6 +4801,1059 @@ export const Actions = {
         broadcastPresence(m.groupId, user.id, presence);
       }
       return { presence };
+    },
+  }),
+  // -----------------------------------------------------------------------
+  // Menus de contexto estilo Discord (1.0.6): notas, apelidos, bloqueios,
+  // perfil por servidor, categorias, eventos, pastas, denúncias, chamadas
+  // 1:1, pedidos de transmissão e notificações.
+  // -----------------------------------------------------------------------
+
+  setUserNote: defineAction({
+    description: "Saves a private note about another user (max 500 chars), shown on their profile and member card. An empty note deletes it. Cannot be about yourself; the target must be an existing user.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      targetUserId: z.string().min(1),
+      note: z.string().max(500),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireTargetUser(args.targetUserId);
+      if (args.targetUserId === me.id) throw new Error("Você não pode escrever uma nota sobre si mesmo.");
+      const note = args.note.trim();
+      if (!note) {
+        await db
+          .delete(schema.userNotes)
+          .where(and(eq(schema.userNotes.ownerId, me.id), eq(schema.userNotes.targetUserId, args.targetUserId)));
+      } else {
+        await db
+          .insert(schema.userNotes)
+          .values({ ownerId: me.id, targetUserId: args.targetUserId, note, updatedAt: Date.now() })
+          .onConflictDoUpdate({
+            target: [schema.userNotes.ownerId, schema.userNotes.targetUserId],
+            set: { note, updatedAt: Date.now() },
+          });
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  setFriendNickname: defineAction({
+    description: "Saves a friend nickname for another user (max 32 chars), shown instead of their display name for you. An empty nickname deletes it. Cannot be about yourself.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      friendUserId: z.string().min(1),
+      nickname: z.string().max(32),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireTargetUser(args.friendUserId);
+      if (args.friendUserId === me.id) throw new Error("Você não pode criar um apelido para si mesmo.");
+      const nickname = args.nickname.trim();
+      if (!nickname) {
+        await db
+          .delete(schema.friendNicknames)
+          .where(and(eq(schema.friendNicknames.ownerId, me.id), eq(schema.friendNicknames.friendUserId, args.friendUserId)));
+      } else {
+        await db
+          .insert(schema.friendNicknames)
+          .values({ ownerId: me.id, friendUserId: args.friendUserId, nickname, updatedAt: Date.now() })
+          .onConflictDoUpdate({
+            target: [schema.friendNicknames.ownerId, schema.friendNicknames.friendUserId],
+            set: { nickname, updatedAt: Date.now() },
+          });
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  blockUser: defineAction({
+    description: "Blocks or ignores another user (block also refuses their private messages, friend requests, calls and stream requests; ignore only hides them for you). Switching block/ignore replaces the row. Cannot block yourself.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      targetUserId: z.string().min(1),
+      kind: z.enum(["block", "ignore"]),
+    }),
+    response: z.object({ ok: z.literal(true), state: stateResponse }),
+    async handler(ctx, args): Promise<{ ok: true; state: StateResponse }> {
+      const me = await requireUser(ctx, args.token);
+      await requireTargetUser(args.targetUserId);
+      if (args.targetUserId === me.id) throw new Error("Você não pode bloquear a si mesmo.");
+      await db
+        .insert(schema.userBlocks)
+        .values({ blockerId: me.id, blockedUserId: args.targetUserId, kind: args.kind, createdAt: Date.now() })
+        .onConflictDoUpdate({
+          target: [schema.userBlocks.blockerId, schema.userBlocks.blockedUserId],
+          set: { kind: args.kind },
+        });
+      return { ok: true as const, state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  unblockUser: defineAction({
+    description: "Removes a block or ignore on another user.",
+    request: z.object({ token: z.string().min(1).max(200), targetUserId: z.string().min(1) }),
+    response: z.object({ ok: z.literal(true), state: stateResponse }),
+    async handler(ctx, args): Promise<{ ok: true; state: StateResponse }> {
+      const me = await requireUser(ctx, args.token);
+      await db
+        .delete(schema.userBlocks)
+        .where(and(eq(schema.userBlocks.blockerId, me.id), eq(schema.userBlocks.blockedUserId, args.targetUserId)));
+      return { ok: true as const, state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  setServerNickname: defineAction({
+    description: "Sets another member's nickname in a group (shown instead of their display name in that group). Admin only; an empty nickname clears it. The target must be a member.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      targetUserId: z.string().min(1),
+      nickname: z.string().max(32),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupAdmin(me.id, args.groupId, "mudar o apelido de um membro");
+      await requireMemberOfGroup(args.targetUserId, args.groupId);
+      await upsertMemberProfile(args.groupId, args.targetUserId, { nickname: args.nickname.trim() || null });
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  setMyServerProfile: defineAction({
+    description: "Sets my own per-server profile (nickname and avatar) in a group. Either field may be null to clear it.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      nickname: z.string().trim().max(32).nullable(),
+      avatarUrl: z.string().trim().max(450000).nullable(),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      const nickname = args.nickname?.trim() || null;
+      const avatarUrl = args.avatarUrl?.trim() || null;
+      if (avatarUrl) {
+        const err = validateAvatarUrl(avatarUrl);
+        if (err) throw new Error(err);
+      }
+      await upsertMemberProfile(args.groupId, me.id, { nickname, avatarUrl });
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  updateGroup: defineAction({
+    description: "Edits a group's name (2–60 chars) and/or icon. Admin only.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      name: z.string().trim().min(2).max(60).optional(),
+      icon: z.string().min(1).max(8).optional(),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupAdmin(me.id, args.groupId, "editar o grupo");
+      const patch: { name?: string; icon?: string } = {};
+      if (args.name !== undefined) patch.name = args.name;
+      if (args.icon !== undefined) patch.icon = args.icon;
+      if (Object.keys(patch).length > 0) {
+        await db.update(schema.groups).set(patch).where(eq(schema.groups.id, args.groupId));
+      }
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  leaveGroup: defineAction({
+    description: "Leaves a group: removes my member row, tags, per-server profile, read state and settings in that group. The only admin cannot leave (transfer the Admin role or delete the group instead). When the last member leaves, the whole group is deleted.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const member = await requireGroupMember(me.id, args.groupId);
+      // Único admin não sai: alguém precisa ficar com o grupo.
+      if (await isGroupAdmin(me.id, args.groupId)) {
+        const adminTags = await db
+          .select()
+          .from(schema.tags)
+          .where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.name, "Admin")));
+        const adminTagIds = adminTags.map((t) => t.id);
+        if (adminTagIds.length > 0) {
+          const holders = await db
+            .select()
+            .from(schema.memberTags)
+            .where(and(eq(schema.memberTags.groupId, args.groupId), inArray(schema.memberTags.tagId, adminTagIds)));
+          const holderIds = new Set(holders.map((h) => h.memberId));
+          if (holderIds.size === 1 && holderIds.has(member.id)) {
+            throw new Error(
+              "Você é o único admin deste grupo. Transfira o cargo de Admin para outro membro ou exclua o grupo.",
+            );
+          }
+        }
+      }
+      await db
+        .delete(schema.memberTags)
+        .where(and(eq(schema.memberTags.groupId, args.groupId), eq(schema.memberTags.memberId, member.id)));
+      await db.delete(schema.members).where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, member.id)));
+      await db
+        .delete(schema.memberProfiles)
+        .where(and(eq(schema.memberProfiles.groupId, args.groupId), eq(schema.memberProfiles.userId, me.id)));
+      await db
+        .delete(schema.userGroupSettings)
+        .where(and(eq(schema.userGroupSettings.groupId, args.groupId), eq(schema.userGroupSettings.userId, me.id)));
+      const roomIds = (
+        await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId))
+      ).map((r) => r.id);
+      if (roomIds.length > 0) {
+        await db
+          .delete(schema.userRoomSettings)
+          .where(and(eq(schema.userRoomSettings.userId, me.id), inArray(schema.userRoomSettings.roomId, roomIds)));
+        await db
+          .delete(schema.userRoomRead)
+          .where(and(eq(schema.userRoomRead.userId, me.id), inArray(schema.userRoomRead.roomId, roomIds)));
+      }
+      // Sai das minhas pastas: o grupo some da lista, mas continua existindo.
+      const myFolderIds = (
+        await db.select({ id: schema.groupFolders.id }).from(schema.groupFolders).where(eq(schema.groupFolders.userId, me.id))
+      ).map((f) => f.id);
+      if (myFolderIds.length > 0) {
+        await db
+          .delete(schema.groupFolderItems)
+          .where(
+            and(
+              eq(schema.groupFolderItems.groupId, args.groupId),
+              inArray(schema.groupFolderItems.folderId, myFolderIds),
+            ),
+          );
+      }
+      const remaining = await db
+        .select({ id: schema.members.id })
+        .from(schema.members)
+        .where(eq(schema.members.groupId, args.groupId));
+      if (remaining.length === 0) {
+        await deleteGroupCascade(args.groupId);
+      }
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  transferAdmin: defineAction({
+    description: "Transfers the Admin role to another member: removes my Admin tag and gives it to the target. Admin only; the target must be a member. Creates the Admin tag when the group has none.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1), targetUserId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const myMember = await requireGroupAdmin(me.id, args.groupId, "transferir o cargo de Admin");
+      if (args.targetUserId === me.id) throw new Error("Você já é o admin deste grupo.");
+      const targetMember = await requireMemberOfGroup(args.targetUserId, args.groupId);
+      let adminTag = (
+        await db
+          .select()
+          .from(schema.tags)
+          .where(and(eq(schema.tags.groupId, args.groupId), eq(schema.tags.name, "Admin")))
+      )[0];
+      if (!adminTag) {
+        const tagId = `tag-admin-${Date.now()}`;
+        await db.insert(schema.tags).values({ id: tagId, groupId: args.groupId, name: "Admin", color: "rose" });
+        adminTag = { id: tagId, groupId: args.groupId, name: "Admin", color: "rose" };
+      }
+      await db
+        .delete(schema.memberTags)
+        .where(
+          and(
+            eq(schema.memberTags.groupId, args.groupId),
+            eq(schema.memberTags.memberId, myMember.id),
+            eq(schema.memberTags.tagId, adminTag.id),
+          ),
+        );
+      await db
+        .insert(schema.memberTags)
+        .values({ groupId: args.groupId, memberId: targetMember.id, tagId: adminTag.id })
+        .onConflictDoNothing();
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  createCategory: defineAction({
+    description: "Creates a room category in a group. Admin or tag-edit permission.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      name: z.string().trim().min(1).max(30),
+    }),
+    response: z.object({ categoryId: z.string(), state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireTagEditor(me.id, args.groupId);
+      const existing = await db.select().from(schema.roomCategories).where(eq(schema.roomCategories.groupId, args.groupId));
+      const categoryId = `cat-${Date.now()}-${randomHex(4)}`;
+      await db.insert(schema.roomCategories).values({
+        id: categoryId,
+        groupId: args.groupId,
+        name: args.name,
+        sort: existing.length,
+        createdAt: Date.now(),
+      });
+      return { categoryId, state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  renameCategory: defineAction({
+    description: "Renames a room category. Admin or tag-edit permission.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      categoryId: z.string().min(1),
+      name: z.string().trim().min(1).max(30),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireTagEditor(me.id, args.groupId);
+      const category = (
+        await db
+          .select()
+          .from(schema.roomCategories)
+          .where(and(eq(schema.roomCategories.groupId, args.groupId), eq(schema.roomCategories.id, args.categoryId)))
+      )[0];
+      if (!category) throw new Error("Categoria não encontrada neste grupo.");
+      await db.update(schema.roomCategories).set({ name: args.name }).where(eq(schema.roomCategories.id, args.categoryId));
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  deleteCategory: defineAction({
+    description: "Deletes a room category; its rooms become uncategorized. Admin or tag-edit permission.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1), categoryId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireTagEditor(me.id, args.groupId);
+      const category = (
+        await db
+          .select()
+          .from(schema.roomCategories)
+          .where(and(eq(schema.roomCategories.groupId, args.groupId), eq(schema.roomCategories.id, args.categoryId)))
+      )[0];
+      if (!category) throw new Error("Categoria não encontrada neste grupo.");
+      await db
+        .update(schema.rooms)
+        .set({ categoryId: null })
+        .where(eq(schema.rooms.categoryId, args.categoryId));
+      await db.delete(schema.roomCategories).where(eq(schema.roomCategories.id, args.categoryId));
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  setRoomCategory: defineAction({
+    description: "Moves a room into a category (or back to uncategorized with null). Admin or tag-edit permission; the category must belong to the group.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      roomId: z.string().min(1),
+      categoryId: z.string().nullable(),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireTagEditor(me.id, args.groupId);
+      const room = (
+        await db
+          .select()
+          .from(schema.rooms)
+          .where(and(eq(schema.rooms.groupId, args.groupId), eq(schema.rooms.id, args.roomId)))
+      )[0];
+      if (!room) throw new Error("Sala não encontrada neste grupo.");
+      if (args.categoryId !== null) {
+        const category = (
+          await db
+            .select()
+            .from(schema.roomCategories)
+            .where(and(eq(schema.roomCategories.groupId, args.groupId), eq(schema.roomCategories.id, args.categoryId)))
+        )[0];
+        if (!category) throw new Error("Categoria não encontrada neste grupo.");
+      }
+      await db.update(schema.rooms).set({ categoryId: args.categoryId }).where(eq(schema.rooms.id, args.roomId));
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  setRoomMuted: defineAction({
+    description: "Mutes or unmutes one room for me.",
+    request: z.object({ token: z.string().min(1).max(200), roomId: z.string().min(1), muted: z.boolean() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireRoomMember(me.id, args.roomId);
+      await db
+        .insert(schema.userRoomSettings)
+        .values({ userId: me.id, roomId: args.roomId, muted: args.muted ? 1 : 0 })
+        .onConflictDoUpdate({
+          target: [schema.userRoomSettings.userId, schema.userRoomSettings.roomId],
+          set: { muted: args.muted ? 1 : 0 },
+        });
+      return { ok: true as const };
+    },
+  }),
+
+  markRoomRead: defineAction({
+    description: "Marks one room as read for me (clears its unread badge).",
+    request: z.object({ token: z.string().min(1).max(200), roomId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireRoomMember(me.id, args.roomId);
+      const now = Date.now();
+      await db
+        .insert(schema.userRoomRead)
+        .values({ userId: me.id, roomId: args.roomId, lastReadAt: now })
+        .onConflictDoUpdate({
+          target: [schema.userRoomRead.userId, schema.userRoomRead.roomId],
+          set: { lastReadAt: now },
+        });
+      return { ok: true as const };
+    },
+  }),
+
+  markGroupRead: defineAction({
+    description: "Marks every room of a group as read for me.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      const rooms = await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
+      const now = Date.now();
+      for (const r of rooms) {
+        await db
+          .insert(schema.userRoomRead)
+          .values({ userId: me.id, roomId: r.id, lastReadAt: now })
+          .onConflictDoUpdate({
+            target: [schema.userRoomRead.userId, schema.userRoomRead.roomId],
+            set: { lastReadAt: now },
+          });
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  setGroupMute: defineAction({
+    description: "Mutes a group for me until a timestamp (null clears the mute).",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      mutedUntil: z.number().int().nullable(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      await upsertGroupSettings(me.id, args.groupId, { mutedUntil: args.mutedUntil });
+      return { ok: true as const };
+    },
+  }),
+
+  setGroupNotifications: defineAction({
+    description: "Sets my notification level for a group: all, mentions only, or none.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      level: z.enum(["all", "mentions", "none"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      await upsertGroupSettings(me.id, args.groupId, { notifications: args.level });
+      return { ok: true as const };
+    },
+  }),
+
+  setHideMutedChannels: defineAction({
+    description: "Hides or shows muted channels of a group for me.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1), hide: z.boolean() }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      await upsertGroupSettings(me.id, args.groupId, { hideMutedChannels: args.hide ? 1 : 0 });
+      return { ok: true as const };
+    },
+  }),
+
+  createEvent: defineAction({
+    description: "Creates a group event (name, optional room and description, start in the future). Any member can create one.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      roomId: z.string().nullable().optional(),
+      name: z.string().trim().min(1).max(80),
+      description: z.string().trim().max(500).optional(),
+      startsAt: z.number().int(),
+    }),
+    response: z.object({ eventId: z.string(), state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      if (args.startsAt <= Date.now()) throw new Error("O evento precisa começar no futuro.");
+      const roomId = args.roomId ?? null;
+      if (roomId !== null) {
+        const room = (
+          await db
+            .select()
+            .from(schema.rooms)
+            .where(and(eq(schema.rooms.groupId, args.groupId), eq(schema.rooms.id, roomId)))
+        )[0];
+        if (!room) throw new Error("Sala não encontrada neste grupo.");
+      }
+      const eventId = `evt-${Date.now()}-${randomHex(4)}`;
+      await db.insert(schema.groupEvents).values({
+        id: eventId,
+        groupId: args.groupId,
+        roomId,
+        name: args.name,
+        description: args.description ?? "",
+        startsAt: args.startsAt,
+        createdBy: me.id,
+        createdAt: Date.now(),
+      });
+      return { eventId, state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  deleteEvent: defineAction({
+    description: "Deletes a group event (and its RSVPs). The creator or a group admin can do it.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1), eventId: z.string().min(1) }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      const event = (
+        await db
+          .select()
+          .from(schema.groupEvents)
+          .where(and(eq(schema.groupEvents.groupId, args.groupId), eq(schema.groupEvents.id, args.eventId)))
+      )[0];
+      if (!event) throw new Error("Evento não encontrado neste grupo.");
+      if (event.createdBy !== me.id && !(await isGroupAdmin(me.id, args.groupId))) {
+        throw new Error("Só quem criou o evento ou o admin pode apagá-lo.");
+      }
+      await db.delete(schema.eventRsvps).where(eq(schema.eventRsvps.eventId, args.eventId));
+      await db.delete(schema.groupEvents).where(eq(schema.groupEvents.id, args.eventId));
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  rsvpEvent: defineAction({
+    description: "RSVPs to a group event (going or interested); 'none' removes the RSVP. Only group members can RSVP.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      eventId: z.string().min(1),
+      status: z.enum(["going", "interested", "none"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      const event = (await db.select().from(schema.groupEvents).where(eq(schema.groupEvents.id, args.eventId)))[0];
+      if (!event) throw new Error("Evento não encontrado.");
+      await requireGroupMember(me.id, event.groupId);
+      if (args.status === "none") {
+        await db
+          .delete(schema.eventRsvps)
+          .where(and(eq(schema.eventRsvps.eventId, args.eventId), eq(schema.eventRsvps.userId, me.id)));
+      } else {
+        await db
+          .insert(schema.eventRsvps)
+          .values({ eventId: args.eventId, userId: me.id, status: args.status })
+          .onConflictDoUpdate({
+            target: [schema.eventRsvps.eventId, schema.eventRsvps.userId],
+            set: { status: args.status },
+          });
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  reportServer: defineAction({
+    description: "Reports a group to the moderators (reason + optional details). Any member can report.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      reason: z.string().trim().min(1).max(80),
+      details: z.string().trim().max(500).optional(),
+    }),
+    response: z.object({ ok: z.literal(true), reportId: z.string() }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      const reportId = `rep-${Date.now()}-${randomHex(4)}`;
+      await db.insert(schema.serverReports).values({
+        id: reportId,
+        groupId: args.groupId,
+        reporterId: me.id,
+        reason: args.reason,
+        details: args.details ?? "",
+        status: "open",
+        createdAt: Date.now(),
+      });
+      return { ok: true as const, reportId };
+    },
+  }),
+
+  listServerReports: defineAction({
+    description: "Lists a group's reports (newest first). Admin only.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1) }),
+    response: z.object({
+      reports: z.array(
+        z.object({
+          id: z.string(),
+          reporterId: z.string(),
+          reporterName: z.string(),
+          reason: z.string(),
+          details: z.string(),
+          status: z.string(),
+          createdAt: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupAdmin(me.id, args.groupId, "ver as denúncias do grupo");
+      const rows = await db
+        .select()
+        .from(schema.serverReports)
+        .where(eq(schema.serverReports.groupId, args.groupId))
+        .orderBy(desc(schema.serverReports.createdAt));
+      const users = await db.select({ id: schema.users.id, displayName: schema.users.displayName }).from(schema.users);
+      const nameById = new Map(users.map((u) => [u.id, u.displayName]));
+      return {
+        reports: rows.map((r) => ({
+          id: r.id,
+          reporterId: r.reporterId,
+          reporterName: nameById.get(r.reporterId) ?? r.reporterId,
+          reason: r.reason,
+          details: r.details,
+          status: r.status,
+          createdAt: r.createdAt,
+        })),
+      };
+    },
+  }),
+
+  resolveServerReport: defineAction({
+    description: "Resolves or dismisses a group's report. Admin only.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      reportId: z.string().min(1),
+      status: z.enum(["resolved", "dismissed"]),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupAdmin(me.id, args.groupId, "resolver as denúncias do grupo");
+      const report = (
+        await db
+          .select()
+          .from(schema.serverReports)
+          .where(and(eq(schema.serverReports.groupId, args.groupId), eq(schema.serverReports.id, args.reportId)))
+      )[0];
+      if (!report) throw new Error("Denúncia não encontrada neste grupo.");
+      await db.update(schema.serverReports).set({ status: args.status }).where(eq(schema.serverReports.id, args.reportId));
+      return { ok: true as const };
+    },
+  }),
+
+  createGroupFolder: defineAction({
+    description: "Creates a group folder for me (organizes my group list).",
+    request: z.object({ token: z.string().min(1).max(200), name: z.string().trim().min(1).max(30) }),
+    response: z.object({ folderId: z.string() }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const existing = await db.select().from(schema.groupFolders).where(eq(schema.groupFolders.userId, me.id));
+      const folderId = `fld-${Date.now()}-${randomHex(4)}`;
+      await db.insert(schema.groupFolders).values({
+        id: folderId,
+        userId: me.id,
+        name: args.name,
+        sort: existing.length,
+        createdAt: Date.now(),
+      });
+      return { folderId };
+    },
+  }),
+
+  renameGroupFolder: defineAction({
+    description: "Renames one of my group folders. Only the owner can do it.",
+    request: z.object({ token: z.string().min(1).max(200), folderId: z.string().min(1), name: z.string().trim().min(1).max(30) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      const folder = (
+        await db
+          .select()
+          .from(schema.groupFolders)
+          .where(and(eq(schema.groupFolders.id, args.folderId), eq(schema.groupFolders.userId, me.id)))
+      )[0];
+      if (!folder) throw new Error("Pasta não encontrada.");
+      await db.update(schema.groupFolders).set({ name: args.name }).where(eq(schema.groupFolders.id, args.folderId));
+      return { ok: true as const };
+    },
+  }),
+
+  deleteGroupFolder: defineAction({
+    description: "Deletes one of my group folders (its items go away; the groups keep existing, without a folder). Only the owner can do it.",
+    request: z.object({ token: z.string().min(1).max(200), folderId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      const folder = (
+        await db
+          .select()
+          .from(schema.groupFolders)
+          .where(and(eq(schema.groupFolders.id, args.folderId), eq(schema.groupFolders.userId, me.id)))
+      )[0];
+      if (!folder) throw new Error("Pasta não encontrada.");
+      await db.delete(schema.groupFolderItems).where(eq(schema.groupFolderItems.folderId, args.folderId));
+      await db.delete(schema.groupFolders).where(eq(schema.groupFolders.id, args.folderId));
+      return { ok: true as const };
+    },
+  }),
+
+  moveGroupToFolder: defineAction({
+    description: "Moves a group into one of my folders (null removes it from any folder). I must be a member of the group and the folder (when given) must be mine.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      folderId: z.string().nullable(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      if (args.folderId !== null) {
+        const folder = (
+          await db
+            .select()
+            .from(schema.groupFolders)
+            .where(and(eq(schema.groupFolders.id, args.folderId), eq(schema.groupFolders.userId, me.id)))
+        )[0];
+        if (!folder) throw new Error("Pasta não encontrada.");
+      }
+      // Sai de qualquer pasta anterior (só as minhas).
+      const myFolderIds = (
+        await db.select({ id: schema.groupFolders.id }).from(schema.groupFolders).where(eq(schema.groupFolders.userId, me.id))
+      ).map((f) => f.id);
+      if (myFolderIds.length > 0) {
+        await db
+          .delete(schema.groupFolderItems)
+          .where(
+            and(eq(schema.groupFolderItems.groupId, args.groupId), inArray(schema.groupFolderItems.folderId, myFolderIds)),
+          );
+      }
+      if (args.folderId !== null) {
+        const siblings = await db
+          .select()
+          .from(schema.groupFolderItems)
+          .where(eq(schema.groupFolderItems.folderId, args.folderId));
+        await db.insert(schema.groupFolderItems).values({
+          folderId: args.folderId,
+          groupId: args.groupId,
+          sort: siblings.length,
+        });
+      }
+      return { ok: true as const };
+    },
+  }),
+
+  requestStream: defineAction({
+    description: "Asks another user to stream (go live): they get a stream-request notification. The target must share a group with me or be my friend, and must not have blocked me.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      targetUserId: z.string().min(1),
+      groupId: z.string().optional(),
+      roomId: z.string().optional(),
+    }),
+    response: z.object({ ok: z.literal(true), notificationId: z.string() }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const target = await requireTargetUser(args.targetUserId);
+      if (target.id === me.id) throw new Error("Você não pode pedir uma transmissão para si mesmo.");
+      await requireNotBlockedBy(target.id, me.id);
+      const myGroups = new Set(
+        (await db.select({ groupId: schema.members.groupId }).from(schema.members).where(eq(schema.members.userId, me.id))).map(
+          (r) => r.groupId,
+        ),
+      );
+      const targetGroups = await db
+        .select({ groupId: schema.members.groupId })
+        .from(schema.members)
+        .where(eq(schema.members.userId, target.id));
+      const sharesGroup = targetGroups.some((r) => myGroups.has(r.groupId));
+      let isFriend = false;
+      if (!sharesGroup) {
+        const rows = await db
+          .select()
+          .from(schema.friendships)
+          .where(
+            or(
+              and(
+                eq(schema.friendships.requesterId, me.id),
+                eq(schema.friendships.addresseeId, target.id),
+                eq(schema.friendships.status, "accepted"),
+              ),
+              and(
+                eq(schema.friendships.requesterId, target.id),
+                eq(schema.friendships.addresseeId, me.id),
+                eq(schema.friendships.status, "accepted"),
+              ),
+            ),
+          );
+        isFriend = rows.length > 0;
+      }
+      if (!sharesGroup && !isFriend) {
+        throw new Error("Vocês precisam compartilhar um grupo ou serem amigos para pedir uma transmissão.");
+      }
+      const payload: Record<string, unknown> = { fromUserId: me.id, fromName: me.displayName };
+      if (args.groupId !== undefined) payload.groupId = args.groupId;
+      if (args.roomId !== undefined) payload.roomId = args.roomId;
+      const notificationId = await createNotification(target.id, "stream-request", payload);
+      return { ok: true as const, notificationId };
+    },
+  }),
+
+  respondStreamRequest: defineAction({
+    description: "Accepts or declines a stream request notification. Only the notification owner can answer it, and only while it is pending.",
+    request: z.object({ token: z.string().min(1).max(200), notificationId: z.string().min(1), accept: z.boolean() }),
+    response: z.object({
+      ok: z.literal(true),
+      payload: z.object({
+        fromUserId: z.string(),
+        fromName: z.string(),
+        groupId: z.string().optional(),
+        roomId: z.string().optional(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const row = (await db.select().from(schema.notifications).where(eq(schema.notifications.id, args.notificationId)))[0];
+      if (!row || row.userId !== me.id) throw new Error("Notificação não encontrada.");
+      if (row.kind !== "stream-request") throw new Error("Esta notificação não é um pedido de transmissão.");
+      if (row.status !== "pending") throw new Error("Este pedido já foi respondido.");
+      await db
+        .update(schema.notifications)
+        .set({ status: args.accept ? "accepted" : "declined", readAt: Date.now() })
+        .where(eq(schema.notifications.id, args.notificationId));
+      let parsed: { fromUserId?: unknown; fromName?: unknown; groupId?: unknown; roomId?: unknown } = {};
+      try {
+        parsed = JSON.parse(row.payload) as typeof parsed;
+      } catch {
+        parsed = {};
+      }
+      const payload: { fromUserId: string; fromName: string; groupId?: string; roomId?: string } = {
+        fromUserId: typeof parsed.fromUserId === "string" ? parsed.fromUserId : "",
+        fromName: typeof parsed.fromName === "string" ? parsed.fromName : "",
+      };
+      if (typeof parsed.groupId === "string") payload.groupId = parsed.groupId;
+      if (typeof parsed.roomId === "string") payload.roomId = parsed.roomId;
+      return { ok: true as const, payload };
+    },
+  }),
+
+  listNotifications: defineAction({
+    description: "Lists my pending notifications, newest first (max 20).",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: z.object({
+      notifications: z.array(
+        z.object({
+          id: z.string(),
+          kind: z.string(),
+          payload: z.string(),
+          status: z.string(),
+          createdAt: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      return { notifications: await pendingNotifications(me.id) };
+    },
+  }),
+
+  startCall: defineAction({
+    description: "Starts a 1:1 call: creates a ringing call and a call-invite notification for the other user. A ringing/accepted call between the two of us is reused instead of duplicated. The other user must not have blocked me.",
+    request: z.object({ token: z.string().min(1).max(200), targetUserId: z.string().min(1) }),
+    response: z.object({ callId: z.string() }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const target = await requireTargetUser(args.targetUserId);
+      if (target.id === me.id) throw new Error("Você não pode ligar para si mesmo.");
+      await requireNotBlockedBy(target.id, me.id);
+      const existing = await db
+        .select()
+        .from(schema.calls)
+        .where(
+          and(
+            or(
+              and(eq(schema.calls.callerId, me.id), eq(schema.calls.calleeId, target.id)),
+              and(eq(schema.calls.callerId, target.id), eq(schema.calls.calleeId, me.id)),
+            ),
+            inArray(schema.calls.status, ["ringing", "accepted"]),
+          ),
+        );
+      if (existing[0]) return { callId: existing[0].id };
+      const callId = `call-${Date.now()}-${randomHex(4)}`;
+      await db.insert(schema.calls).values({
+        id: callId,
+        callerId: me.id,
+        calleeId: target.id,
+        status: "ringing",
+        createdAt: Date.now(),
+        endedAt: null,
+      });
+      await createNotification(target.id, "call-invite", {
+        callId,
+        fromUserId: me.id,
+        fromName: me.displayName,
+      });
+      return { callId };
+    },
+  }),
+
+  respondCall: defineAction({
+    description: "Accepts or declines an incoming 1:1 call. Only the callee can answer, and only while it is ringing.",
+    request: z.object({ token: z.string().min(1).max(200), callId: z.string().min(1), accept: z.boolean() }),
+    response: z.object({ ok: z.literal(true), status: z.enum(["accepted", "declined"]) }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const call = (await db.select().from(schema.calls).where(eq(schema.calls.id, args.callId)))[0];
+      if (!call) throw new Error("Chamada não encontrada.");
+      if (call.calleeId !== me.id) throw new Error("Só quem recebeu a chamada pode respondê-la.");
+      if (call.status !== "ringing") throw new Error("A chamada já foi respondida ou encerrada.");
+      const status: "accepted" | "declined" = args.accept ? "accepted" : "declined";
+      await db
+        .update(schema.calls)
+        .set({ status, endedAt: args.accept ? null : Date.now() })
+        .where(eq(schema.calls.id, args.callId));
+      return { ok: true as const, status };
+    },
+  }),
+
+  endCall: defineAction({
+    description: "Ends a 1:1 call (caller or callee). Best-effort: sends a call-end signal to the other party's voice peer in the call room and removes the call's voice participants.",
+    request: z.object({ token: z.string().min(1).max(200), callId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      const call = (await db.select().from(schema.calls).where(eq(schema.calls.id, args.callId)))[0];
+      if (!call) throw new Error("Chamada não encontrada.");
+      if (call.callerId !== me.id && call.calleeId !== me.id) {
+        throw new Error("Você não participa desta chamada.");
+      }
+      await db
+        .update(schema.calls)
+        .set({ status: "ended", endedAt: Date.now() })
+        .where(eq(schema.calls.id, args.callId));
+      // Sinal de fim para o outro lado (best-effort: só quando os dois
+      // peers estão na sala da chamada com user_id gravado).
+      const roomId = `call-${args.callId}`;
+      const otherId = call.callerId === me.id ? call.calleeId : call.callerId;
+      const peers = await db.select().from(schema.voiceParticipants).where(eq(schema.voiceParticipants.roomId, roomId));
+      const myPeer = peers.find((p) => p.userId === me.id);
+      const otherPeer = peers.find((p) => p.userId === otherId);
+      if (myPeer && otherPeer) {
+        await db.insert(schema.voiceSignals).values({
+          roomId,
+          fromPeer: myPeer.peerId,
+          toPeer: otherPeer.peerId,
+          kind: "call-end",
+          payload: "{}",
+          createdAt: Date.now(),
+        });
+      }
+      await db.delete(schema.voiceParticipants).where(eq(schema.voiceParticipants.roomId, roomId));
+      return { ok: true as const };
+    },
+  }),
+
+  moveVoiceUser: defineAction({
+    description: "Moves another user to a different voice room of the group (or disconnects them with null): inserts a move/disconnect signal in their current voice room, addressed to their peer. Admin or tag-edit permission; the target must be in a voice room of this group.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      groupId: z.string().min(1),
+      targetUserId: z.string().min(1),
+      toRoomId: z.string().nullable(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireTagEditor(me.id, args.groupId);
+      const roomIds = (
+        await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId))
+      ).map((r) => r.id);
+      if (roomIds.length === 0) throw new Error("O usuário não está em nenhuma sala de voz deste grupo.");
+      const current = (
+        await db
+          .select()
+          .from(schema.voiceParticipants)
+          .where(
+            and(
+              eq(schema.voiceParticipants.userId, args.targetUserId),
+              inArray(schema.voiceParticipants.roomId, roomIds),
+            ),
+          )
+      )[0];
+      if (!current) throw new Error("O usuário não está em nenhuma sala de voz deste grupo.");
+      if (args.toRoomId !== null && !roomIds.includes(args.toRoomId)) {
+        throw new Error("Sala de destino não encontrada neste grupo.");
+      }
+      await db.insert(schema.voiceSignals).values({
+        roomId: current.roomId,
+        fromPeer: "server",
+        toPeer: current.peerId,
+        kind: args.toRoomId === null ? "disconnect" : "move",
+        payload: args.toRoomId === null ? "{}" : JSON.stringify({ toRoomId: args.toRoomId }),
+        createdAt: Date.now(),
+      });
+      return { ok: true as const };
+    },
+  }),
+
+  inviteUserToGroup: defineAction({
+    description: "Invites another user to a group with a private message containing the invite link. I must be a member; the target must not have blocked me.",
+    request: z.object({ token: z.string().min(1).max(200), groupId: z.string().min(1), targetUserId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      await requireGroupMember(me.id, args.groupId);
+      const target = await requireTargetUser(args.targetUserId);
+      await requireNotBlockedBy(target.id, me.id);
+      const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId)))[0];
+      if (!group) throw new Error("Grupo não encontrado.");
+      const link = `${publicOrigin()}/invite/${group.inviteCode}`;
+      const peerId = await invitePvPeerId(me.id, target.id);
+      await sendServerPv(me.id, peerId, `Entra no meu grupo "${group.name}": ${link}`);
+      return { ok: true as const };
+    },
+  }),
+
+  dismissNotification: defineAction({
+    description: "Dismisses one of my notifications (status dismissed). Only the owner can dismiss it.",
+    request: z.object({ token: z.string().min(1).max(200), notificationId: z.string().min(1) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const me = await requireUser(ctx, args.token);
+      const row = (await db.select().from(schema.notifications).where(eq(schema.notifications.id, args.notificationId)))[0];
+      if (!row || row.userId !== me.id) throw new Error("Notificação não encontrada.");
+      await db
+        .update(schema.notifications)
+        .set({ status: "dismissed", readAt: Date.now() })
+        .where(eq(schema.notifications.id, args.notificationId));
+      return { ok: true as const };
     },
   }),
 } satisfies ActionsModule;
