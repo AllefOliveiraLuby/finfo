@@ -155,6 +155,13 @@
    "when": 1796745600007,
    "tag": "0022_user_banner_about",
    "breakpoints": true
+  },
+  {
+   "idx": 22,
+   "version": "6",
+   "when": 1796745600008,
+   "tag": "0023_share_sessions_video",
+   "breakpoints": true
   }
  ]
 }
