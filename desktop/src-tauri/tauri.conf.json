@@ -29,7 +29,7 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
-    "longDescription": "FinFo: comunidades privadas com salas de texto e voz vinculadas, grupos por convite, Tags, Loja de Powers estilo xat, Coins e trade seguro.",
+    "longDescription": "FinFo: comunidades privadas com salas de texto e voz vinculadas, grupos por convite, Tags, Loja de Powers estilo xat, Coins e chat privado.",
     "shortDescription": "FinFo \u2014 comunidades privadas com salas de texto e voz",
     "targets": [
       "nsis"
