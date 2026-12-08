@@ -114,13 +114,16 @@ export class ScreenShareSession {
     return this.room !== null;
   }
 
+  /** Se a sessão atual foi aberta com direito de publicar tela. */
+  publish = false;
+
   /** Entra na sala de tela (só assistir, por enquanto). */
-  async join(voiceRoomId: string, sessionToken: string, peerId: string): Promise<void> {
+  async join(voiceRoomId: string, sessionToken: string, peerId: string, publish = false): Promise<void> {
     if (this.room) return;
     const res = await fetch("/livekit/token", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: sessionToken, roomId: voiceRoomId, peerId }),
+      body: JSON.stringify({ token: sessionToken, roomId: voiceRoomId, peerId, publish }),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -186,6 +189,7 @@ export class ScreenShareSession {
     lk.on(RoomEvent.Disconnected, () => {
       this.room = null;
       this.roomName = null;
+      this.publish = false;
       this.screenPublication = null;
       this.remoteStreams.clear();
       this.pendingScreenAudio.clear();
@@ -193,6 +197,7 @@ export class ScreenShareSession {
     await lk.connect(url, token);
     this.room = lk;
     this.roomName = room;
+    this.publish = publish;
   }
 
   /**
@@ -245,6 +250,7 @@ export class ScreenShareSession {
     const lk = this.room;
     this.room = null;
     this.roomName = null;
+    this.publish = false;
     this.screenPublication = null;
     try {
       await lk.disconnect();

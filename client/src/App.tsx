@@ -1362,6 +1362,20 @@ type PeerConn = {
   // Nome de exibição do peer (chave do volume): o ontrack reaplica o
   // volume quando a faixa remota chega (o grafo só existe com a faixa).
   peerName: string;
+  // 1.0.7.1: mídia anexada (microfone/tela) — só para peers autenticados
+  // pela presença da voz (ou espectadores, só tela). Ver attachMedia.
+  micAttached: boolean;
+  screenAttached: boolean;
+  // 1.0.7.1b: ICEs que chegaram antes da oferta (o POST do ICE pode
+  // passar o da oferta) — sem buffer o addIceCandidate lança sem
+  // remoteDescription e o candidato se perde para sempre.
+  pendingIce: RTCIceCandidateInit[];
+  // 1.0.7.1b: id do MediaStream remoto da tela + origem (stream id) de
+  // cada faixa de áudio recebida como "voz" — o áudio da tela pode
+  // chegar antes do vídeo (ordem do ontrack não é garantida); quando o
+  // vídeo do mesmo stream chega, o áudio é movido para a tela.
+  screenStreamId: string | null;
+  remoteAudioOrigins: Map<string, string>;
 };
 
 type VoiceApi = {
@@ -1753,6 +1767,11 @@ function useVoice(
   // para sempre). Agora cada peer tem sua fila: os sinais dele são
   // processados em ordem, um por vez.
   const signalQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  // 1.0.7.1b: geração da sala — incrementada a cada join/leave/stopWatching.
+  // Sinais enfileirados antes da saída (ou de antes do join) não podem
+  // executar depois: o handleSignalInner recriaria um peer fora de
+  // qualquer sala. A fila e o inner conferem a geração antes de agir.
+  const roomGenerationRef = useRef(0);
   const mutedRef = useRef(false);
   const sharingRef = useRef(false);
   const deafenedRef = useRef(false);
@@ -1770,7 +1789,7 @@ function useVoice(
   const lkWatchJoiningRef = useRef(false);
   // Sala de tela do SFU que a sessão LiveKit atual cobre (voz ou espectador).
   const lkRoomRef = useRef<string | null>(null);
-  const analysersRef = useRef<Map<string, AnalyserNode>>(new Map());
+  const analysersRef = useRef<Map<string, { source: MediaStreamAudioSourceNode; analyser: AnalyserNode }>>(new Map());
   const audioHostRef = useRef<HTMLDivElement | null>(null);
   const selectedMicRef = useRef(selectedMicId);
   const joinInFlightRef = useRef(false);
@@ -1865,6 +1884,11 @@ function useVoice(
   const clearRemoteScreens = useCallback(() => {
     remoteScreensRef.current.clear();
     setRemoteScreens([]);
+    // 1.0.7.1b: a seleção obsoleta sobrevivia — se o mesmo peerId
+    // voltasse a transmitir noutra sala, o palco pré-selecionava a
+    // tela dele sem o usuário ter escolhido.
+    selectedScreenPeerIdRef.current = null;
+    setSelectedScreenPeerId(null);
     refreshEffectiveRemoteScreen();
   }, [refreshEffectiveRemoteScreen]);
   // participante no elemento de áudio dele. 0–100% usa o volume do
@@ -2218,11 +2242,19 @@ function useVoice(
     const ctx = ensureAudioCtx();
     if (!ctx || stream.getAudioTracks().length === 0) return;
     try {
+      // 1.0.7.1b: desconecta o par anterior antes de trocar — o
+      // MediaStreamSource antigo ficava conectado no AudioContext para
+      // sempre (vazamento cumulativo a cada rejoin/troca de microfone).
+      const prev = analysersRef.current.get(key);
+      if (prev) {
+        try { prev.source.disconnect(); } catch { /* já desconectado */ }
+        try { prev.analyser.disconnect(); } catch { /* já desconectado */ }
+      }
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
-      analysersRef.current.set(key, analyser);
+      analysersRef.current.set(key, { source: src, analyser });
     } catch {
       /* analyser is cosmetic */
     }
@@ -2390,12 +2422,22 @@ function useVoice(
   // nesse caso o chamador cai para o P2P de antes. Sem roomId, usa a sala
   // de voz atual; com roomId, entra naquela sala só para assistir
   // (modo espectador, sem publicar nada).
-  const ensureLkRoom = useCallback(async (roomId?: string): Promise<boolean> => {
+  const ensureLkRoom = useCallback(async (roomId?: string, publish = false): Promise<boolean> => {
     if (!lkConfigRef.current.configured) return false;
     const target = roomId ?? roomRef.current;
     if (!target) return false;
     if (lkRef.current?.connected) {
-      if (lkRoomRef.current === target) return true;
+      if (lkRoomRef.current === target) {
+        // 1.0.7.1: a sala já está conectada — mas com token de espectador
+        // (sem publicar) não dá para transmitir: reconecta com o token
+        // de publicação antes de publicar a tela.
+        if (!publish || lkRef.current.publish) return true;
+      }
+      // 1.0.7.1b: trocando de sala LiveKit, as telas da sala antiga não
+      // podem ficar na lista (só limpa na troca de sala — no upgrade
+      // para token de publicação, na mesma sala, as telas voltam pelo
+      // TrackSubscribed e a limpeza seria só um piscar).
+      if (lkRoomRef.current !== target) clearRemoteScreens();
       const old = lkRef.current;
       lkRef.current = null;
       lkRoomRef.current = null;
@@ -2422,7 +2464,7 @@ function useVoice(
         onQuality: (label) =>
           setShareQuality((cur) => (cur ? { ...cur, tier: `SFU · ${label}` } : cur)),
       });
-      await session.join(target, sessionToken, peerId);
+      await session.join(target, sessionToken, peerId, publish);
       lkRef.current = session;
       lkRoomRef.current = target;
       return true;
@@ -2431,7 +2473,7 @@ function useVoice(
     } finally {
       lkWatchJoiningRef.current = false;
     }
-  }, [addRemoteScreen, peerId, removeRemoteScreen]);
+  }, [addRemoteScreen, clearRemoteScreens, peerId, removeRemoteScreen]);
 
   // Quem está na sala e vê alguém transmitindo entra na sala SFU só para
   // assistir (sem publicar nada). Quem transmite já entrou em toggleShare.
@@ -2470,6 +2512,12 @@ function useVoice(
       }
       pcsRef.current.delete(remoteId);
     }
+    // 1.0.7.1b: desconecta o par source/analyser do peer (ver attachAnalyser).
+    const pair = analysersRef.current.get(remoteId);
+    if (pair) {
+      try { pair.source.disconnect(); } catch { /* já desconectado */ }
+      try { pair.analyser.disconnect(); } catch { /* já desconectado */ }
+    }
     analysersRef.current.delete(remoteId);
     removeRemoteScreen(remoteId);
   }, [removeRemoteScreen]);
@@ -2503,6 +2551,11 @@ function useVoice(
         createdAt: Date.now(),
         lastOfferAt: null,
         peerName: "",
+        micAttached: false,
+        screenAttached: false,
+        pendingIce: [],
+        screenStreamId: null,
+        remoteAudioOrigins: new Map(),
       };
       pcsRef.current.set(remoteId, entry);
 
@@ -2531,39 +2584,8 @@ function useVoice(
         }
       };
 
-      // Espectador só recebe vídeo: não manda microfone nem tela. Na voz,
-      // manda o microfone (e a tela, se estiver transmitindo).
+      // A mídia NÃO é anexada aqui: ver attachMedia (1.0.7.1).
       const sigRoom = () => roomRef.current ?? spectateRoomRef.current;
-      if (!opts?.recvOnly) {
-        const local = localStreamRef.current;
-        if (local) {
-          for (const track of local.getAudioTracks()) pc.addTrack(track, local);
-        }
-        if (screenStreamRef.current) {
-          const vt = screenStreamRef.current.getVideoTracks()[0];
-          if (vt) {
-            entry.videoSender = pc.addTrack(vt, screenStreamRef.current);
-            const sender = entry.videoSender;
-            const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
-            queueMicrotask(() => {
-              try {
-                const params = sender.getParameters();
-                params.degradationPreference = "maintain-framerate";
-                params.encodings = [{ maxBitrate: tier.bitrate, maxFramerate: tier.fps, scaleResolutionDownBy: 1 }];
-                void sender.setParameters(params);
-              } catch {
-                /* best-effort */
-              }
-            });
-          }
-          // Áudio do sistema da tela (quando a captura inclui): vai no
-          // mesmo stream do vídeo, para o outro lado saber que é áudio
-          // de tela — e não microfone.
-          const at = screenStreamRef.current.getAudioTracks()[0];
-          if (at) entry.screenAudioSender = pc.addTrack(at, screenStreamRef.current);
-        }
-      }
-
       pc.onicecandidate = (ev) => {
         const sig = sigRoom();
         if (ev.candidate && sig) {
@@ -2596,7 +2618,16 @@ function useVoice(
         // duas vezes: no <video> e no <audio> da voz, e ainda passava
         // pelo ganho do volume individual da pessoa).
         if (track.kind === "audio") {
-          const isScreenAudio = (ev.streams[0]?.getVideoTracks().length ?? 0) > 0;
+          const originStreamId = ev.streams[0]?.id ?? "";
+          // 1.0.7.1b: o áudio da tela pode chegar ANTES do vídeo (a ordem
+          // do ontrack não é garantida) — nesse caso o stream ainda não
+          // tem a faixa de vídeo e o áudio cairia na voz para sempre.
+          // Se o id do stream for o da tela (já vista), é áudio de tela
+          // mesmo sem vídeo junto; senão guarda a origem para a
+          // reclassificação quando o vídeo chegar.
+          const isScreenAudio =
+            (ev.streams[0]?.getVideoTracks().length ?? 0) > 0 ||
+            (entry.screenStreamId !== null && originStreamId === entry.screenStreamId);
           if (isScreenAudio) {
             entry.screenStream.addTrack(track);
             track.onended = () => {
@@ -2604,6 +2635,7 @@ function useVoice(
             };
           } else {
             entry.remoteStream.addTrack(track);
+            entry.remoteAudioOrigins.set(track.id, originStreamId);
             audioEl.srcObject = entry.remoteStream;
             attachAnalyser(remoteId, entry.remoteStream);
             // Não basta confiar no autoplay (ver playRemote): dá o play de
@@ -2615,6 +2647,20 @@ function useVoice(
             if (entry.peerName) applyPeerVolume(entry, entry.peerName);
           }
         } else if (track.kind === "video") {
+          const videoStreamId = ev.streams[0]?.id ?? "";
+          entry.screenStreamId = videoStreamId;
+          // Reclassifica o áudio da tela que chegou antes do vídeo:
+          // estava na voz (com volume/mudo de voz), move para a tela.
+          for (const at of Array.from(entry.remoteStream.getAudioTracks())) {
+            if (entry.remoteAudioOrigins.get(at.id) === videoStreamId) {
+              try { entry.remoteStream.removeTrack(at); } catch { /* ignore */ }
+              entry.remoteAudioOrigins.delete(at.id);
+              entry.screenStream.addTrack(at);
+              at.onended = () => {
+                try { entry.screenStream.removeTrack(at); } catch { /* ignore */ }
+              };
+            }
+          }
           entry.screenStream.addTrack(track);
           // 1.0.7: a tela entra na LISTA de telas ativas (não num slot
           // único) — com 2+ transmitindo, todas ficam disponíveis e o
@@ -2656,15 +2702,67 @@ function useVoice(
     [addRemoteScreen, applyOutputSink, applyPeerVolume, attachAnalyser, peerId, playRemote, removeRemoteScreen],
   );
 
+  // 1.0.7.1 — anexa microfone/tela a uma conexão EXISTENTE, só para peers
+  // autenticados: antes, o createPeer anexava o microfone a QUALQUER
+  // conexão criada por uma oferta recebida, então um membro do grupo
+  // podia forjar uma oferta e ouvir o microfone de outro sem ele saber
+  // (o syncPeers fechava a conexão em até 4 s, mas bastava re-ofertar).
+  // O espectador recebe só vídeo + áudio da tela, nunca o microfone.
+  const attachMedia = useCallback((entry: PeerConn, opts: { mic: boolean; screen: boolean }) => {
+    if (opts.mic && !entry.micAttached) {
+      const local = localStreamRef.current;
+      if (local) {
+        for (const track of local.getAudioTracks()) entry.pc.addTrack(track, local);
+        entry.micAttached = true;
+      }
+    }
+    if (opts.screen && !entry.screenAttached) {
+      const stream = screenStreamRef.current;
+      if (stream) {
+        const vt = stream.getVideoTracks()[0];
+        if (vt) {
+          entry.videoSender = entry.pc.addTrack(vt, stream);
+          const sender = entry.videoSender;
+          const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
+          queueMicrotask(() => {
+            try {
+              const params = sender.getParameters();
+              params.degradationPreference = "maintain-framerate";
+              params.encodings = [{ maxBitrate: tier.bitrate, maxFramerate: tier.fps, scaleResolutionDownBy: 1 }];
+              void sender.setParameters(params);
+            } catch {
+              /* best-effort */
+            }
+          });
+        }
+        // Áudio do sistema da tela (quando a captura inclui): vai no
+        // mesmo stream do vídeo, para o outro lado saber que é áudio
+        // de tela — e não microfone.
+        const at = stream.getAudioTracks()[0];
+        if (at) entry.screenAudioSender = entry.pc.addTrack(at, stream);
+        entry.screenAttached = true;
+      }
+    }
+  }, []);
+
   // Sinalização WebRTC (oferta/resposta/ICE) de uma sala. A sala vem por
   // parâmetro porque o espectador sinaliza sem estar na voz (roomRef null).
   // O corpo é handleSignalInner; o handleSignal público serializa por
   // peer (ver signalQueueRef) — nunca chame o inner direto.
   const handleSignalInner = useCallback(
     async (roomId: string, fromPeer: string, kind: string, payload: string) => {
+      // 1.0.7.1b: sinal de uma sala que já saímos (ou de antes do join):
+      // descarta — sem isto um sinal enfileirado antes do leave
+      // recriava um peer fora de qualquer sala.
+      if (roomRef.current !== roomId && spectateRoomRef.current !== roomId) return;
+      const genAtStart = roomGenerationRef.current;
       // Sinais de controle dos menus (1.0.6): tratados ANTES de criar
       // PeerConnection — nenhum deles é oferta/resposta/ICE.
       if (kind === "move" || kind === "disconnect" || kind === "call-end") {
+        // 1.0.7.1: só o servidor envia sinais de controle (fromPeer
+        // "server", via moveVoiceUser/endCall) — um peer forjando um
+        // "disconnect" derrubava outro da voz.
+        if (fromPeer !== "server") return;
         if (kind === "call-end") {
           // O outro lado encerrou a chamada 1:1: o App fecha a UI da
           // chamada e sai da sala call-*.
@@ -2695,7 +2793,32 @@ function useVoice(
             // Oferta só de vídeo (sem faixa de áudio) = espectador: marca
             // a conexão para o syncPeers não fechá-la enquanto
             // transmitimos tela para ele (ele não está na presença da voz).
-            if (!(desc.sdp ?? "").includes("m=audio")) entry.spectator = true;
+            const isSpectatorOffer = !(desc.sdp ?? "").includes("m=audio");
+            if (isSpectatorOffer) entry.spectator = true;
+            // 1.0.7.1: a mídia só vai para quem está na presença da voz
+            // (ou é espectador, que recebe só a tela). Antes, qualquer
+            // oferta forjada criava uma conexão COM o nosso microfone.
+            const inVoice = participantsRef.current.some((p) => p.peerId === fromPeer);
+            if (inVoice) {
+              attachMedia(entry, { mic: true, screen: sharingRef.current });
+            } else if (isSpectatorOffer) {
+              attachMedia(entry, { mic: false, screen: sharingRef.current });
+            } else {
+              // Oferta de um peer que ainda não apareceu na nossa lista
+              // de presença (race do join): confere no servidor — se ele
+              // está na voz, anexa na hora; senão o syncPeers anexa no
+              // próximo heartbeat (atraso de até ~4 s só nesse caso).
+              try {
+                const fresh = await api.voiceParticipants({ roomId, token: tokenRef.current ?? "" });
+                if (fresh.participants.some((p) => p.peerId === fromPeer)) {
+                  attachMedia(entry, { mic: true, screen: sharingRef.current });
+                }
+              } catch {
+                /* syncPeers resolve no próximo heartbeat */
+              }
+            }
+            // 1.0.7.1b: a sala mudou enquanto o fetch rodava — descarta.
+            if (roomGenerationRef.current !== genAtStart) return;
             const collision = entry.makingOffer || pc.signalingState === "have-local-offer";
             // Colisão de verdade: temos uma oferta local pendente (ou
             // criando uma). Em "have-remote-offer" NÃO há colisão — somos
@@ -2710,22 +2833,40 @@ function useVoice(
             // remota seria descartada em silêncio, travando a chamada.
             if (pc.signalingState === "have-local-offer") await pc.setLocalDescription({ type: "rollback" });
             await pc.setRemoteDescription(desc);
+            // Drena os ICEs que chegaram antes da oferta (ver ramo ice).
+            for (const c of entry.pendingIce.splice(0)) {
+              try { await pc.addIceCandidate(c); } catch { /* stale */ }
+            }
             await pc.setLocalDescription();
             if (pc.localDescription) {
               await api.signalSend({ roomId, fromPeer: peerId, toPeer: fromPeer, kind: "answer", payload: JSON.stringify(pc.localDescription), token: tokenRef.current ?? "" });
             }
           } else {
-            if (pc.signalingState === "have-local-offer") await pc.setRemoteDescription(desc);
+            if (pc.signalingState === "have-local-offer") {
+              await pc.setRemoteDescription(desc);
+              // Drena os ICEs que chegaram antes da resposta.
+              for (const c of entry.pendingIce.splice(0)) {
+                try { await pc.addIceCandidate(c); } catch { /* stale */ }
+              }
+            }
           }
         } else if (kind === "ice") {
           const cand = JSON.parse(payload) as RTCIceCandidateInit;
-          await pc.addIceCandidate(cand);
+          if (!pc.remoteDescription) {
+            // 1.0.7.1b: o POST do ICE pode passar o da oferta na rede —
+            // sem remoteDescription o addIceCandidate lança e o candidato
+            // se perde para sempre. Guarda e drena após o
+            // setRemoteDescription (ramos offer/answer acima).
+            if (entry.pendingIce.length < 100) entry.pendingIce.push(cand);
+          } else {
+            await pc.addIceCandidate(cand);
+          }
         }
       } catch {
         /* stale signal; presence polling keeps the call consistent */
       }
     },
-    [createPeer, peerId],
+    [attachMedia, createPeer, peerId],
   );
 
   // Fila por peer (1.0.7): enfileira os sinais de cada peer em ordem de
@@ -2734,9 +2875,15 @@ function useVoice(
   // rápidos e não travam nada (não aguardam join/leave).
   const handleSignal = useCallback(
     (roomId: string, fromPeer: string, kind: string, payload: string) => {
+      // 1.0.7.1b: a geração é capturada no enfileiramento — sinais de
+      // antes de um leave/join não executam nem depois do teardown.
+      const gen = roomGenerationRef.current;
       const prev = signalQueueRef.current.get(fromPeer) ?? Promise.resolve();
       const next = prev
-        .then(() => handleSignalInner(roomId, fromPeer, kind, payload))
+        .then(() => {
+          if (roomGenerationRef.current !== gen) return;
+          return handleSignalInner(roomId, fromPeer, kind, payload);
+        })
         .catch(() => undefined);
       signalQueueRef.current.set(fromPeer, next);
       void next.then(() => {
@@ -2751,6 +2898,9 @@ function useVoice(
       const others = list.filter((p) => p.peerId !== peerId);
       for (const p of others) {
         const entry = createPeer(p.peerId);
+        // 1.0.7.1: a mídia vai para quem está na presença da voz — aqui
+        // o peer é conhecido (está na lista), então anexa na hora.
+        attachMedia(entry, { mic: true, screen: sharingRef.current });
         applyPeerVolume(entry, p.displayName);
       }
       for (const remoteId of Array.from(pcsRef.current.keys())) {
@@ -2762,7 +2912,7 @@ function useVoice(
         if (!others.some((p) => p.peerId === remoteId) && !(entry?.spectator && entry.videoSender)) closePeer(remoteId);
       }
     },
-    [applyPeerVolume, closePeer, createPeer, peerId],
+    [applyPeerVolume, attachMedia, closePeer, createPeer, peerId],
   );
 
   // Re-oferece para um peer cuja negociação travou (1.0.7): usado pelo
@@ -2850,6 +3000,18 @@ function useVoice(
         }
         entry.videoSender = null;
       }
+      // 1.0.7.1: o áudio da tela também saía do sender — antes só o
+      // vídeo era removido e o sender de áudio morto acumulava a cada
+      // ciclo de transmitir/parar.
+      if (entry.screenAudioSender) {
+        try {
+          entry.pc.removeTrack(entry.screenAudioSender);
+        } catch {
+          /* already closed */
+        }
+        entry.screenAudioSender = null;
+      }
+      entry.screenAttached = false;
     });
     sharingRef.current = false;
     setSharing(false);
@@ -2869,7 +3031,11 @@ function useVoice(
   // da voz), mas a conexão com quem transmite e a sala SFU ficam vivas e
   // viramos espectadores daquela sala.
   const teardownRoom = useCallback(
-    async (stopMic: boolean, keepScreen = false) => {
+    async (stopMic: boolean, keepScreen = false, leaveServer = true) => {
+      // 1.0.7.1b: nova geração + fila limpa — sinais enfileirados antes
+      // da saída não podem executar depois (recriariam um peer).
+      roomGenerationRef.current += 1;
+      signalQueueRef.current.clear();
       const roomId = roomRef.current;
       roomRef.current = null;
       setVoiceRoomId(null);
@@ -2881,9 +3047,12 @@ function useVoice(
         // Para a NOSSA tela (se estávamos transmitindo), mas mantém a
         // tela remota, a conexão P2P com quem transmite e a sala SFU.
         if (sharingRef.current) stopShareInternal();
-        const keeper = remoteScreenRef.current?.peerId;
+        // 1.0.7.1b: mantém TODOS os peers com tela no ar, não só o da
+        // tela efetiva — com 2+ transmissores as outras telas sumiam e
+        // só voltavam até 4 s depois pela reconciliação.
+        const keepers = new Set(remoteScreensRef.current.keys());
         for (const remoteId of Array.from(pcsRef.current.keys())) {
-          if (remoteId !== keeper) closePeer(remoteId);
+          if (!keepers.has(remoteId)) closePeer(remoteId);
         }
         spectateRoomRef.current = roomId;
         setSpectateRoomId(roomId);
@@ -2913,14 +3082,26 @@ function useVoice(
         setSpectating(false);
         spectateRoomRef.current = null;
         setSpectateRoomId(null);
-        lastSignalRef.current = 0;
+        // 1.0.7.1b: NÃO zera mais o lastSignalRef — voltar a 0 fazia o
+        // primeiro poll do rejoin reprocessar até 100 sinais antigos
+        // (ofertas/ICE obsoletos). O join avança o cursor (prime) e o
+        // cursor sobrevive ao teardown.
       }
       if (stopMic && localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
         localStreamRef.current = null;
+        // 1.0.7.1b: desconecta todos os pares source/analyser antes de
+        // limpar (ver attachAnalyser).
+        analysersRef.current.forEach((pair) => {
+          try { pair.source.disconnect(); } catch { /* já desconectado */ }
+          try { pair.analyser.disconnect(); } catch { /* já desconectado */ }
+        });
         analysersRef.current.clear();
       }
-      if (roomId) {
+      // 1.0.7.1: quando a presença já sumiu no servidor (present:false
+      // no heartbeat), não há leave para avisar — e chamar o voiceLeave
+      // apagaria sinais pendentes (ex. o move que chegou junto).
+      if (roomId && leaveServer) {
         try {
           await api.voiceLeave({ roomId, peerId, token: tokenRef.current ?? "" });
         } catch {
@@ -2934,7 +3115,10 @@ function useVoice(
   const leave = useCallback(async () => {
     // Sair da voz com uma tela remota no ar: vira espectador em vez de
     // matar a transmissão — o microfone e a presença acabam, a tela fica.
-    if (remoteScreenRef.current) {
+    // 1.0.7.1b: a lista crua (remoteScreensRef), não a tela efetiva —
+    // transmitindo, a efetiva é null (o palco mostra a minha prévia) e
+    // o leave fazia teardown total mesmo com outro transmitindo.
+    if (remoteScreensRef.current.size > 0) {
       await teardownRoom(true, true);
       return;
     }
@@ -2946,6 +3130,9 @@ function useVoice(
   // Não toca no microfone nem na chamada de voz.
   const stopWatching = useCallback(() => {
     if (!spectatingRef.current) return;
+    // 1.0.7.1b: nova geração + fila limpa (mesmo motivo do teardownRoom).
+    roomGenerationRef.current += 1;
+    signalQueueRef.current.clear();
     spectatingRef.current = false;
     setSpectating(false);
     spectateRoomRef.current = null;
@@ -2970,17 +3157,28 @@ function useVoice(
       try {
         const entry = createPeer(sharerPeerId, { recvOnly: true });
         if (entry.pc.signalingState !== "stable") return;
-        const offer = await entry.pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: false });
-        await entry.pc.setLocalDescription(offer);
-        if (entry.pc.localDescription) {
-          await api.signalSend({
-            roomId,
-            fromPeer: peerId,
-            toPeer: sharerPeerId,
-            kind: "offer",
-            payload: JSON.stringify(entry.pc.localDescription),
-            token: tokenRef.current ?? "",
-          });
+        // 1.0.7.1b: marca makingOffer ANTES do createOffer — sem isto
+        // uma oferta remota no meio do createOffer/setLocalDescription
+        // não era detectada como colisão e uma das duas operações
+        // lançava, perdendo a oferta sem recuperação (o watchdog só
+        // existe no heartbeat da voz).
+        entry.makingOffer = true;
+        entry.lastOfferAt = Date.now();
+        try {
+          const offer = await entry.pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: false });
+          await entry.pc.setLocalDescription(offer);
+          if (entry.pc.localDescription) {
+            await api.signalSend({
+              roomId,
+              fromPeer: peerId,
+              toPeer: sharerPeerId,
+              kind: "offer",
+              payload: JSON.stringify(entry.pc.localDescription),
+              token: tokenRef.current ?? "",
+            });
+          }
+        } finally {
+          entry.makingOffer = false;
         }
       } catch {
         /* sem transmissor no momento; o palco mostra o botão de novo */
@@ -3161,6 +3359,17 @@ function useVoice(
       setVoiceRoomId(roomId);
       try {
         const res = await api.voiceJoin({ roomId, peerId, displayName: selfName, pawn: selfPawn, token: tokenRef.current ?? "" });
+        // 1.0.7.1b: nova geração da sala + avanço do cursor de sinais —
+        // descarta sinais antigos endereçados a este peerId (o peerId
+        // persiste em sessionStorage): sem isto o primeiro poll do
+        // rejoin/reload reprocessava ofertas/ICE obsoletos.
+        roomGenerationRef.current += 1;
+        try {
+          const primed = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current, token: tokenRef.current ?? "" });
+          for (const s of primed.signals) lastSignalRef.current = Math.max(lastSignalRef.current, s.id);
+        } catch {
+          /* o poll normal do heartbeat cobre */
+        }
         handleParticipantChange(res.participants);
         syncPeers(res.participants);
         maybeJoinLkWatch(res.participants);
@@ -3257,6 +3466,14 @@ function useVoice(
       try {
         const res = await api.voiceHeartbeat({ roomId, peerId, muted: mutedRef.current, sharing: sharingRef.current, token: tokenRef.current ?? "" });
         if (roomRef.current === roomId) {
+          // 1.0.7.1: a presença sumiu no servidor (expulso, chamada
+          // encerrada, move) — sai da UI da voz em vez de virar zumbi
+          // com o microfone aberto e ninguém ouvindo.
+          if (res.present === false) {
+            notify("Você saiu da sala de voz.");
+            void teardownRoom(true, false, false);
+            return;
+          }
           handleParticipantChange(res.participants);
           syncPeers(res.participants);
           maybeJoinLkWatch(res.participants);
@@ -3301,7 +3518,7 @@ function useVoice(
     const speak = window.setInterval(() => {
       const next = new Set<string>();
       const data = new Uint8Array(32);
-      analysersRef.current.forEach((analyser, key) => {
+      analysersRef.current.forEach(({ analyser }, key) => {
         analyser.getByteFrequencyData(data);
         const avg = data.reduce((a, b) => a + b, 0) / data.length;
         if (avg > 18) next.add(key);
@@ -3316,7 +3533,7 @@ function useVoice(
       window.clearInterval(sp);
       window.clearInterval(speak);
     };
-  }, [voiceRoomId, peerId, closePeer, handleParticipantChange, handleSignal, maybeJoinLkWatch, renegotiatePeer, resendOffer, syncPeers]);
+  }, [voiceRoomId, peerId, closePeer, handleParticipantChange, handleSignal, maybeJoinLkWatch, notify, renegotiatePeer, resendOffer, syncPeers, teardownRoom]);
 
   // Poll de sinalização do modo espectador (sem voz): mantém a conexão
   // P2P com quem transmite viva e recebe as respostas/ICE daquela sala.
@@ -3359,7 +3576,18 @@ function useVoice(
           await connectSpectatorTo(roomId, sharer.peerId);
         }
         for (const remoteId of Array.from(pcsRef.current.keys())) {
-          if (!sharers.some((p) => p.peerId === remoteId)) closePeer(remoteId);
+          if (!sharers.some((p) => p.peerId === remoteId)) { closePeer(remoteId); continue; }
+          // 1.0.7.1b: watchdog do espectador (mesmo do heartbeat da
+          // voz) — sem ele um peer travado em "new"/"have-local-offer"
+          // nunca se recuperava, pois o watchdog só roda na voz.
+          const entry = pcsRef.current.get(remoteId);
+          if (!entry) continue;
+          if (Date.now() - entry.createdAt < 6000) continue;
+          if (entry.pc.connectionState === "new" && entry.pc.signalingState === "stable" && !entry.makingOffer) {
+            void renegotiatePeer(remoteId);
+          } else if (entry.pc.signalingState === "have-local-offer" && entry.lastOfferAt && Date.now() - entry.lastOfferAt > 8000) {
+            void resendOffer(remoteId);
+          }
         }
       } catch {
         /* próximo ciclo tenta de novo */
@@ -3367,7 +3595,7 @@ function useVoice(
     };
     const iv = window.setInterval(reconcile, 4000);
     return () => window.clearInterval(iv);
-  }, [spectating, spectateRoomId, voiceRoomId, peerId, closePeer, connectSpectatorTo]);
+  }, [spectating, spectateRoomId, voiceRoomId, peerId, closePeer, connectSpectatorTo, renegotiatePeer, resendOffer]);
 
   // Leave cleanly when the page closes
   useEffect(() => {
@@ -3432,7 +3660,9 @@ function useVoice(
     // interno do LiveKit com ela. No web, o picker é o do navegador.
     if (lkConfigRef.current.configured) {
       try {
-        const ok = await ensureLkRoom();
+        // 1.0.7.1: transmitir exige token COM publicação (o servidor só
+        // minta canPublish para quem está na voz com aquele peerId).
+        const ok = await ensureLkRoom(undefined, true);
         if (ok && lkRef.current) {
           const pick = await openCapturePicker("start");
           if (pick.kind === "cancelled") return;
@@ -3451,7 +3681,13 @@ function useVoice(
           refreshEffectiveRemoteScreen();
           return;
         }
-      } catch {
+      } catch (e) {
+        // 1.0.7.1b: cancelamento do seletor nativo (o usuário fechou sem
+        // escolher) volta sem cair para o P2P — seria o mesmo seletor
+        // de novo. Falha após publicação parcial: despublica antes do
+        // fallback P2P, senão SFU e P2P transmitiriam ao mesmo tempo.
+        if (e instanceof DOMException && (e.name === "NotAllowedError" || e.name === "AbortError")) return;
+        try { await lkRef.current?.stopShare(); } catch { /* ignore */ }
         notify("SFU indisponível — transmitindo por conexão direta (P2P).");
       }
     }
@@ -3482,10 +3718,11 @@ function useVoice(
       setLocalScreenStream(stream);
       shareTierRef.current = SHARE_START_TIER;
       shareGoodStreakRef.current = 0;
+      // 1.0.7.1: a tela só vai para peers da voz ou espectadores
+      // conhecidos — nunca para uma conexão criada por oferta forjada.
       pcsRef.current.forEach((entry) => {
-        entry.videoSender = entry.pc.addTrack(vt, stream);
-        const at = stream.getAudioTracks()[0];
-        if (at) entry.screenAudioSender = entry.pc.addTrack(at, stream);
+        if (!entry.micAttached && !entry.spectator) return;
+        attachMedia(entry, { mic: false, screen: true });
       });
       vt.onended = () => stopShareInternal();
       sharingRef.current = true;
@@ -3494,9 +3731,30 @@ function useVoice(
       refreshEffectiveRemoteScreen();
       void applyShareTier(SHARE_START_TIER);
     } catch {
+      // 1.0.7.1b: falha DEPOIS da captura (ex.: um peer fechou no meio
+      // do addTrack) — sem isto a captura ficava ligada (indicador do
+      // sistema aceso) sem transmitir nada, e os senders parciais
+      // ficavam com faixas mortas. O cancelamento do seletor não chega
+      // aqui com stream (screenStreamRef ainda é null) — nada é parado.
+      if (!sharingRef.current && screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((t) => t.stop());
+        screenStreamRef.current = null;
+        setLocalScreenStream(null);
+        for (const entry of pcsRef.current.values()) {
+          if (entry.videoSender) {
+            try { entry.pc.removeTrack(entry.videoSender); } catch { /* already closed */ }
+            entry.videoSender = null;
+          }
+          if (entry.screenAudioSender) {
+            try { entry.pc.removeTrack(entry.screenAudioSender); } catch { /* already closed */ }
+            entry.screenAudioSender = null;
+          }
+          entry.screenAttached = false;
+        }
+      }
       notify("Compartilhamento de tela cancelado ou não suportado neste navegador.");
     }
-  }, [applyShareTier, ensureLkRoom, notify, openCapturePicker, refreshEffectiveRemoteScreen, stopShareInternal]);
+  }, [applyShareTier, attachMedia, ensureLkRoom, notify, openCapturePicker, refreshEffectiveRemoteScreen, stopShareInternal]);
 
   const toggleShare = useCallback(async () => {
     if (sharingRef.current) {
@@ -3551,9 +3809,12 @@ function useVoice(
       screenStreamRef.current = stream;
       setLocalScreenStream(stream);
       for (const entry of pcsRef.current.values()) {
+        // 1.0.7.1: só peers da voz ou espectadores recebem a tela.
+        if (!entry.micAttached && !entry.spectator) continue;
         const sender = entry.pc.getSenders().find((s) => s.track?.kind === "video");
         if (sender) void sender.replaceTrack(vt).catch(() => undefined);
         else entry.videoSender = entry.pc.addTrack(vt, stream);
+        entry.screenAttached = true;
         // Áudio do sistema da nova fonte: troca a faixa no sender que
         // já existe, ou adiciona; sem faixa nova, para o envio de áudio.
         const at = stream.getAudioTracks()[0] ?? null;
@@ -4802,6 +5063,13 @@ export function App() {
   // (o .exe antigo nega a permissão e a promessa fica pendente para
   // sempre). O palco/PiP preenche a janela com CSS; Esc ou ⛶ sai.
   const [theaterMode, setTheaterMode] = useState<"stage" | "pip" | null>(null);
+  // 1.0.7.1b: play() do vídeo remoto/PiP recusado por autoplay (a tela
+  // demora a chegar e o gesto expirou) — acende o aviso no palco e o
+  // próximo gesto (ou o botão) tenta de novo. Ver resumeScreenVideo.
+  const [screenBlocked, setScreenBlocked] = useState(false);
+  // 1.0.7.1b: timer de fallback do fullscreen — sem ref ele não podia
+  // ser cancelado e reabria o teatro depois de fechado.
+  const fsFallbackTimerRef = useRef<number | null>(null);
   // Tela fechada só para mim (estilo Discord): { peerId de quem transmite,
   // roomId }. A transmissão continua para os outros; o palco/PiP somem
   // para mim até eu clicar em "Assistir transmissão" — ou até outra
@@ -5402,9 +5670,12 @@ export function App() {
 
   // Quem transmitia parou e não há mais tela: o espectador sai sozinho,
   // sem deixar o palco preso no "Aguardando transmissão…".
+  // 1.0.7.1b: só auto-para quando a presença já carregou ao menos uma
+  // vez — no primeiro carregamento remoteSharers é [] e o efeito
+  // cancelava um "Assistir" recém-iniciado.
   useEffect(() => {
-    if (voice.spectating && visibleRemoteScreens.length === 0 && remoteSharers.length === 0) voice.stopWatching();
-  }, [voice.spectating, visibleRemoteScreens, voice.stopWatching, remoteSharers]);
+    if (voice.spectating && presenceQuery.data !== undefined && visibleRemoteScreens.length === 0 && remoteSharers.length === 0) voice.stopWatching();
+  }, [voice.spectating, visibleRemoteScreens, voice.stopWatching, remoteSharers, presenceQuery.data]);
 
   // Tela cheia do palco/PiP: acompanha o estado real (Esc sai sozinho).
   // Entrou em fullscreen de verdade: o modo teatro não é mais preciso.
@@ -5412,7 +5683,15 @@ export function App() {
     const onChange = () => {
       const fs = Boolean(document.fullscreenElement);
       setStageFullscreen(fs);
-      if (fs) setTheaterMode(null);
+      if (fs) {
+        setTheaterMode(null);
+        // 1.0.7.1b: fullscreen engatou — o fallback do teatro não precisa
+        // mais disparar.
+        if (fsFallbackTimerRef.current) {
+          window.clearTimeout(fsFallbackTimerRef.current);
+          fsFallbackTimerRef.current = null;
+        }
+      }
     };
     document.addEventListener("fullscreenchange", onChange);
     return () => document.removeEventListener("fullscreenchange", onChange);
@@ -5461,7 +5740,13 @@ export function App() {
       remoteVideoRef.current.srcObject = displayedRemoteScreen.stream;
       // Não confia só no autoPlay: ao remontar o palco (troca de aba e
       // volta) o vídeo novo pode ficar pausado e preto — play() explícito.
-      void remoteVideoRef.current.play().catch(() => undefined);
+      void remoteVideoRef.current.play().then(() => setScreenBlocked(false)).catch((e) => {
+        // 1.0.7.1b: play() recusado por autoplay fora da janela do gesto
+        // (a tela demora a chegar) — acende o aviso com retry no gesto.
+        if ((e as { name?: string } | null)?.name === "NotAllowedError") setScreenBlocked(true);
+      });
+    } else {
+      setScreenBlocked(false);
     }
   }, [displayedRemoteScreen, stageActive, stageMinimized]);
 
@@ -5474,21 +5759,49 @@ export function App() {
     if (!el) return;
     const stream = displayedRemoteScreen?.stream ?? (voice.sharing ? voice.localScreenStream : null);
     if (el.srcObject !== stream) el.srcObject = stream;
-    if (stream) void el.play().catch(() => undefined);
+    if (stream) void el.play().then(() => setScreenBlocked(false)).catch((e) => {
+      if ((e as { name?: string } | null)?.name === "NotAllowedError") setScreenBlocked(true);
+    });
   }, [voice.localScreenStream, displayedRemoteScreen, voice.sharing, stageMinimized]);
+
+  // 1.0.7.1b: vídeo da tela bloqueado por autoplay — mesmo padrão do
+  // áudio da voz (audioBlocked): o próximo gesto do usuário (ou o botão
+  // do aviso no palco) tenta o play() de novo.
+  const resumeScreenVideo = useCallback(() => {
+    for (const el of [remoteVideoRef.current, pipVideoRef.current]) {
+      if (!el || !el.srcObject) continue;
+      void el.play().then(() => setScreenBlocked(false)).catch(() => undefined);
+    }
+  }, []);
+  useEffect(() => {
+    if (!screenBlocked) return;
+    const onGesture = () => resumeScreenVideo();
+    window.addEventListener("pointerdown", onGesture);
+    window.addEventListener("keydown", onGesture);
+    return () => {
+      window.removeEventListener("pointerdown", onGesture);
+      window.removeEventListener("keydown", onGesture);
+    };
+  }, [screenBlocked, resumeScreenVideo]);
 
   // Volume do áudio da transmissão (palco e PiP): o <video> remoto toca
   // o áudio do sistema de quem transmite; o volume/mudo daqui mexe SÓ
   // nele (a voz e os sons de entrada/saída têm os próprios controles).
   // O fone escolhido em Configurações também vale para ele.
   useEffect(() => {
-    const vol = screenMuted ? 0 : screenVolume / 100;
+    // 1.0.7.1b: ensurdecido cala a tela também (antes só a voz calava);
+    // o muted é propriedade do elemento (o atributo JSX nem sempre
+    // atualiza após a montagem — o PiP podia ficar mudo, ou com som,
+    // após trocar de tela); e a troca de fone reaplica o setSinkId nos
+    // vídeos (antes só nos áudios da voz e no AudioContext).
+    const vol = voice.deafened || screenMuted ? 0 : screenVolume / 100;
     for (const el of [remoteVideoRef.current, pipVideoRef.current]) {
       if (!el) continue;
       el.volume = vol;
+      el.muted = voice.sharing && !displayedRemoteScreen;
       voice.applyOutputSink(el);
     }
-  }, [screenVolume, screenMuted, displayedRemoteScreen, voice.applyOutputSink, stageMinimized, stageActive]);
+  }, [screenVolume, screenMuted, displayedRemoteScreen, voice.applyOutputSink, voice.deafened, voice.selectedOutputId, voice.sharing, stageMinimized, stageActive]);
 
   // Tela cheia do palco ou do PiP (⛶): o container inteiro vai para
   // fullscreen — cabeçalho e botões continuam visíveis. Esc sai (o
@@ -5500,6 +5813,12 @@ export function App() {
   // preenche a janela com CSS e funciona em qualquer lugar.
   const toggleFullscreen = useCallback((el: HTMLElement | null, which: "stage" | "pip") => {
     if (!el) return;
+    // 1.0.7.1b: cancela o fallback pendente — sem isto o timer podia
+    // reabrir o teatro depois de fechado (duplo clique no ⛶, Esc).
+    if (fsFallbackTimerRef.current) {
+      window.clearTimeout(fsFallbackTimerRef.current);
+      fsFallbackTimerRef.current = null;
+    }
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => undefined);
       return;
@@ -5518,20 +5837,29 @@ export function App() {
       return;
     }
     let settled = false;
+    const clearTimer = () => {
+      if (fsFallbackTimerRef.current) {
+        window.clearTimeout(fsFallbackTimerRef.current);
+        fsFallbackTimerRef.current = null;
+      }
+    };
     const p = el.requestFullscreen() as unknown as Promise<void> | undefined;
     if (p && typeof p.then === "function") {
       void p.then(
         () => {
           settled = true;
+          clearTimer();
         },
         () => {
           settled = true;
+          clearTimer();
           // Recusado (ex.: permissão negada): teatro no lugar.
           setTheaterMode(which);
         },
       );
     }
-    window.setTimeout(() => {
+    fsFallbackTimerRef.current = window.setTimeout(() => {
+      fsFallbackTimerRef.current = null;
       if (!settled && !document.fullscreenElement) {
         // A promessa não resolveu nem rejeitou (o .exe antigo com a
         // permissão negada deixa pendente): teatro para o ⛶ fazer algo.
@@ -6273,17 +6601,9 @@ export function App() {
       }
       callEstablishedRef.current = false;
       const roomId = `call-${callId}`;
-      const me = voiceRef.current;
-      if (me?.voiceRoomId === roomId) {
-        const other = me.participants.find((p) => p.peerId !== me.peerId);
-        if (other) {
-          try {
-            await api.signalSend({ roomId, fromPeer: me.peerId, toPeer: other.peerId, kind: "call-end", payload: "{}", token: sessionToken ?? "" });
-          } catch {
-            /* o outro lado sai sozinho quando perceber a sala vazia */
-          }
-        }
-      }
+      // 1.0.7.1: o sinal "call-end" agora é inserido pelo servidor
+      // (api.endCall, fromPeer "server") — o envio direto por signalSend
+      // foi removido: o servidor rejeita kinds de controle do cliente.
       try {
         await api.endCall({ token: sessionToken ?? "", callId });
       } catch {
@@ -8235,6 +8555,17 @@ export function App() {
                     )}
                   </div>
                 </div>
+                {/* 1.0.7.1b: o play() do vídeo foi recusado por autoplay
+                    (a tela demora a chegar e o gesto expirou) — o vídeo
+                    fica preto até o próximo gesto; o botão retoma na hora. */}
+                {screenBlocked && displayedRemoteScreen && (
+                  <div className="px-3.5 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-center gap-2 text-xs">
+                    <span className="text-amber-200">O navegador bloqueou o vídeo da transmissão.</span>
+                    <button type="button" onClick={resumeScreenVideo} className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold">
+                      ▶ Ativar vídeo
+                    </button>
+                  </div>
+                )}
                 {/* Abas de transmissão (1.0.7): mais de uma pessoa transmitindo
                     — ou eu transmitindo e assistindo a outra ao mesmo tempo.
                     "Minha tela" mostra a minha prévia; cada chip mostra a
