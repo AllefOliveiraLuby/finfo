@@ -50,6 +50,7 @@ import {
 // original FinFo magics) — full data lives in ./powers
 // ---------------------------------------------------------------------------
 import { POWERS_CATALOG, COLLECTIONS, POWER_SOURCES } from "./powers";
+import { getIceServers } from "./livekit";
 
 export const MAGICS_CATALOG = POWERS_CATALOG;
 
@@ -663,8 +664,10 @@ function assertCoinsAvailable(): void {
   if (COINS_PAUSED) throw new Error(COINS_PAUSED_MESSAGE);
 }
 
-// Loja de Banners Animados (1.0.9): cada banner do catálogo custa 5.000
-// Coins. O id é o slug do catálogo do cliente (`<franquia>-<variante>`,
+// Loja de Banners Animados (1.0.9): cada banner do catálogo custava
+// 5.000 Coins. Desde a 1.0.14 os 85 banners são grátis para TODOS os
+// usuários (liberação geral) — o preço fica aqui só como referência
+// histórica. O id é o slug do catálogo do cliente (`<franquia>-<variante>`,
 // ex. dragonball-1, lol-3, cs2-1 — 85 no catálogo); o servidor valida
 // só o formato, não a lista (o catálogo vive no cliente).
 export const BANNER_PRICE = 5000;
@@ -686,32 +689,29 @@ export const ALL_BANNER_IDS: string[] = BANNER_FRANCHISE_SLUGS.flatMap((slug) =>
   [1, 2, 3, 4, 5].map((v) => `${slug}-${v}`),
 );
 
-// Banners efetivos de uma conta (1.0.11): os comprados (owned_banners)
-// + todos os 85 do catálogo quando a conta é o admin do app
-// (FINFO_ADMIN_USER_ID — mesmo resolvedor do ghostView, isAppAdmin).
-// O admin nunca paga e nunca é bloqueado por COINS_PAUSED; a posse é
-// virtual — não depende de linha em owned_banners (o buyBanner grava
-// a linha quando chamado, para ficar igual à dos demais usuários).
+// Banners efetivos de uma conta (1.0.14): os 85 do catálogo são de
+// TODOS os usuários, de graça — liberação geral decidida pelo Allef,
+// igual ao grant dos 100 primeiros para os powers. A posse é virtual
+// e não depende de linha em owned_banners (o buyBanner grava a linha
+// quando chamado, para ficar registrado como "peguei"). O admin do
+// app (FINFO_ADMIN_USER_ID) continua com tudo liberado como antes —
+// o bypass de admin e as permissões não mudam; só os banners passaram
+// a ser grátis para todos. Ninguém paga e ninguém é bloqueado por
+// COINS_PAUSED; nada debita Coins.
 export async function effectiveOwnedBanners(userId: string | null | undefined): Promise<string[]> {
   const rows = userId
     ? await db.select().from(schema.ownedBanners).where(eq(schema.ownedBanners.userId, userId))
     : [];
   const ids = new Set(rows.map((r) => r.bannerId));
-  if (await isAppAdmin(userId)) for (const id of ALL_BANNER_IDS) ids.add(id);
+  for (const id of ALL_BANNER_IDS) ids.add(id);
   return [...ids];
 }
 
-// True quando a conta possui o banner: posse registrada ou admin do app
-// (qualquer id válido do catálogo — a posse virtual vale para equipar).
+// True quando a conta possui o banner (1.0.14): qualquer id válido do
+// catálogo vale para qualquer conta — a posse virtual vale para equipar.
 export async function userOwnsBanner(userId: string, bannerId: string): Promise<boolean> {
-  if (await isAppAdmin(userId)) return validateBannerId(bannerId) === null;
-  const row = (
-    await db
-      .select()
-      .from(schema.ownedBanners)
-      .where(and(eq(schema.ownedBanners.userId, userId), eq(schema.ownedBanners.bannerId, bannerId)))
-  )[0];
-  return !!row;
+  void userId;
+  return validateBannerId(bannerId) === null;
 }
 
 // Powers efetivos de uma conta: os comprados na loja (tabela global
@@ -1140,11 +1140,11 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // Banner/"sobre mim" por usuário (migração 0022): banner e about de
   // cada conta, para o perfil próprio e o banner de cada membro.
   const userBannerById = new Map(userBannerRows.map((u) => [u.id, u]));
-  // Banners do admin (1.0.11): todos os 85 do catálogo, liberados de
-  // graça — a posse é virtual (ver effectiveOwnedBanners).
-  const myOwnedBanners = viewerIsAppAdmin
-    ? [...new Set([...ALL_BANNER_IDS, ...myOwnedBannerRows.map((r) => r.bannerId)])]
-    : myOwnedBannerRows.map((r) => r.bannerId);
+  // Banners (1.0.14): todos os 85 do catálogo, liberados de graça
+  // para TODOS os usuários — a posse é virtual (ver
+  // effectiveOwnedBanners); as linhas de owned_banners só registram
+  // os banners que cada um já "pegou" na loja.
+  const myOwnedBanners = [...new Set([...ALL_BANNER_IDS, ...myOwnedBannerRows.map((r) => r.bannerId)])];
   const serverProfileByKey = new Map(memberProfileRows.map((p) => [`${p.groupId}:${p.userId}`, p]));
   const myNotesByTarget = new Map(
     userNoteRows.filter((n) => n.ownerId === currentUserId).map((n) => [n.targetUserId, n.note]),
@@ -1381,7 +1381,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     ownedMagics: ownedIds,
     collections,
     powersFree,
-    bannersFree: viewerIsAppAdmin,
+    bannersFree: true, // 1.0.14: os 85 banners são grátis para TODOS (não só o admin).
     isAppAdmin: viewerIsAppAdmin,
     needsLgpdConsent: needsLgpdConsent(lgpdUser),
     lgpd: {
@@ -1800,6 +1800,10 @@ async function requireAdminForTag(userId: string, groupId: string, tagId: string
 // cargos pela API antiga de tags). O cargo "Admin" tem todas.
 // ---------------------------------------------------------------------------
 const ROLE_PERMISSIONS = [
+  // Administrador (1.0.14, regra do Discord): concede todas as
+  // permissões e ignora restrições de canal (quando existirem — as
+  // permissões por canal só chegam na 1.0.15).
+  "administrator",
   "createInvite",
   "manageRoles",
   "manageChannels",
@@ -1870,7 +1874,8 @@ async function roleIdsOfMember(groupId: string, memberId: string): Promise<strin
   return rows.map((r) => r.roleId);
 }
 
-// União das permissões dos cargos de um membro (o cargo Admin dá todas).
+// União das permissões dos cargos de um membro (o cargo Admin dá todas;
+// 1.0.14: um cargo com a permissão "administrator" também dá todas).
 async function memberPermissions(userId: string, groupId: string): Promise<Set<RolePermission>> {
   const out = new Set<RolePermission>();
   const roleIds = await memberRoleIds(userId, groupId);
@@ -1880,7 +1885,7 @@ async function memberPermissions(userId: string, groupId: string): Promise<Set<R
     .from(schema.roles)
     .where(and(eq(schema.roles.groupId, groupId), inArray(schema.roles.id, roleIds)));
   for (const r of roles) {
-    if (r.name === "Admin") {
+    if (r.name === "Admin" || parseRolePermissions(r.permissions).administrator === true) {
       for (const p of ROLE_PERMISSIONS) out.add(p);
       continue;
     }
@@ -1889,6 +1894,65 @@ async function memberPermissions(userId: string, groupId: string): Promise<Set<R
     }
   }
   return out;
+}
+
+// Posição do cargo mais alto de uma conta num grupo (menor position =
+// mais alto). null sem cargo. A hierarquia do Discord é de cima para
+// baixo: só se gerencia/atribui cargos ABAIXO do próprio cargo mais alto.
+// Cargos sem permissão nenhuma NÃO contam para a hierarquia — o VIP é
+// de todos (1.0.14) e ficaria acima de qualquer cargo de moderação, o
+// que daria poder de hierarquia a quem só tem o selo. É o equivalente
+// ao @everyone do Discord, que fica embaixo e não dá posição.
+async function highestRolePosition(userId: string, groupId: string): Promise<number | null> {
+  const roleIds = await memberRoleIds(userId, groupId);
+  if (roleIds.length === 0) return null;
+  const roles = await db
+    .select()
+    .from(schema.roles)
+    .where(and(eq(schema.roles.groupId, groupId), inArray(schema.roles.id, roleIds)));
+  const standing = roles.filter(
+    (r) => r.name === "Admin" || Object.keys(parseRolePermissions(r.permissions)).length > 0,
+  );
+  if (standing.length === 0) return null;
+  return Math.min(...standing.map((r) => r.position));
+}
+
+// Hierarquia (1.0.14, regra do Discord): o ator só pode gerenciar um
+// cargo estritamente ABAIXO do seu cargo mais alto (posição maior).
+// O dono do grupo e o admin do app estão acima da hierarquia e passam
+// sempre. newPosition, quando dado, é a posição para onde o cargo iria.
+async function requireRoleBelow(
+  userId: string,
+  groupId: string,
+  role: { position: number },
+  newPosition?: number,
+): Promise<void> {
+  if (await isAppAdmin(userId)) return;
+  if (await isGroupAdmin(userId, groupId)) return;
+  const highest = await highestRolePosition(userId, groupId);
+  if (highest === null) {
+    throw new Error("Você só pode gerenciar cargos abaixo do seu cargo mais alto.");
+  }
+  if (role.position <= highest || (newPosition !== undefined && newPosition <= highest)) {
+    throw new Error("Você só pode gerenciar cargos abaixo do seu cargo mais alto.");
+  }
+}
+
+// Criar/editar um cargo com a permissão Administrador exige ser
+// administrador (senão qualquer um com manageRoles cunharia um cargo
+// admin abaixo do seu e o atribuiria a si mesmo, furando a hierarquia).
+async function requireNoAdminMint(
+  userId: string,
+  groupId: string,
+  permissions: Record<string, boolean> | undefined,
+): Promise<void> {
+  if (permissions?.administrator !== true) return;
+  if (await isAppAdmin(userId)) return;
+  if (await isGroupAdmin(userId, groupId)) return;
+  const perms = await memberPermissions(userId, groupId);
+  if (!perms.has("administrator")) {
+    throw new Error("Só quem tem a permissão Administrador pode criar um cargo com Administrador.");
+  }
 }
 
 // Checagem de permissão por cargo: admin do grupo passa sempre; senão,
@@ -1934,6 +1998,25 @@ async function insertRoleRow(
     permissions: rolePermissionsJson(opts.permissions ?? {}),
   });
   return roleId;
+}
+
+// VIP para todos (1.0.14): o cargo VIP é de todos os membros de todos
+// os grupos — selo/cor âmbar, sem destravar permissão nenhuma (o VIP
+// nunca teve permissões). Garante o cargo VIP do grupo (cria se um
+// grupo legado não tiver) e o atribui ao membro — idempotente.
+async function grantVipRole(groupId: string, memberId: string): Promise<void> {
+  const existing = await db
+    .select({ id: schema.roles.id })
+    .from(schema.roles)
+    .where(and(eq(schema.roles.groupId, groupId), eq(schema.roles.name, "VIP")));
+  let vipRoleId = existing[0]?.id;
+  if (!vipRoleId) {
+    vipRoleId = await insertRoleRow(groupId, "VIP", TAG_COLOR_TO_HEX.amber!, { id: `tag-vip-${Date.now()}-${randomHex(3)}` });
+  }
+  await db
+    .insert(schema.memberRoles)
+    .values({ groupId, memberId, roleId: vipRoleId })
+    .onConflictDoNothing();
 }
 
 // Cor do cargo mais alto de um membro (menor position): o cliente pinta
@@ -2015,7 +2098,7 @@ async function visibleMemberCount(groupId: string): Promise<number> {
 
 // ---------------------------------------------------------------------------
 // Membro temporário (1.0.9): quem entra por convite temporário e não tem
-// cargo é expulso ao desconectar da voz. A expulsão apaga a linha de
+// cargo além do VIP é expulso ao desconectar da voz. A expulsão apaga a linha de
 // membro e os dados por grupo da conta (cargos, perfil por servidor,
 // silêncios e leituras) — sem apagar o grupo nem as mensagens.
 // ---------------------------------------------------------------------------
@@ -2027,8 +2110,22 @@ async function expelTemporaryMember(userId: string, groupId: string): Promise<bo
       .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
   )[0];
   if (!member || member.temporary !== 1) return false;
-  const roles = await roleIdsOfMember(groupId, member.id);
-  if (roles.length > 0) return false; // com cargo, virou permanente
+  // VIP para todos (1.0.14): o VIP é de todo mundo e NÃO conta como
+  // "ganhar cargo" — só um cargo que não seja o VIP torna o temporário
+  // permanente. Sem isso, o VIP dado na entrada mataria o convite
+  // temporário: ninguém seria expulso nunca.
+  const nonVipRoles = await db
+    .select({ roleId: schema.memberRoles.roleId })
+    .from(schema.memberRoles)
+    .innerJoin(schema.roles, eq(schema.memberRoles.roleId, schema.roles.id))
+    .where(
+      and(
+        eq(schema.memberRoles.groupId, groupId),
+        eq(schema.memberRoles.memberId, member.id),
+        ne(schema.roles.name, "VIP"),
+      ),
+    );
+  if (nonVipRoles.length > 0) return false; // com cargo (além do VIP), virou permanente
   // Só expulsa sem presença fresca na voz do grupo (quem ainda está
   // falando não é expulso no meio da chamada).
   const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, groupId))).map(
@@ -2067,7 +2164,7 @@ async function expelTemporaryMember(userId: string, groupId: string): Promise<bo
 }
 
 // Faxina periódica (chamada pelo intervalo do server.ts, a cada 5 min):
-// expulsa os membros temporários sem cargo e sem presença fresca na voz
+// expulsa os membros temporários sem cargo além do VIP e sem presença fresca na voz
 // do grupo. Cobre o crash/aba fechada sem voiceLeave — a presença some
 // sozinha após 60 s sem heartbeat e a faxina expulsa em seguida. Quem
 // entrou por convite temporário e nunca entrou na voz também é expulso
@@ -2090,11 +2187,15 @@ export async function sweepTemporaryMembers(): Promise<number> {
 // http(s) — o GIF animado é liberado, igual ao avatar (que já aceitava
 // GIF desde a 1.0.2). Emoji curto continua valendo.
 // ---------------------------------------------------------------------------
+// Ícone de grupo: data URL de até 5 MB binários (~7M de caracteres em
+// base64 + prefixo). O teto do zod nos actions (10M) é só sanidade de
+// payload — o limite semântico com a mensagem "máx. 5 MB" vive aqui,
+// para o erro que chega ao usuário dizer 5 MB.
 export function validateGroupIcon(value: string): string | null {
   if (!value) return "Ícone inválido.";
   if (value.length <= 8) return null; // emoji
   if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) {
-    return value.length <= 450000 ? null : "Ícone muito grande (máx. ~330 KB).";
+    return value.length <= 7000000 ? null : "Ícone muito grande (máx. 5 MB).";
   }
   if (/^https?:\/\/.+/i.test(value)) return null;
   return "Ícone inválido: use um emoji, uma imagem (GIF incluso) ou o link de uma imagem.";
@@ -2125,6 +2226,16 @@ function memberIdForUser(userId: string): string {
 function roleSuffix(name: string): string {
   const idx = name.indexOf(" (");
   return idx >= 0 ? name.slice(idx) : "";
+}
+
+// Nome sem o sufixo de cargo ("Nome (Fundador)" -> "Nome", 1.0.14).
+// O sufixo continua no banco nas linhas legadas — o fallback de
+// createdBy em loadState usa a linha do fundador para grupos antigos
+// sem groups.created_by — mas nunca aparece na interface nem em
+// mensagens novas.
+function stripRoleSuffix(name: string): string {
+  const idx = name.indexOf(" (");
+  return (idx >= 0 ? name.slice(0, idx) : name).trim();
 }
 
 type MemberRow = typeof schema.members.$inferSelect;
@@ -3170,7 +3281,9 @@ export const Actions = {
       for (const m of oldMessages) {
         const name = nameByGroup.get(groupByRoom.get(m.roomId) ?? "");
         if (name) {
-          await db.update(schema.messages).set({ senderName: name }).where(eq(schema.messages.id, m.id));
+          // O nome gravado na mensagem é o nome limpo (1.0.14): a linha
+          // de membro legada pode ainda ter o sufixo "(Fundador)".
+          await db.update(schema.messages).set({ senderName: stripRoleSuffix(name) }).where(eq(schema.messages.id, m.id));
         }
       }
       const updated = await db.select().from(schema.users).where(eq(schema.users.id, user.id));
@@ -3308,7 +3421,7 @@ export const Actions = {
         .values({
           roomId: args.roomId,
           senderId: sender.id,
-          senderName: sender.name,
+          senderName: stripRoleSuffix(sender.name),
           pawn: sender.pawn,
           magic,
           text: args.text,
@@ -3644,7 +3757,7 @@ export const Actions = {
     description: "Creates a new private group with its own invite code, default roles (Admin + VIP) and a main room; the supreme tier costs 2500 coins. The founder member row belongs to the creating account — a session is required.",
     request: z.object({
       name: z.string().trim().min(1).max(60),
-      icon: z.string().min(1).max(450000),
+      icon: z.string().min(1).max(10000000),
       tier: z.enum(["standard", "supreme"]),
       token: z.string().min(1).max(200),
     }),
@@ -3684,9 +3797,11 @@ export const Actions = {
       });
       const vipRoleId = await insertRoleRow(groupId, "VIP", TAG_COLOR_TO_HEX.amber!, { id: `tag-vip-${stamp}` });
       // A linha do fundador pertence a quem criou o grupo (com o nome da
-      // conta); a sessão é obrigatória, então não existe mais grupo sem dono.
+      // conta, sem sufixo — 1.0.14: o "(Fundador)" saiu do nome e virou
+      // um selo discreto no cartão de perfil); a sessão é obrigatória,
+      // então não existe mais grupo sem dono.
       const founderId = memberIdForUser(creator.id);
-      const founderName = `${creator.displayName} (Fundador)`;
+      const founderName = creator.displayName;
       await db.insert(schema.members).values({
         groupId,
         id: founderId,
@@ -3737,7 +3852,7 @@ export const Actions = {
   }),
 
   joinByInvite: defineAction({
-    description: "Joins a private group using its invite code (a row of group_invites or the group's legacy primary code). The joining account gets its own member row in the group (with its display name) if it doesn't have one yet. Expired or exhausted invites are rejected; a temporary invite marks the member as temporary (expelled on voice disconnect while roleless). A session is required — the invite alone grants nothing.",
+    description: "Joins a private group using its invite code (a row of group_invites or the group's legacy primary code). The joining account gets its own member row in the group (with its display name) if it doesn't have one yet. Expired or exhausted invites are rejected; a temporary invite marks the member as temporary (expelled on voice disconnect while having no role other than VIP). A session is required — the invite alone grants nothing.",
     request: z.object({ code: z.string().trim().min(1).max(40), token: z.string().min(1).max(200) }),
     response: z.object({ groupId: z.string(), groupName: z.string(), temporary: z.boolean(), state: stateResponse }),
     async handler(ctx, args) {
@@ -3762,6 +3877,8 @@ export const Actions = {
       // Linha nova para quem entra — sem reivindicar a linha legada do
       // fundador (isso só acontece no login).
       const member = await ensureMemberRowForUserInGroup(user, target.id, false);
+      // VIP para todos (1.0.14): quem entra já nasce com o cargo VIP.
+      await grantVipRole(target.id, member.id);
       if (temporary) {
         await db
           .update(schema.members)
@@ -3837,7 +3954,7 @@ export const Actions = {
   }),
 
   createInvite: defineAction({
-    description: "Creates a new invite for a group with Discord-style rules: expiry (30m/1h/6h/12h/1d/7d/never), max uses (1/5/10/25/50/100/unlimited) and temporary membership (joins without a role are expelled on voice disconnect). Only the group admin or a member with the createInvite role permission can do it.",
+    description: "Creates a new invite for a group with Discord-style rules: expiry (30m/1h/6h/12h/1d/7d/never), max uses (1/5/10/25/50/100/unlimited) and temporary membership (joins with no role besides VIP are expelled on voice disconnect). Only the group admin or a member with the createInvite role permission can do it.",
     request: z.object({
       groupId: z.string().min(1),
       expiresIn: z.enum(["30m", "1h", "6h", "12h", "1d", "7d", "never"]),
@@ -4177,7 +4294,7 @@ export const Actions = {
   // manda no grupo); a cor, a posição e o hoist dele podem mudar.
   // -------------------------------------------------------------------------
   createRole: defineAction({
-    description: "Creates a role in a group (name, hex color, hoist, permissions). Only the group admin or a member with the manageRoles role permission can do it.",
+    description: "Creates a role in a group (name, hex color, hoist, permissions). Only the group admin or a member with the manageRoles role permission can do it; only an administrator can create a role with the administrator permission.",
     request: z.object({
       groupId: z.string().min(1),
       name: z.string().trim().min(1).max(30),
@@ -4191,6 +4308,7 @@ export const Actions = {
       const user = await requireUser(ctx, args.token);
       await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
       if (args.name === "Admin") throw new Error("Já existe o cargo Admin neste grupo.");
+      await requireNoAdminMint(user.id, args.groupId, args.permissions);
       const roleId = await insertRoleRow(args.groupId, args.name, args.color.toLowerCase(), {
         hoist: args.hoist ?? false,
         permissions: args.permissions ?? {},
@@ -4219,6 +4337,9 @@ export const Actions = {
       if (role.name === "Admin" && args.name !== undefined && args.name !== "Admin") {
         throw new Error("O cargo Admin não pode ser renomeado.");
       }
+      // Hierarquia (1.0.14): só abaixo do próprio cargo mais alto — vale
+      // para o cargo atual e para a posição nova, se pedida.
+      await requireRoleBelow(user.id, args.groupId, role, args.position);
       const patch: { name?: string; color?: string; hoist?: number; position?: number } = {};
       if (args.name !== undefined) patch.name = args.name;
       if (args.color !== undefined) patch.color = args.color.toLowerCase();
@@ -4241,6 +4362,7 @@ export const Actions = {
       const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
       if (!role) throw new Error("Cargo não encontrado.");
       if (role.name === "Admin") throw new Error("O cargo Admin não pode ser apagado.");
+      await requireRoleBelow(user.id, args.groupId, role);
       await db.delete(schema.memberRoles).where(and(eq(schema.memberRoles.groupId, args.groupId), eq(schema.memberRoles.roleId, args.roleId)));
       await db.delete(schema.roomTags).where(eq(schema.roomTags.tagId, args.roleId));
       await db.delete(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId)));
@@ -4264,6 +4386,22 @@ export const Actions = {
         seen.add(id);
       }
       if (seen.size !== roles.length) throw new Error("A ordem precisa incluir todos os cargos do grupo.");
+      // Hierarquia (1.0.14): os cargos no nível ou acima do cargo mais
+      // alto do ator não podem mudar de lugar — só a parte de baixo da
+      // lista pode ser reordenada. O dono do grupo e o admin do app
+      // passam sempre.
+      if (!(await isAppAdmin(user.id)) && !(await isGroupAdmin(user.id, args.groupId))) {
+        const highest = await highestRolePosition(user.id, args.groupId);
+        if (highest === null) {
+          throw new Error("Você só pode gerenciar cargos abaixo do seu cargo mais alto.");
+        }
+        const atPosition = new Map(roles.map((r) => [r.position, r.id]));
+        for (let i = 0; i <= highest; i++) {
+          if (args.roleIds[i] !== atPosition.get(i)) {
+            throw new Error("Você só pode reordenar cargos abaixo do seu cargo mais alto.");
+          }
+        }
+      }
       for (let i = 0; i < args.roleIds.length; i++) {
         await db
           .update(schema.roles)
@@ -4275,7 +4413,7 @@ export const Actions = {
   }),
 
   assignRole: defineAction({
-    description: "Gives or removes a role on a group member (assign true/false; omitted toggles). Only the group admin or a member with the manageRoles role permission can do it; the Admin role itself can only be assigned or removed by an admin. Giving any role to a temporary member makes them permanent.",
+    description: "Gives or removes a role on a group member (assign true/false; omitted toggles). Only the group admin or a member with the manageRoles role permission can do it, and only for roles below their highest role; the Admin role itself can only be assigned or removed by an admin. Giving any role other than the universal VIP to a temporary member makes them permanent.",
     request: z.object({
       groupId: z.string().min(1),
       memberId: z.string().min(1),
@@ -4290,6 +4428,9 @@ export const Actions = {
       await requireAdminForTag(user.id, args.groupId, args.roleId);
       const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
       if (!role) throw new Error("Cargo não encontrado.");
+      // Hierarquia (1.0.14): só se atribui/remove cargo abaixo do
+      // próprio cargo mais alto.
+      await requireRoleBelow(user.id, args.groupId, role);
       const target = (
         await db
           .select()
@@ -4326,7 +4467,7 @@ export const Actions = {
   }),
 
   setRolePermissions: defineAction({
-    description: "Replaces a role's permissions (createInvite, manageRoles, manageChannels, kick, moveMembers, manageGroup, editTags). The Admin role always has all permissions. Only the group admin or a member with the manageRoles role permission can do it.",
+    description: "Replaces a role's permissions (administrator, createInvite, manageRoles, manageChannels, kick, moveMembers, manageGroup, editTags). The Admin role always has all permissions. Only the group admin or a member with the manageRoles role permission can do it; only below their highest role, and only an administrator can grant administrator.",
     request: z.object({
       groupId: z.string().min(1),
       roleId: z.string().min(1),
@@ -4340,6 +4481,10 @@ export const Actions = {
       const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
       if (!role) throw new Error("Cargo não encontrado.");
       if (role.name === "Admin") throw new Error("O cargo Admin já tem todas as permissões.");
+      // Hierarquia (1.0.14): só abaixo do próprio cargo mais alto; e só
+      // um administrador pode conceder a permissão Administrador.
+      await requireRoleBelow(user.id, args.groupId, role);
+      await requireNoAdminMint(user.id, args.groupId, args.permissions);
       await db
         .update(schema.roles)
         .set({ permissions: rolePermissionsJson(args.permissions) })
@@ -4425,18 +4570,17 @@ export const Actions = {
   }),
 
   buyBanner: defineAction({
-    description: "Buys an animated banner from the FinFo store catalog for 5,000 Coins and records ownership for MY account (owned_banners). Does not equip it — use setProfileBanner with \"banner:<id>\" to equip. Coins are paused while COINS_PAUSED is true, like buyMagic — EXCEPT for the app admin (FINFO_ADMIN_USER_ID), who gets every banner free, without Coins and without the pause block.",
+    description: "Gets an animated banner from the FinFo store catalog for MY account (owned_banners). Since 1.0.14 all 85 banners are free for EVERY user (like the first-100 powers grant) — no Coins are charged and COINS_PAUSED never blocks it. Does not equip it — use setProfileBanner with \"banner:<id>\" to equip. Idempotent: getting a banner twice is not an error.",
     request: z.object({ bannerId: z.string().min(1).max(80), token: z.string().max(200).optional() }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
       const fmtErr = validateBannerId(args.bannerId);
       if (fmtErr) throw new Error(fmtErr);
       const me = await requireUser(ctx, args.token);
-      // Admin do app (1.0.11): todos os banners são dele de graça — sem
-      // bloqueio de COINS_PAUSED e sem débito de Coins. A posse é
-      // registrada como a dos demais usuários.
-      const isAdmin = await isAppAdmin(me.id);
-      if (!isAdmin) assertCoinsAvailable();
+      // 1.0.14: banners grátis para todos — sem bloqueio de
+      // COINS_PAUSED e sem débito de Coins para ninguém (nem admin,
+      // nem usuário comum). A posse é registrada como antes, para
+      // ficar igual para todos os usuários.
       const already = (
         await db
           .select()
@@ -4446,28 +4590,12 @@ export const Actions = {
           )
       )[0];
       if (already) {
-        // Para o admin a compra é idempotente (ele já "possui" tudo
-        // virtualmente): devolver o estado em vez de erro.
-        if (isAdmin) return { state: await loadState(ctx, me.id) };
-        throw new Error("Você já possui este banner.");
+        // Pegar de novo o mesmo banner não dá erro (idempotente).
+        return { state: await loadState(ctx, me.id) };
       }
       await db
         .insert(schema.ownedBanners)
         .values({ userId: me.id, bannerId: args.bannerId, boughtAt: Date.now() });
-      if (!isAdmin) {
-        const prof = await getProfileRow(ctx);
-        if (!prof) throw new Error("Perfil não encontrado.");
-        if (prof.coins < BANNER_PRICE) throw new Error("Coins insuficientes!");
-        // LIMITAÇÃO HONESTA (pré-existente): o saldo de Coins é global
-        // (profile.coins — uma linha só para o app inteiro), então o
-        // débito sai desse saldo comum. A POSSE é por usuário
-        // (owned_banners), que é o que importa para equipar; saldo por
-        // conta é trabalho futuro (quando as Coins virarem pagas).
-        await db
-          .update(schema.profile)
-          .set({ coins: prof.coins - BANNER_PRICE })
-          .where(eq(schema.profile.id, 1));
-      }
       return { state: await loadState(ctx, me.id) };
     },
   }),
@@ -4633,9 +4761,10 @@ export const Actions = {
       const me = await requireUser(ctx, args.token);
       const err = validateBannerUrl(args.bannerUrl);
       if (err) throw new Error(err);
-      // Banner do catálogo só equipa com posse (owned_banners) — ou
-      // sendo o admin do app (1.0.11: todos os banners liberados); URL
-      // direta / data URL continua livre (é imagem do próprio usuário).
+      // Banner do catálogo só equipa com posse (owned_banners) — desde
+      // a 1.0.14 TODOS os banners do catálogo são de todos (posse
+      // virtual, ver userOwnsBanner); URL direta / data URL continua
+      // livre (é imagem do próprio usuário).
       if (args.bannerUrl.startsWith("banner:")) {
         const bannerId = args.bannerUrl.slice("banner:".length);
         if (!(await userOwnsBanner(me.id, bannerId))) throw new Error("Você ainda não possui este banner.");
@@ -5346,6 +5475,27 @@ export const Actions = {
         await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.id, rows.map((r) => r.id)));
       }
       return { signals: rows.map((r) => ({ id: r.id, fromPeer: r.fromPeer, kind: r.kind, payload: r.payload })) };
+    },
+  }),
+
+  getIceServers: defineAction({
+    description: "Returns the ICE servers for P2P voice: public STUN always, plus the LiveKit VPS TURN relay (short-lived credentials minted server-side) when LiveKit is configured. Any logged-in user; the TURN secret never leaves the server.",
+    request: z.object({ token: z.string().min(1).max(200) }),
+    response: z.object({
+      iceServers: z.array(
+        z.object({
+          urls: z.array(z.string()),
+          username: z.string().optional(),
+          credential: z.string().optional(),
+        }),
+      ),
+      turnConfigured: z.boolean(),
+      // Expiração unix (s) da credencial TURN; null sem TURN.
+      expiresAt: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      await requireUser(ctx, args.token);
+      return getIceServers();
     },
   }),
 
@@ -6157,7 +6307,7 @@ export const Actions = {
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
       name: z.string().trim().min(2).max(60).optional(),
-      icon: z.string().min(1).max(450000).optional(),
+      icon: z.string().min(1).max(10000000).optional(),
     }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
