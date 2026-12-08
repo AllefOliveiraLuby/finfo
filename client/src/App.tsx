@@ -2,7 +2,18 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FIELDS } from "./fields";
 import type { Actions } from "../../server/src/actions";
-import { api, type ApiResponse } from "./api";
+import { api, type ApiRequest, type ApiResponse } from "./api";
+import {
+  CategoryContextMenu,
+  FolderContextMenu,
+  GroupContextMenu,
+  RoomContextMenu,
+  UserContextMenu,
+  type GroupMenuInfo,
+  type MenuActivity,
+  type MenuGroupRef,
+  type RoomMenuInfo,
+} from "./context-menus";
 import type { LiveKitHealth, ScreenShareSession } from "./livekit";
 // Ponte do app de desktop (Electron): detecção, fontes de captura de tela
 // e áudio nativo. No web, window.finfo não existe e tudo degrada sem
@@ -319,7 +330,7 @@ function renderPowerToken(inner: string, used: Set<string>, powers: PowerCatalog
     const pawnPower = pawnSeg ? powers.find((p) => p.id === pawnSeg) : undefined;
     const isEgg = segs.includes("e");
     const everySeg = segs.find((s) => s.length === 3 && s.startsWith("e"));
-    return (
+  return (
       <span key={key} className="relative inline-flex items-center justify-center align-middle mx-0.5 w-9 h-9" title={raw}>
         <span className={`text-2xl leading-none ${pawnSeg ? (POWER_ANIMS[pawnSeg] ?? "pw-anim-bob") : "pw-anim-bob"}`}>{pawnPower ? pawnPower.icon : isEgg ? "🥚" : "👤"}</span>
         <span className={`absolute left-1/2 -translate-x-1/2 -top-1 text-[13px] leading-none -rotate-6 ${everySeg ? "pw-anim-twinkle" : "pw-anim-sway"}`}>{everySeg ? "💎" : "🎩"}</span>
@@ -1086,6 +1097,34 @@ function baseMemberName(name: string): string {
   return (idx >= 0 ? name.slice(0, idx) : name).trim();
 }
 
+// Nome exibido de um membro (1.0.6): apelido de amigo (só meu) tem
+// prioridade; o name já vem com o apelido por servidor aplicado pelo
+// servidor. Mensagens mantêm o nome gravado no envio (não passam daqui).
+function displayNameOf(m: { friendNickname?: string | null; name: string }): string {
+  return m.friendNickname ?? m.name;
+}
+
+// Data/hora curta de um evento (startsAt em ms).
+function formatEventTime(startsAt: number): string {
+  try {
+    return new Date(startsAt).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+// Payload JSON das notificações (listNotifications): campos opcionais,
+// conforme o tipo da notificação.
+type NotificationPayload = { callId?: string; fromUserId?: string; fromName?: string; groupId?: string; roomId?: string };
+function parseNotificationPayload(raw: string): NotificationPayload {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return v && typeof v === "object" ? (v as NotificationPayload) : {};
+  } catch {
+    return {};
+  }
+}
+
 function extractFirstLink(text: string): string | null {
   const m = text.match(/\bhttps?:\/\/[^\s<>"')]+/);
   return m ? m[0] : null;
@@ -1345,12 +1384,28 @@ type VoiceApi = {
   noiseReduction: boolean;
   toggleNoiseReduction: () => void;
   toggleShare: () => Promise<void>;
+  // Começa a transmitir (só o "ligar" do toggleShare): usado pelo
+  // aceite de um pedido de transmissão (1.0.6).
+  startShare: () => Promise<void>;
   registerAudioHost: (el: HTMLDivElement | null) => void;
   // Volume individual por participante (Task 8): 0–200% por nome de exibição.
   peerVolumes: Record<string, number>;
   peerMuted: Record<string, boolean>;
   setPeerVolume: (displayName: string, volume: number) => void;
   togglePeerMute: (displayName: string) => void;
+  // Menus de botão direito (1.0.6): silenciar / efeitos sonoros / vídeo
+  // por CONTA (userId), persistidos em localStorage. O volume continua
+  // por nome de exibição (sistema existente); o mudo por userId é
+  // aplicado junto no applyPeerVolume (qualquer um dos dois cala).
+  mutedUserIds: string[];
+  isUserMuted: (userId: string) => boolean;
+  toggleUserMute: (userId: string) => void;
+  soundMutedUserIds: string[];
+  isSoundMuted: (userId: string) => boolean;
+  toggleSoundMute: (userId: string) => void;
+  hiddenVideoUserIds: string[];
+  isVideoHidden: (userId: string) => boolean;
+  toggleHiddenVideo: (userId: string) => void;
   // Sons de entrada/saída da voz (Task 9): estilo Divine / estilo Chaos.
   voiceSounds: boolean;
   toggleVoiceSounds: () => void;
@@ -1418,7 +1473,32 @@ type CapturePick =
   | { kind: "choice"; id: string; audio: boolean }
   | { kind: "cancelled" };
 
-function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => void, sessionToken: string | null): VoiceApi {
+function readStoredIdList(key: string): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) ?? "[]") as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredIdList(key: string, ids: string[]): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(ids));
+  } catch {
+    /* best-effort */
+  }
+}
+
+function useVoice(
+  selfName: string,
+  selfPawn: string,
+  notify: (msg: string) => void,
+  sessionToken: string | null,
+  // Chamado quando chega o sinal "call-end" do outro lado da chamada 1:1
+  // (1.0.6): o App encerra a UI da chamada e sai da sala call-*.
+  onCallEnd?: () => void,
+): VoiceApi {
   const peerId = useRef(myPeerId()).current;
   // Sessão espelhada em ref: os callbacks de voz/sinalização leem o token
   // atual fora do render (e a privacidade do servidor exige o token em
@@ -1427,6 +1507,15 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   useEffect(() => {
     tokenRef.current = sessionToken;
   }, [sessionToken]);
+  // Sinais "move"/"disconnect"/"call-end" (menus 1.0.6): o handleSignal é
+  // definido antes de join/leave, então fala com eles por refs — os
+  // efeitos de sincronização ficam logo depois de join/leave.
+  const joinRef = useRef<((roomId: string) => Promise<void>) | null>(null);
+  const leaveRef = useRef<(() => Promise<void>) | null>(null);
+  const onCallEndRef = useRef(onCallEnd);
+  useEffect(() => {
+    onCallEndRef.current = onCallEnd;
+  }, [onCallEnd]);
   const [voiceRoomId, setVoiceRoomId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [muted, setMuted] = useState(false);
@@ -1535,6 +1624,20 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   });
   const peerVolumesRef = useRef(peerVolumes);
   const peerMutedRef = useRef(peerMuted);
+  // Menus de botão direito (1.0.6): listas por userId (conta), não por
+  // nome de exibição — o nome muda com apelido por servidor, o userId não.
+  const [mutedUserIds, setMutedUserIds] = useState<string[]>(() => readStoredIdList("finfo_muted_users"));
+  const mutedUserIdsRef = useRef(mutedUserIds);
+  const [soundMutedUserIds, setSoundMutedUserIds] = useState<string[]>(() => readStoredIdList("finfo_sound_muted_users"));
+  const soundMutedUserIdsRef = useRef(soundMutedUserIds);
+  const [hiddenVideoUserIds, setHiddenVideoUserIds] = useState<string[]>(() => readStoredIdList("finfo_hidden_videos"));
+  const hiddenVideoUserIdsRef = useRef(hiddenVideoUserIds);
+  // userId da conta de um peer (o servidor devolve userId em
+  // participants/voiceOccupants): resolve peerId -> userId pela presença.
+  const userIdForPeer = useCallback((peerId: string): string | null => {
+    const p = participantsRef.current.find((x) => x.peerId === peerId);
+    return p?.userId ?? null;
+  }, []);
   // Sons de entrada/saída (Task 9): ligados por padrão, lembrados.
   const [voiceSounds, setVoiceSounds] = useState(() => {
     try {
@@ -1633,7 +1736,11 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   const applyPeerVolume = useCallback((entry: PeerConn, displayName: string) => {
     entry.peerName = displayName;
     const vol = peerVolumesRef.current[displayName] ?? 100;
-    const muted = peerMutedRef.current[displayName] ?? false;
+    // Mudo por userId (menu de usuário 1.0.6) OU pelo mudo antigo por
+    // nome de exibição: qualquer um dos dois cala o peer.
+    const peer = participantsRef.current.find((x) => x.displayName === displayName);
+    const userMuted = peer?.userId ? mutedUserIdsRef.current.includes(peer.userId) : false;
+    const muted = (peerMutedRef.current[displayName] ?? false) || userMuted;
     const deafened = deafenedRef.current;
     // Acima de 100% o elemento sozinho não amplifica (volume máx. 1):
     // o som sai do STREAM remoto via MediaStreamSource -> GainNode.
@@ -1707,6 +1814,58 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       if (entry) applyPeerVolume(entry, displayName);
     },
     [applyPeerVolume],
+  );
+
+  // Menus de botão direito (1.0.6): mudo / efeitos sonoros / vídeo por
+  // userId, persistidos em localStorage. Ao mudar, reaplica no peer
+  // correspondente quando ele está na chamada.
+  const toggleUserMute = useCallback(
+    (userId: string) => {
+      const next = mutedUserIdsRef.current.includes(userId)
+        ? mutedUserIdsRef.current.filter((id) => id !== userId)
+        : [...mutedUserIdsRef.current, userId];
+      mutedUserIdsRef.current = next;
+      setMutedUserIds(next);
+      writeStoredIdList("finfo_muted_users", next);
+      const peer = participantsRef.current.find((x) => x.userId === userId);
+      const entry = peer ? pcsRef.current.get(peer.peerId) : undefined;
+      if (entry && entry.peerName) applyPeerVolume(entry, entry.peerName);
+    },
+    [applyPeerVolume],
+  );
+
+  const toggleSoundMute = useCallback((userId: string) => {
+    const next = soundMutedUserIdsRef.current.includes(userId)
+      ? soundMutedUserIdsRef.current.filter((id) => id !== userId)
+      : [...soundMutedUserIdsRef.current, userId];
+    soundMutedUserIdsRef.current = next;
+    setSoundMutedUserIds(next);
+    writeStoredIdList("finfo_sound_muted_users", next);
+  }, []);
+
+  const toggleHiddenVideo = useCallback(
+    (userId: string) => {
+      const hiding = !hiddenVideoUserIdsRef.current.includes(userId);
+      const next = hiding
+        ? [...hiddenVideoUserIdsRef.current, userId]
+        : hiddenVideoUserIdsRef.current.filter((id) => id !== userId);
+      hiddenVideoUserIdsRef.current = next;
+      setHiddenVideoUserIds(next);
+      writeStoredIdList("finfo_hidden_videos", next);
+      // Se eu estava assistindo à tela desta pessoa, paro na hora; ao
+      // reativar, a tela volta se a faixa de vídeo ainda estiver no ar.
+      const peer = participantsRef.current.find((x) => x.userId === userId);
+      const cur = remoteScreenRef.current;
+      if (hiding) {
+        if (peer && cur?.peerId === peer.peerId) setRemoteScreen(null);
+      } else if (peer) {
+        const entry = pcsRef.current.get(peer.peerId);
+        if (entry && entry.screenStream.getVideoTracks().length > 0) {
+          setRemoteScreen({ peerId: peer.peerId, stream: entry.screenStream });
+        }
+      }
+    },
+    [],
   );
 
   const toggleVoiceSounds = useCallback(() => {
@@ -1821,8 +1980,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   // voz), então o autoplay não bloqueia. O som usado é o escolhido em
   // Configurações → Voz e Vídeo (Divine/Chaos por padrão); "Nenhum" silencia.
   const playVoiceCue = useCallback(
-    (kind: "join" | "leave") => {
+    (kind: "join" | "leave", peerIdArg?: string) => {
       if (!voiceSoundsRef.current || deafenedRef.current) return;
+      // Menu de usuário (1.0.6): efeitos sonoros silenciados para esta
+      // pessoa não tocam (peerId -> userId pela presença da sala).
+      if (peerIdArg) {
+        const uid = participantsRef.current.find((x) => x.peerId === peerIdArg)?.userId;
+        if (uid && soundMutedUserIdsRef.current.includes(uid)) return;
+      }
       const soundId = kind === "join" ? joinSoundRef.current : leaveSoundRef.current;
       const url = VOICE_CUE_SOUNDS.find((s) => s.id === soundId)?.url ?? null;
       if (!url) return;
@@ -1868,10 +2033,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       setParticipants(next);
       if (!prev) return;
       for (const pt of next) {
-        if (pt.peerId !== peerId && !prev.some((q) => q.peerId === pt.peerId)) playVoiceCue("join");
+        if (pt.peerId !== peerId && !prev.some((q) => q.peerId === pt.peerId)) playVoiceCue("join", pt.peerId);
       }
       for (const pt of prev) {
-        if (pt.peerId !== peerId && !next.some((q) => q.peerId === pt.peerId)) playVoiceCue("leave");
+        if (pt.peerId !== peerId && !next.some((q) => q.peerId === pt.peerId)) playVoiceCue("leave", pt.peerId);
       }
     },
     [peerId, playVoiceCue],
@@ -2069,7 +2234,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     try {
       const { ScreenShareSession } = await loadLiveKit();
       const session = new ScreenShareSession({
-        onRemoteScreen: (remotePeerId, stream) => setRemoteScreen({ peerId: remotePeerId, stream }),
+        onRemoteScreen: (remotePeerId, stream) => {
+          // Vídeo desativado para esta pessoa (menu de usuário 1.0.6).
+          // No modo espectador a presença da voz está vazia e o filtro
+          // fica para o palco no App (remoteSharer); aqui vale na voz.
+          const uid = participantsRef.current.find((x) => x.peerId === remotePeerId)?.userId;
+          if (uid && hiddenVideoUserIdsRef.current.includes(uid)) return;
+          setRemoteScreen({ peerId: remotePeerId, stream });
+        },
         onRemoteScreenGone: (remotePeerId) =>
           setRemoteScreen((cur) => (cur && cur.peerId === remotePeerId ? null : cur)),
         onQuality: (label) =>
@@ -2264,6 +2436,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
           }
         } else if (track.kind === "video") {
           entry.screenStream.addTrack(track);
+          // Vídeo desativado para esta pessoa (menu de usuário 1.0.6):
+          // a transmissão dela nunca aparece para mim.
+          const sharerUserId = participantsRef.current.find((x) => x.peerId === remoteId)?.userId;
+          if (sharerUserId && hiddenVideoUserIdsRef.current.includes(sharerUserId)) return;
           setRemoteScreen({ peerId: remoteId, stream: entry.screenStream });
           track.onended = () => setRemoteScreen((cur) => (cur && cur.peerId === remoteId ? null : cur));
         }
@@ -2304,6 +2480,30 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
   // parâmetro porque o espectador sinaliza sem estar na voz (roomRef null).
   const handleSignal = useCallback(
     async (roomId: string, fromPeer: string, kind: string, payload: string) => {
+      // Sinais de controle dos menus (1.0.6): tratados ANTES de criar
+      // PeerConnection — nenhum deles é oferta/resposta/ICE.
+      if (kind === "move" || kind === "disconnect" || kind === "call-end") {
+        if (kind === "call-end") {
+          // O outro lado encerrou a chamada 1:1: o App fecha a UI da
+          // chamada e sai da sala call-*.
+          onCallEndRef.current?.();
+          return;
+        }
+        // "move"/"disconnect" só valem dentro de uma chamada de voz.
+        if (!roomRef.current) return;
+        if (kind === "disconnect") {
+          void leaveRef.current?.();
+          return;
+        }
+        try {
+          const to = (JSON.parse(payload) as { toRoomId?: string | null }).toRoomId ?? null;
+          if (to === null) void leaveRef.current?.();
+          else if (to !== roomRef.current) void joinRef.current?.(to);
+        } catch {
+          /* payload inválido; presença mantém a chamada consistente */
+        }
+        return;
+      }
       const entry = createPeer(fromPeer);
       const pc = entry.pc;
       try {
@@ -2692,6 +2892,15 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     [acquireMic, attachAnalyser, closePeer, handleParticipantChange, maybeJoinLkWatch, notify, peerId, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
   );
 
+  // Sinais "move"/"disconnect" (1.0.6): o handleSignal fala com join/leave
+  // por estas refs — sincronizadas aqui, depois das duas existirem.
+  useEffect(() => {
+    joinRef.current = join;
+  }, [join]);
+  useEffect(() => {
+    leaveRef.current = leave;
+  }, [leave]);
+
   // Troca o microfone no meio da chamada: adquire o novo dispositivo e
   // substitui a faixa em todas as conexões (replaceTrack), sem sair da
   // voz. Fora da voz, só grava a escolha para a próxima entrada. Se o
@@ -2867,11 +3076,10 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     });
   }, []);
 
-  const toggleShare = useCallback(async () => {
-    if (sharingRef.current) {
-      stopShareInternal();
-      return;
-    }
+  // Começa a transmitir (só o "ligar" do toggleShare): usado pelo aceite
+  // de um pedido de transmissão (1.0.6) e pelo botão de transmitir.
+  const startShare = useCallback(async () => {
+    if (sharingRef.current) return;
     // Go Live via SFU (LiveKit), quando configurado: abre o seletor nativo
     // de tela/janela/aba igual ao Discord e publica no SFU, que encaminha
     // para a sala. Se o SFU falhar, cai para o P2P de antes.
@@ -2941,6 +3149,14 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
       notify("Compartilhamento de tela cancelado ou não suportado neste navegador.");
     }
   }, [applyShareTier, ensureLkRoom, notify, openCapturePicker, stopShareInternal]);
+
+  const toggleShare = useCallback(async () => {
+    if (sharingRef.current) {
+      stopShareInternal();
+      return;
+    }
+    await startShare();
+  }, [startShare, stopShareInternal]);
 
   // Troca a tela/janela transmitida no meio da transmissão, sem sair da
   // voz (só no desktop — o botão só aparece lá). Reabre o seletor, para a
@@ -3114,6 +3330,7 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     noiseReduction,
     toggleNoiseReduction,
     toggleShare,
+    startShare,
     isDesktop,
     capturePicker,
     confirmCaptureSource,
@@ -3126,6 +3343,15 @@ function useVoice(selfName: string, selfPawn: string, notify: (msg: string) => v
     peerMuted,
     setPeerVolume,
     togglePeerMute,
+    mutedUserIds,
+    isUserMuted: (userId: string) => mutedUserIdsRef.current.includes(userId),
+    toggleUserMute,
+    soundMutedUserIds,
+    isSoundMuted: (userId: string) => soundMutedUserIdsRef.current.includes(userId),
+    toggleSoundMute,
+    hiddenVideoUserIds,
+    isVideoHidden: (userId: string) => hiddenVideoUserIdsRef.current.includes(userId),
+    toggleHiddenVideo,
     voiceSounds,
     toggleVoiceSounds,
     joinSound,
@@ -4276,6 +4502,65 @@ export function App() {
   // Excluir grupo (Parte 3): dois passos — primeiro clique arma a
   // confirmação, o segundo exclui de verdade.
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  // Menus de botão direito estilo Discord (1.0.6).
+  const [userMenu, setUserMenu] = useState<{ x: number; y: number; member: Member; groupId: string | null; voiceRoomId: string | null } | null>(null);
+  const [groupMenu, setGroupMenu] = useState<{ x: number; y: number; group: Group } | null>(null);
+  const [roomMenu, setRoomMenu] = useState<{ x: number; y: number; room: Group["rooms"][number]; group: Group } | null>(null);
+  const [folderMenu, setFolderMenu] = useState<{ x: number; y: number; folderId: string; folderName: string } | null>(null);
+  const [categoryMenu, setCategoryMenu] = useState<{ x: number; y: number; groupId: string; categoryId: string; categoryName: string } | null>(null);
+  const [verifyMember, setVerifyMember] = useState<{ member: Member; self: boolean } | null>(null);
+  const [noteEditor, setNoteEditor] = useState<Member | null>(null);
+  const [friendNickEditor, setFriendNickEditor] = useState<Member | null>(null);
+  const [serverNickEditor, setServerNickEditor] = useState<{ member: Member; groupId: string } | null>(null);
+  const [confirmUnfriend, setConfirmUnfriend] = useState<Member | null>(null);
+  const [serverSettingsGroup, setServerSettingsGroup] = useState<Group | null>(null);
+  const [serverProfileGroup, setServerProfileGroup] = useState<Group | null>(null);
+  const [eventModalGroup, setEventModalGroup] = useState<Group | null>(null);
+  const [reportGroup, setReportGroup] = useState<Group | null>(null);
+  const [categoryModalGroup, setCategoryModalGroup] = useState<Group | null>(null);
+  const [categoryRename, setCategoryRename] = useState<{ groupId: string; categoryId: string; name: string } | null>(null);
+  const [confirmDeleteCategory, setConfirmDeleteCategory] = useState<{ groupId: string; categoryId: string; name: string } | null>(null);
+  const [folderCreateFor, setFolderCreateFor] = useState<Group | null>(null);
+  const [folderRename, setFolderRename] = useState<{ id: string; name: string } | null>(null);
+  const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<{ id: string; name: string } | null>(null);
+  const [confirmLeaveGroup, setConfirmLeaveGroup] = useState<Group | null>(null);
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState<{ room: Group["rooms"][number]; group: Group } | null>(null);
+  const [confirmDeleteServer, setConfirmDeleteServer] = useState(false);
+  // Central de notificações + chamada 1:1 (1.0.6).
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<{ callId: string; fromUserId: string; fromName: string; notificationId: string } | null>(null);
+  const [callState, setCallState] = useState<{ callId: string; targetUserId: string; targetName: string; phase: "calling" | "active" } | null>(null);
+  // Pastas no trilho e categorias na lista de salas: recolhíveis,
+  // lembradas (pastas) ou abertas por padrão (categorias).
+  const [foldersOpen, setFoldersOpen] = useState<Record<string, boolean>>(() => {
+    try {
+      return (JSON.parse(localStorage.getItem("finfo_folders_open") ?? "{}") ?? {}) as Record<string, boolean>;
+    } catch {
+      return {};
+    }
+  });
+  const [categoriesOpen, setCategoriesOpen] = useState<Record<string, boolean>>({});
+  const [eventsOpen, setEventsOpen] = useState(true);
+  // Mensagens de usuários ignorados reveladas (1.0.6).
+  const [revealedIgnored, setRevealedIgnored] = useState<Set<number>>(new Set());
+  // Campos dos modais dos menus (1.0.6): inicializados ao abrir o modal.
+  const [serverSettingsName, setServerSettingsName] = useState("");
+  const [serverSettingsIcon, setServerSettingsIcon] = useState("🛡️");
+  const [transferTargetId, setTransferTargetId] = useState("");
+  const [serverProfileNick, setServerProfileNick] = useState("");
+  const [serverProfileAvatar, setServerProfileAvatar] = useState("");
+  const [serverProfileAvatarUrl, setServerProfileAvatarUrl] = useState("");
+  const [eventName, setEventName] = useState("");
+  const [eventDesc, setEventDesc] = useState("");
+  const [eventRoomId, setEventRoomId] = useState("");
+  const [eventWhen, setEventWhen] = useState("");
+  const [reportReason, setReportReason] = useState("Spam");
+  const [reportDetails, setReportDetails] = useState("");
+  const [categoryName, setCategoryName] = useState("");
+  const [folderName, setFolderName] = useState("");
+  const [noteText, setNoteText] = useState("");
+  const [friendNickText, setFriendNickText] = useState("");
+  const [serverNickText, setServerNickText] = useState("");
   const [pvText, setPvText] = useState("");
   const [pvError, setPvError] = useState("");
   // Task 7 — responder, reações, fixadas, busca, menções.
@@ -4399,7 +4684,26 @@ export function App() {
     if (!groupMenuOpen) setConfirmDeleteGroup(false);
   }, [groupMenuOpen]);
 
-  const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify, sessionToken);
+  const voiceRef = useRef<VoiceApi | null>(null);
+  const callStateRef = useRef(callState);
+  useEffect(() => {
+    callStateRef.current = callState;
+  }, [callState]);
+  // Sinal "call-end" do outro lado (1.0.6): encerra a UI da chamada e sai
+  // da sala call-* (o useVoice chama isto via onCallEnd).
+  const handleCallEndSignal = useCallback(() => {
+    const cur = callStateRef.current;
+    if (!cur) return;
+    if (voiceRef.current?.voiceRoomId !== `call-${cur.callId}`) return;
+    notify("📞 Chamada encerrada.");
+    setCallState(null);
+    void voiceRef.current?.leave();
+  }, [notify]);
+
+  const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify, sessionToken, handleCallEndSignal);
+  useEffect(() => {
+    voiceRef.current = voice;
+  });
   const inThisRoomVoice = Boolean(room) && voice.voiceRoomId === room?.id;
   const inOtherRoomVoice = Boolean(voice.voiceRoomId) && Boolean(room) && voice.voiceRoomId !== room?.id;
 
@@ -4576,6 +4880,63 @@ export function App() {
     enabled: Boolean(sessionToken),
     refetchInterval: 15000,
   });
+  // Central de notificações (1.0.6): chamadas e pedidos de transmissão
+  // chegam aqui; poll a cada 5s quando logado.
+  const notificationsQuery = useQuery({
+    queryKey: ["notifications", sessionToken],
+    queryFn: () => api.listNotifications({ token: sessionToken ?? "" }),
+    enabled: Boolean(sessionToken),
+    refetchInterval: 5000,
+  });
+  const notifications = notificationsQuery.data?.notifications ?? [];
+  const pendingNotifications = notifications.filter((n) => n.status === "pending");
+  const shownCallIdsRef = useRef(new Set<string>());
+  const callEstablishedRef = useRef(false);
+  const callEndedTimerRef = useRef<number | null>(null);
+  // Chamada recebida: abre o modal de destaque (uma vez por notificação;
+  // fechar o modal sem responder deixa a notificação no sino).
+  useEffect(() => {
+    if (!sessionToken) return;
+    for (const n of pendingNotifications) {
+      const p = parseNotificationPayload(n.payload);
+      if (n.kind === "call" && p.callId && p.fromUserId && !shownCallIdsRef.current.has(n.id)) {
+        shownCallIdsRef.current.add(n.id);
+        setIncomingCall({ callId: p.callId, fromUserId: p.fromUserId, fromName: p.fromName ?? "Alguém", notificationId: n.id });
+        break;
+      }
+    }
+  }, [pendingNotifications, sessionToken]);
+  // Ciclo de vida da chamada 1:1 (1.0.6): quem chama espera o outro entrar
+  // (fase "calling" vira "active"); quando o outro sai, avisa e sai
+  // da sala após ~3s.
+  useEffect(() => {
+    if (!callState) {
+      callEstablishedRef.current = false;
+      return;
+    }
+    const roomId = `call-${callState.callId}`;
+    if (voice.voiceRoomId !== roomId) return;
+    if (voice.participants.length >= 2) {
+      callEstablishedRef.current = true;
+      if (callState.phase === "calling") setCallState((cur) => (cur ? { ...cur, phase: "active" } : cur));
+      return;
+    }
+    if (!callEstablishedRef.current || callEndedTimerRef.current !== null) return;
+    notify("📞 Chamada encerrada.");
+    callEndedTimerRef.current = window.setTimeout(() => {
+      callEndedTimerRef.current = null;
+      callEstablishedRef.current = false;
+      setCallState(null);
+      void voiceRef.current?.leave();
+    }, 3000);
+  }, [callState, voice.voiceRoomId, voice.participants, notify]);
+  // Denúncias do grupo aberto nas Config. do servidor (só quando o modal
+  // está aberto e eu sou admin do grupo).
+  const reportsQuery = useQuery({
+    queryKey: ["server-reports", serverSettingsGroup?.id],
+    queryFn: () => api.listServerReports({ token: sessionToken ?? "", groupId: serverSettingsGroup?.id ?? "" }),
+    enabled: Boolean(serverSettingsGroup) && Boolean(serverSettingsGroup?.isAdmin),
+  });
   const presenceQuery = useQuery({
     queryKey: ["voice-participants", room?.id],
     queryFn: () => api.voiceParticipants({ roomId: room?.id ?? "", token: sessionToken ?? "" }),
@@ -4583,13 +4944,22 @@ export function App() {
     refetchInterval: 3000,
   });
   const roomParticipants: Participant[] = inThisRoomVoice ? voice.participants : (presenceQuery.data?.participants ?? []);
-  const remoteSharer = roomParticipants.find((p) => p.sharing && p.peerId !== voice.peerId);
+  // A transmissão de quem tem o vídeo desativado para mim (menu de
+  // usuário 1.0.6) nunca aparece: nem no palco, nem como "ao vivo".
+  const remoteSharer = roomParticipants.find((p) => p.sharing && p.peerId !== voice.peerId && !(p.userId && voice.isVideoHidden(p.userId)));
   // Fechei a live só para mim: o palco some enquanto ESTA pessoa
   // transmitir nesta sala; outra pessoa transmitindo mostra de novo.
   const screenClosedForMe = Boolean(
     !voice.sharing && closedScreen && room && closedScreen.roomId === room.id && remoteSharer?.peerId === closedScreen.peerId,
   );
-  const stageActive = (voice.sharing || Boolean(voice.remoteScreen) || Boolean(remoteSharer) || voice.spectating) && !screenClosedForMe;
+  // A tela remota de quem tem o vídeo desativado para mim também não
+  // conta para o palco (o filtro do ontrack/LiveKit cobre a voz; aqui
+  // cobre o modo espectador, onde a presença vem do servidor).
+  const remoteScreenHidden = Boolean(
+    voice.remoteScreen &&
+      roomParticipants.some((p) => p.peerId === voice.remoteScreen?.peerId && p.userId && voice.isVideoHidden(p.userId)),
+  );
+  const stageActive = (voice.sharing || Boolean(voice.remoteScreen) || Boolean(remoteSharer) || voice.spectating) && !screenClosedForMe && !remoteScreenHidden;
 
   // Fechar a live SÓ para mim (estilo Discord): não encerra a transmissão
   // de ninguém. Na voz, a conexão continua (a voz não cai) — só some o
@@ -4825,10 +5195,155 @@ export function App() {
 
   const applyState = useCallback(
     (next: State) => {
-      queryClient.setQueryData(["state"], next);
+      // A chave da query de estado é ["state", sessionToken]: o
+      // setQueryData faz lookup EXATO por hash — passar só ["state"]
+      // cria outra entrada que ninguém lê, e a UI só atualiza no refetch
+      // de 8 s (bug achado no smoke Electron 1.0.6: a categoria criada
+      // existia na API mas não aparecia na lista).
+      queryClient.setQueryData(["state", sessionToken ?? null], next);
     },
-    [queryClient],
+    [queryClient, sessionToken],
   );
+
+  // Ações novas dos menus de botão direito (1.0.6): cada uma aplica o
+  // state devolvido (atualização instantânea) ou invalida o state quando
+  // só devolve {ok}. O token da sessão é injetado aqui, então quem chama
+  // passa só os demais campos.
+  const makeMut = <K extends keyof typeof api>(
+    name: K,
+    opts?: { toast?: string; onOk?: (res: ApiResponse<typeof api, K>, vars: Omit<ApiRequest<typeof api, K>, "token">) => void },
+  ) =>
+    useMutation({
+      mutationFn: (args: Omit<ApiRequest<typeof api, K>, "token">) =>
+        (api[name] as (a: ApiRequest<typeof api, K>) => Promise<ApiResponse<typeof api, K>>)({
+          ...(args as object),
+          token: sessionToken ?? "",
+        } as ApiRequest<typeof api, K>),
+      onSuccess: (res, vars) => {
+        const withState = res as unknown as { state?: State };
+        if (withState.state) applyState(withState.state);
+        else void queryClient.invalidateQueries({ queryKey: ["state"] });
+        opts?.onOk?.(res, vars);
+        if (opts?.toast) notify(opts.toast);
+      },
+      onError: onErr,
+    });
+
+  // --- Menu de usuário (1.0.6) ---
+  const setUserNoteMut = makeMut("setUserNote", {
+    toast: "Nota salva. Só você vê essa nota.",
+  });
+  const setFriendNicknameMut = makeMut("setFriendNickname", {
+    toast: "Apelido de amigo salvo.",
+  });
+  const blockUserMut = makeMut("blockUser", {
+    onOk: (_res, v) => notify(v.kind === "block" ? "Usuário bloqueado." : "Usuário ignorado."),
+  });
+  const unblockUserMut = makeMut("unblockUser", {
+    toast: "Usuário desbloqueado.",
+  });
+  const setServerNicknameMut = makeMut("setServerNickname", {
+    toast: "Apelido no servidor salvo.",
+  });
+  const setMyServerProfileMut = makeMut("setMyServerProfile", {
+    toast: "Perfil do servidor salvo.",
+  });
+  const requestStreamMut = makeMut("requestStream");
+  const inviteUserToGroupMut = makeMut("inviteUserToGroup");
+  const moveVoiceUserMut = makeMut("moveVoiceUser", {
+    onOk: (_res, v) => notify(v.toRoomId === null ? "Usuário desconectado da voz." : "Usuário movido de sala de voz."),
+  });
+
+  // --- Menu do servidor (1.0.6) ---
+  const updateGroupMut = makeMut("updateGroup", {
+    toast: "Grupo atualizado.",
+  });
+  const leaveGroupMut = makeMut("leaveGroup", {
+    onOk: (_res, v) => {
+      if (v.groupId === activeGroupId) {
+        setActiveGroupId(null);
+        setActiveRoomId(null);
+      }
+      notify("Você saiu do grupo.");
+    },
+  });
+  const transferAdminMut = makeMut("transferAdmin", {
+    toast: "Admin transferido.",
+  });
+  const createCategoryMut = makeMut("createCategory", {
+    toast: "Categoria criada.",
+  });
+  const renameCategoryMut = makeMut("renameCategory", {
+    toast: "Categoria renomeada.",
+  });
+  const deleteCategoryMut = makeMut("deleteCategory", {
+    toast: "Categoria excluída.",
+  });
+  const markGroupReadMut = makeMut("markGroupRead");
+  const setGroupMuteMut = makeMut("setGroupMute", {
+    onOk: (_res, v) => notify(v.mutedUntil === null ? "Som do servidor ativado." : "Servidor silenciado."),
+  });
+  const setGroupNotificationsMut = makeMut("setGroupNotifications");
+  const setHideMutedChannelsMut = makeMut("setHideMutedChannels");
+  const createEventMut = makeMut("createEvent", {
+    toast: "Evento criado.",
+  });
+  const deleteEventMut = makeMut("deleteEvent", {
+    toast: "Evento excluído.",
+  });
+  const rsvpEventMut = makeMut("rsvpEvent");
+  const reportServerMut = makeMut("reportServer", {
+    toast: "Denúncia enviada. A moderação do grupo vai analisar.",
+  });
+  const resolveServerReportMut = makeMut("resolveServerReport", {
+    onOk: () => void queryClient.invalidateQueries({ queryKey: ["server-reports"] }),
+  });
+  const createGroupFolderMut = makeMut("createGroupFolder");
+  const renameGroupFolderMut = makeMut("renameGroupFolder", {
+    toast: "Pasta renomeada.",
+  });
+  const deleteGroupFolderMut = makeMut("deleteGroupFolder", {
+    toast: "Pasta excluída.",
+  });
+  const moveGroupToFolderMut = makeMut("moveGroupToFolder");
+  const regenInviteForMut = makeMut("regenerateInvite", {
+    onOk: (res) => {
+      const url = `${window.location.origin}/invite/${res.inviteCode}`;
+      void navigator.clipboard?.writeText(url).catch(() => undefined);
+      notify(`Novo convite gerado e link copiado: ${res.inviteCode}`);
+    },
+  });
+  const deleteGroupForMut = makeMut("deleteGroup", {
+    onOk: (_res, v) => {
+      if (v.groupId === activeGroupId) {
+        setActiveGroupId(null);
+        setActiveRoomId(null);
+      }
+      notify("Grupo excluído.");
+    },
+  });
+  // Tags com groupId explícito (para o modal de Config. do servidor, que
+  // pode abrir para um grupo que não é o ativo).
+  const createTagForMut = makeMut("createTag", {
+    toast: "Tag criada!",
+  });
+  const toggleTagForMut = makeMut("toggleMemberTag");
+  const deleteTagForMut = makeMut("deleteTag", {
+    toast: "Tag apagada.",
+  });
+  const setTagPermissionForMut = makeMut("setTagPermission");
+
+  // --- Menu da sala (1.0.6) ---
+  const setRoomCategoryMut = makeMut("setRoomCategory");
+  const setRoomMutedMut = makeMut("setRoomMuted", {
+    onOk: (_res, v) => notify(v.muted ? "Sala silenciada." : "Som da sala ativado."),
+  });
+  const markRoomReadMut = makeMut("markRoomRead");
+
+  // --- Notificações / chamada 1:1 (1.0.6) ---
+  const dismissNotificationMut = makeMut("dismissNotification", {
+    onOk: () => void queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+  });
 
   // Slash commands (Fase 3): "/nome arg1 arg2" ou "/nome chave:valor".
   // Os argumentos vão em ordem de declaração; "chave:valor" preenche a
@@ -5303,9 +5818,222 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: null, canEditTags: false, powersFree: false, presence: null };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: null, canEditTags: false, powersFree: false, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName };
     },
     [group],
+  );
+
+  // --- Helpers dos menus de botão direito (1.0.6) ---
+  const blockedIds = new Set(state?.blockedUserIds ?? []);
+  const ignoredIds = new Set(state?.ignoredUserIds ?? []);
+  const isAdminOf = useCallback((g: Group | undefined): boolean => Boolean(g?.isAdmin), []);
+  const canEditTagsOf = useCallback((g: Group | undefined): boolean => {
+    if (!g) return false;
+    return Boolean(g.isAdmin) || Boolean(g.members.find((m) => m.isSelf)?.canEditTags);
+  }, []);
+  const groupHasUnread = useCallback((g: Group): boolean => g.rooms.some((r) => r.unread && !r.muted), []);
+  const isGroupMuted = useCallback((g: Group): boolean => {
+    const until = g.mySettings?.mutedUntil ?? null;
+    return until !== null && until > Date.now();
+  }, []);
+  const folderOfGroup = useCallback(
+    (groupId: string): { id: string; name: string } | null => {
+      for (const f of state?.folders ?? []) if (f.groupIds.includes(groupId)) return f;
+      return null;
+    },
+    [state?.folders],
+  );
+  const memberForParticipant = useCallback(
+    (p: Participant): Member | null => {
+      if (p.userId) {
+        for (const g of groups) {
+          const m = g.members.find((x) => x.userId === p.userId);
+          if (m) return m;
+        }
+      }
+      return group?.members.find((m) => baseMemberName(m.name) === p.displayName || m.name === p.displayName) ?? null;
+    },
+    [groups, group],
+  );
+  const voiceRoomOfMember = useCallback(
+    (m: Member): string | null => {
+      const inCurrent = roomParticipants.some((p) => (m.userId && p.userId === m.userId) || p.displayName === m.name);
+      if (inCurrent) return voice.voiceRoomId ?? room?.id ?? null;
+      for (const r of group?.rooms ?? []) {
+        if (r.voice.some((o) => (m.userId && o.userId === m.userId) || o.displayName === m.name)) return r.id;
+      }
+      return null;
+    },
+    [roomParticipants, voice.voiceRoomId, room?.id, group],
+  );
+  const openUserMenu = useCallback(
+    (member: Member, x: number, y: number, groupId: string | null) => {
+      setUserMenu({ x, y, member, groupId, voiceRoomId: voiceRoomOfMember(member) });
+    },
+    [voiceRoomOfMember],
+  );
+  const openServerSettings = useCallback((g: Group) => {
+    setServerSettingsGroup(g);
+    setServerSettingsName(g.name);
+    setServerSettingsIcon(g.icon);
+    setTransferTargetId("");
+  }, []);
+  const openServerProfile = useCallback(
+    (g: Group) => {
+      setServerProfileGroup(g);
+      setServerProfileNick(g.myServerProfile?.nickname ?? "");
+      setServerProfileAvatar(g.myServerProfile?.avatarUrl ?? profile?.avatarUrl ?? "");
+      setServerProfileAvatarUrl("");
+    },
+    [profile?.avatarUrl],
+  );
+  const openEventModal = useCallback((g: Group) => {
+    setEventModalGroup(g);
+    setEventName("");
+    setEventDesc("");
+    setEventRoomId(room?.id ?? g.rooms[0]?.id ?? "");
+    setEventWhen("");
+  }, [room?.id]);
+
+  // --- Chamada 1:1 e pedidos de transmissão (1.0.6) ---
+  const endCall = useCallback(
+    async (callId: string) => {
+      if (callEndedTimerRef.current !== null) {
+        window.clearTimeout(callEndedTimerRef.current);
+        callEndedTimerRef.current = null;
+      }
+      callEstablishedRef.current = false;
+      const roomId = `call-${callId}`;
+      const me = voiceRef.current;
+      if (me?.voiceRoomId === roomId) {
+        const other = me.participants.find((p) => p.peerId !== me.peerId);
+        if (other) {
+          try {
+            await api.signalSend({ roomId, fromPeer: me.peerId, toPeer: other.peerId, kind: "call-end", payload: "{}", token: sessionToken ?? "" });
+          } catch {
+            /* o outro lado sai sozinho quando perceber a sala vazia */
+          }
+        }
+      }
+      try {
+        await api.endCall({ token: sessionToken ?? "", callId });
+      } catch {
+        /* segue o encerramento local */
+      }
+      setCallState(null);
+      setIncomingCall(null);
+      await voiceRef.current?.leave();
+    },
+    [sessionToken],
+  );
+  const startCallFlow = useCallback(
+    async (target: Member) => {
+      if (!target.userId || !sessionToken) return;
+      try {
+        const res = await api.startCall({ token: sessionToken, targetUserId: target.userId });
+        const roomId = `call-${res.callId}`;
+        setCallState({ callId: res.callId, targetUserId: target.userId, targetName: displayNameOf(target), phase: "calling" });
+        await voiceRef.current?.join(roomId);
+        if (voiceRef.current?.voiceRoomId !== roomId) {
+          // Não entrou na sala de chamada: desfaz a chamada em silêncio
+          // (o join já avisou o motivo).
+          try {
+            await api.endCall({ token: sessionToken, callId: res.callId });
+          } catch {
+            /* ignore */
+          }
+          setCallState(null);
+        }
+      } catch (e) {
+        onErr(e);
+      }
+    },
+    [sessionToken, onErr],
+  );
+  const acceptCall = useCallback(
+    async (callId: string, fromUserId: string, fromName: string, notificationId: string) => {
+      try {
+        await api.respondCall({ token: sessionToken ?? "", callId, accept: true });
+        setIncomingCall(null);
+        setCallState({ callId, targetUserId: fromUserId, targetName: fromName, phase: "active" });
+        await api.dismissNotification({ token: sessionToken ?? "", notificationId }).catch(() => undefined);
+        void queryClient.invalidateQueries({ queryKey: ["notifications"] });
+        await voiceRef.current?.join(`call-${callId}`);
+      } catch (e) {
+        onErr(e);
+      }
+    },
+    [sessionToken, onErr, queryClient],
+  );
+  const declineCall = useCallback(
+    async (callId: string, notificationId: string) => {
+      try {
+        await api.respondCall({ token: sessionToken ?? "", callId, accept: false });
+      } catch {
+        /* segue a dispensa */
+      }
+      setIncomingCall(null);
+      dismissNotificationMut.mutate({ notificationId });
+    },
+    [sessionToken, dismissNotificationMut],
+  );
+  const acceptStreamRequest = useCallback(
+    async (notificationId: string) => {
+      try {
+        const res = await api.respondStreamRequest({ token: sessionToken ?? "", notificationId, accept: true });
+        const p = res.payload;
+        await api.dismissNotification({ token: sessionToken ?? "", notificationId }).catch(() => undefined);
+        void queryClient.invalidateQueries({ queryKey: ["notifications"] });
+        if (p.roomId) {
+          await voiceRef.current?.join(p.roomId);
+          if (voiceRef.current?.voiceRoomId === p.roomId) await voiceRef.current?.startShare();
+          else notify("Não foi possível entrar na sala para transmitir.");
+        } else if (voiceRef.current?.voiceRoomId) {
+          await voiceRef.current?.startShare();
+        } else {
+          notify("Entre numa sala de voz para transmitir a tela.");
+        }
+      } catch (e) {
+        onErr(e);
+      }
+    },
+    [sessionToken, onErr, queryClient, notify],
+  );
+  const declineStreamRequest = useCallback(
+    async (notificationId: string) => {
+      try {
+        await api.respondStreamRequest({ token: sessionToken ?? "", notificationId, accept: false });
+      } catch {
+        /* segue a dispensa */
+      }
+      dismissNotificationMut.mutate({ notificationId });
+    },
+    [sessionToken, dismissNotificationMut],
+  );
+  const requestStreamFor = useCallback(
+    async (target: Member, groupId: string | null, roomId: string | null) => {
+      if (!target.userId) return;
+      try {
+        await requestStreamMut.mutateAsync({ targetUserId: target.userId, groupId: groupId ?? undefined, roomId: roomId ?? undefined });
+        notify(`Pedido enviado para ${displayNameOf(target)}.`);
+      } catch (e) {
+        onErr(e);
+      }
+    },
+    [requestStreamMut, notify, onErr],
+  );
+  const inviteToGroupFor = useCallback(
+    async (target: Member, groupId: string) => {
+      if (!target.userId) return;
+      try {
+        await inviteUserToGroupMut.mutateAsync({ groupId, targetUserId: target.userId });
+        const g = groups.find((x) => x.id === groupId);
+        notify(`Convite enviado para ${displayNameOf(target)}${g ? ` entrar no grupo ${g.name}` : ""}.`);
+      } catch (e) {
+        onErr(e);
+      }
+    },
+    [inviteUserToGroupMut, groups, notify, onErr],
   );
 
   const powersQuery = useQuery({
@@ -5706,8 +6434,16 @@ export function App() {
   // tags, PV, trade) aparecem no hover/foco, não o tempo todo.
   const renderMemberRow = (m: (typeof group.members)[number], inVoice: boolean) => {
     const mMagic = m.isSelf ? profile.equippedMagic : m.magic;
+    const mDisplay = displayNameOf(m);
     return (
-      <div key={m.id} className="group px-2 py-1.5 rounded-lg hover:bg-white/5 flex items-center gap-2">
+      <div
+        key={m.id}
+        className="group px-2 py-1.5 rounded-lg hover:bg-white/5 flex items-center gap-2"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openUserMenu(m, e.clientX, e.clientY, group.id);
+        }}
+      >
         <span className={`w-2 h-2 rounded-full shrink-0 ${inVoice ? "bg-emerald-400" : "bg-zinc-600"}`} title={inVoice ? "Na voz agora" : "Offline"} />
         {m.isSelf ? (
           <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
@@ -5716,11 +6452,11 @@ export function App() {
         )}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <button type="button" onClick={() => setProfileMember(m)} title={`Ver perfil de ${m.name}`} className="min-w-0 hover:underline underline-offset-2 text-left">
+            <button type="button" onClick={() => setProfileMember(m)} title={`Ver perfil de ${mDisplay}`} className="min-w-0 hover:underline underline-offset-2 text-left">
               {m.isSelf ? (
-                <StyledName name={m.name} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="text-xs font-bold truncate" />
+                <StyledName name={mDisplay} nickCode={profile.nickCode} fallbackClass={magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)} className="text-xs font-bold truncate" />
               ) : (
-                <span className={`text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{m.name}</span>
+                <span className={`text-xs font-bold truncate ${magicNameClass(mMagic, group.isSupreme, profile.lifetimeActive)}`}>{mDisplay}</span>
               )}
             </button>
             {inVoice && <span className="text-[10px] text-emerald-400 shrink-0" title="Na voz">🎙️</span>}
@@ -5795,6 +6531,11 @@ export function App() {
   };
   const renderDmThread = (t: (typeof dmThreads)[number]) => {
     const unread = t.lastId > (pvSeen[t.peerId] ?? 0);
+    // Nome exibido (1.0.6): apelido de amigo quando há linha de membro
+    // com ele, senão o nome do amigo/conta.
+    const threadMember = groups.flatMap((g) => g.members).find((m) => m.id === t.peerId || m.userId === t.peerId) ?? null;
+    const threadFriend = friendsQuery.data?.friends.find((f) => f.userId === t.peerId) ?? null;
+    const threadName = threadMember ? displayNameOf(threadMember) : (threadFriend?.displayName ?? t.peerName);
     return (
       <button
         key={t.peerId}
@@ -5806,13 +6547,73 @@ export function App() {
           <span className="w-6 h-6 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-xs shrink-0">💬</span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1.5 text-xs font-bold truncate">
-              {t.peerName}
+              {threadName}
               {unread && <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" title="Mensagem nova" />}
             </span>
             <span className="block text-[11px] text-[var(--dim)] truncate">{t.lastText}</span>
           </span>
           <span className="text-[10px] text-[var(--muted)] mono shrink-0">{formatMessageTime(t.lastAt, "")}</span>
         </span>
+      </button>
+    );
+  };
+
+  // Botão de grupo no trilho (1.0.6): bolinha de não lido, selo de
+  // silenciado e botão direito para o menu do servidor.
+  const renderRailGroupButton = (g: Group) => {
+    const unread = groupHasUnread(g);
+    const muted = isGroupMuted(g);
+    return (
+      <button
+        key={g.id}
+        type="button"
+        onClick={() => {
+          setNavMode("group");
+          selectGroup(g);
+          setView("arena");
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setGroupMenu({ x: e.clientX, y: e.clientY, group: g });
+        }}
+        title={g.name}
+        aria-label={`Abrir grupo ${g.name}`}
+        className={`relative w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
+          g.id === group.id ? "bg-white text-zinc-950 font-bold rounded-xl ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] hover:bg-white/10"
+        }`}
+      >
+        {g.icon}
+        {unread && <span className="absolute -left-1 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-black/60" title="Mensagens não lidas" />}
+        {muted && <span className="absolute -bottom-0.5 -right-0.5 text-[10px] leading-none" title="Servidor silenciado">🔇</span>}
+      </button>
+    );
+  };
+
+  // Botão de sala de texto (1.0.6): bolinha de não lido (some em sala
+  // silenciada), botão direito para o menu da sala, marcar como lida
+  // ao abrir a sala.
+  const renderTextRoomButton = (r: Group["rooms"][number]) => {
+    const rAllowed = canAccessRoom(group, r);
+    const isCurrent = r.id === room.id;
+    const unread = Boolean(r.unread && !r.muted);
+    return (
+      <button
+        key={r.id}
+        type="button"
+        onClick={() => {
+          setActiveRoomId(r.id);
+          if (r.unread) markRoomReadMut.mutate({ roomId: r.id });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
+        }}
+        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+      >
+        <span className="text-[var(--dim)]">{r.restricted ? (rAllowed ? "🔓" : "🔒") : "#"}</span>
+        <span className="truncate flex-1">{r.name}</span>
+        {r.muted && <span className="text-[10px] shrink-0" title="Sala silenciada">🔇</span>}
+        {unread && <span className={`w-2 h-2 rounded-full shrink-0 ${isCurrent ? "bg-zinc-950" : "bg-white"}`} title="Mensagens não lidas" />}
       </button>
     );
   };
@@ -5854,24 +6655,45 @@ export function App() {
           F
         </button>
         <div className="w-8 h-px bg-[var(--border-strong)]" aria-hidden="true" />
-        {groups.map((g) => (
-          <button
-            key={g.id}
-            type="button"
-            onClick={() => {
-              setNavMode("group");
-              selectGroup(g);
-              setView("arena");
-            }}
-            title={g.name}
-            aria-label={`Abrir grupo ${g.name}`}
-            className={`w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
-              g.id === group.id ? "bg-white text-zinc-950 font-bold rounded-xl ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] hover:bg-white/10"
-            }`}
-          >
-            {g.icon}
-          </button>
-        ))}
+        {/* Pastas de grupos (1.0.6): blocos recolhíveis com os ícones
+            dentro; grupos sem pasta ficam fora dos blocos. */}
+        {(state?.folders ?? []).map((folder) => {
+          const folderGroups = groups.filter((g) => folder.groupIds.includes(g.id));
+          if (folderGroups.length === 0) return null;
+          const open = foldersOpen[folder.id] ?? true;
+          return (
+            <div key={folder.id} className="flex flex-col items-center gap-1 w-full">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !(foldersOpen[folder.id] ?? true);
+                  setFoldersOpen((prev) => {
+                    const n = { ...prev, [folder.id]: next };
+                    try {
+                      localStorage.setItem("finfo_folders_open", JSON.stringify(n));
+                    } catch {
+                      /* ignore */
+                    }
+                    return n;
+                  });
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setFolderMenu({ x: e.clientX, y: e.clientY, folderId: folder.id, folderName: folder.name });
+                }}
+                title={`${folder.name} — ${open ? "recolher" : "expandir"} (botão direito: renomear/excluir)`}
+                aria-label={`Pasta ${folder.name}`}
+                aria-expanded={open}
+                className="w-12 h-12 rounded-2xl bg-[var(--surface-2)] hover:bg-white/10 flex items-center justify-center text-xl transition-all"
+              >
+                {open ? "📂" : "📁"}
+              </button>
+              <span className="text-[9px] text-[var(--dim)] max-w-[60px] truncate leading-none">{folder.name}</span>
+              {open && folderGroups.map((g) => renderRailGroupButton(g))}
+            </div>
+          );
+        })}
+        {groups.filter((g) => !folderOfGroup(g.id)).map((g) => renderRailGroupButton(g))}
         <button
           type="button"
           onClick={() => setModal("createGroup")}
@@ -6025,6 +6847,110 @@ export function App() {
         </nav>
 
         <div className="flex items-center gap-2">
+          {/* Central de notificações (1.0.6): sino com selo de pendentes. */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setNotifOpen((v) => !v)}
+              aria-expanded={notifOpen}
+              aria-label="Notificações"
+              title="Notificações"
+              className="relative w-9 h-9 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center justify-center text-base hover:bg-white/10 transition"
+            >
+              🔔
+              {pendingNotifications.length > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                  {pendingNotifications.length}
+                </span>
+              )}
+            </button>
+            {notifOpen && (
+              <>
+                <button type="button" aria-label="Fechar notificações" className="fixed inset-0 z-40 cursor-default" onClick={() => setNotifOpen(false)} />
+                <div className="absolute right-0 top-full mt-2 z-50 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-2">
+                  <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Notificações</p>
+                  {pendingNotifications.length === 0 ? (
+                    <p className="px-2 py-2 text-xs text-[var(--dim)]">Nenhuma notificação pendente.</p>
+                  ) : (
+                    <div className="space-y-1 max-h-80 overflow-y-auto custom-scroll">
+                      {pendingNotifications.map((n) => {
+                        const p = parseNotificationPayload(n.payload);
+                        const label =
+                          n.kind === "call"
+                            ? `📞 Chamada de ${p.fromName ?? "alguém"}`
+                            : n.kind === "stream-request"
+                              ? `🖥️ ${p.fromName ?? "Alguém"} pediu para você transmitir`
+                              : `🔔 ${n.kind}`;
+                        return (
+                          <div key={n.id} className="px-2 py-2 rounded-lg bg-white/5 border border-[var(--border)]">
+                            <p className="text-xs font-semibold">{label}</p>
+                            <p className="text-[11px] text-[var(--dim)] mt-0.5">{formatMessageTime(typeof n.createdAt === "number" ? new Date(n.createdAt).toISOString() : (n.createdAt as string | null | undefined), "")}</p>
+                            <div className="flex gap-1.5 mt-2 flex-wrap">
+                              {n.kind === "call" && p.callId && p.fromUserId ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setNotifOpen(false);
+                                      void acceptCall(p.callId as string, p.fromUserId as string, p.fromName ?? "Alguém", n.id);
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold"
+                                  >
+                                    Aceitar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setNotifOpen(false);
+                                      void declineCall(p.callId as string, n.id);
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                                  >
+                                    Recusar
+                                  </button>
+                                </>
+                              ) : n.kind === "stream-request" ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setNotifOpen(false);
+                                      void acceptStreamRequest(n.id);
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold"
+                                  >
+                                    Aceitar e transmitir
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setNotifOpen(false);
+                                      void declineStreamRequest(n.id);
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                                  >
+                                    Recusar
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => dismissNotificationMut.mutate({ notificationId: n.id })}
+                                  className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                                >
+                                  Dispensar
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => openSettings("account")}
@@ -6103,21 +7029,47 @@ export function App() {
               </button>
               {roomsOpen && (
               <div className="space-y-0.5">
-                {group.rooms.map((r) => {
-                  const rAllowed = canAccessRoom(group, r);
-                  const isCurrent = r.id === room.id;
+                {(() => {
+                  // Categorias (1.0.6): salas sem categoria ficam no topo,
+                  // sem cabeçalho; cada categoria tem cabeçalho recolhível.
+                  // Salas silenciadas somem quando "Ocultar canais
+                  // silenciados" está ligado no grupo.
+                  const hideMuted = group.mySettings?.hideMutedChannels ?? false;
+                  const visible = group.rooms.filter((r) => !(hideMuted && r.muted));
+                  const catIds = new Set((group.categories ?? []).map((c) => c.id));
+                  const uncat = visible.filter((r) => !r.categoryId || !catIds.has(r.categoryId));
+                  const cats = (group.categories ?? []).map((c) => ({ ...c, rooms: visible.filter((r) => r.categoryId === c.id) }));
+                  // Categorias vazias TAMBÉM renderizam (cabeçalho com
+                  // contador 0): sem isso, criar uma categoria não mostra
+                  // nada até mover uma sala para ela — o usuário acha que
+                  // a criação falhou (achado no smoke Electron 1.0.6).
                   return (
-                    <button
-                      key={r.id}
-                      type="button"
-                      onClick={() => setActiveRoomId(r.id)}
-                      className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
-                    >
-                      <span className="text-[var(--dim)]">{r.restricted ? (rAllowed ? "🔓" : "🔒") : "#"}</span>
-                      <span className="truncate flex-1">{r.name}</span>
-                    </button>
+                    <>
+                      {uncat.map((r) => renderTextRoomButton(r))}
+                      {cats.map((c) => {
+                        const open = categoriesOpen[c.id] ?? true;
+                        return (
+                          <div key={c.id}>
+                            <button
+                              type="button"
+                              onClick={() => setCategoriesOpen((prev) => ({ ...prev, [c.id]: !open }))}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                if (canEditTagsOf(group)) setCategoryMenu({ x: e.clientX, y: e.clientY, groupId: group.id, categoryId: c.id, categoryName: c.name });
+                              }}
+                              aria-expanded={open}
+                              className="w-full px-2 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
+                            >
+                              <span><span className="text-[9px] mr-1">{open ? "▾" : "▸"}</span>{c.name}</span>
+                              <span>{c.rooms.length}</span>
+                            </button>
+                            {open && c.rooms.map((r) => renderTextRoomButton(r))}
+                          </div>
+                        );
+                      })}
+                    </>
                   );
-                })}
+                })()}
               </div>
               )}
               <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-1.5 mb-1 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)] shrink-0">
@@ -6154,6 +7106,10 @@ export function App() {
                         onClick={() => {
                           if (!isCurrentVoice) void voice.join(r.id);
                         }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
+                        }}
                         title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
                         className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""} ${isCurrentVoice ? "ring-1 ring-emerald-500/50" : ""}`}
                       >
@@ -6170,10 +7126,19 @@ export function App() {
                         <div className="ml-5 mt-0.5 space-y-0.5">
                           {occupants.map((p) => {
                             const speakingNow = isCurrentVoice && voice.speaking.has(p.peerId) && !p.muted;
+                            const occMember = memberForParticipant(p);
+                            const occName = occMember ? displayNameOf(occMember).split(" ")[0] : p.displayName.split(" ")[0];
                             return (
-                              <div key={p.peerId} className="flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-[var(--dim)] hover:bg-white/5">
+                              <div
+                                key={p.peerId}
+                                className="flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-[var(--dim)] hover:bg-white/5"
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  if (occMember) openUserMenu(occMember, e.clientX, e.clientY, group.id);
+                                }}
+                              >
                                 <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
-                                <span className="truncate flex-1">{p.displayName.split(" ")[0]}</span>
+                                <span className="truncate flex-1">{occName}</span>
                                 {p.sharing && <span title="Transmitindo tela" className="shrink-0">🖥️</span>}
                                 {p.muted && <span title="Microfone mutado" className="shrink-0">🔇</span>}
                               </div>
@@ -6185,6 +7150,87 @@ export function App() {
                   );
                 })}
               </div>
+              )}
+            </section>
+            )}
+
+            {navMode === "group" && (
+            <section className="p-2 border-t border-[var(--border)] shrink-0" aria-label="Eventos do grupo">
+              <button
+                type="button"
+                onClick={() => setEventsOpen((v) => !v)}
+                aria-expanded={eventsOpen}
+                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
+              >
+                <span><span className="text-[9px] mr-1">{eventsOpen ? "▾" : "▸"}</span>📅 Eventos</span>
+                <span>{(group.events ?? []).filter((e) => e.startsAt >= Date.now() - 60_000).length}</span>
+              </button>
+              {eventsOpen && (
+                <div className="space-y-1.5">
+                  {(group.events ?? []).filter((e) => e.startsAt >= Date.now() - 60_000).sort((a, b) => a.startsAt - b.startsAt).length === 0 && (
+                    <p className="text-[11px] text-[var(--muted)] px-2 py-1">Nenhum evento próximo.</p>
+                  )}
+                  {(group.events ?? [])
+                    .filter((e) => e.startsAt >= Date.now() - 60_000)
+                    .sort((a, b) => a.startsAt - b.startsAt)
+                    .map((ev) => {
+                      const evRoom = group.rooms.find((r) => r.id === ev.roomId);
+                      const canDelete = ev.createdBy === account.id || isAdminOf(group);
+                      return (
+                        <div key={ev.id} className="px-2.5 py-2 rounded-lg bg-[var(--surface-2)] border border-[var(--border)]">
+                          <p className="text-xs font-bold truncate">{ev.name}</p>
+                          <p className="text-[11px] text-[var(--dim)] mt-0.5">
+                            📅 {formatEventTime(ev.startsAt)}
+                            {evRoom ? ` · #${evRoom.name}` : ""}
+                            {ev.createdByName ? ` · por ${ev.createdByName}` : ""}
+                          </p>
+                          {ev.description && <p className="text-[11px] text-[var(--dim)] mt-0.5 break-words">{ev.description}</p>}
+                          <p className="text-[11px] text-[var(--dim)] mt-1">👥 {ev.rsvpCount} {ev.rsvpCount === 1 ? "confirmou" : "confirmaram"}</p>
+                          <div className="flex gap-1 mt-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "interested" })}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-sky-500/25 text-sky-200 border border-sky-500/40" : "bg-white/5 hover:bg-white/10"}`}
+                            >
+                              Tenho interesse
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "going" })}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-emerald-500/25 text-emerald-200 border border-emerald-500/40" : "bg-white/5 hover:bg-white/10"}`}
+                            >
+                              Vou
+                            </button>
+                            {ev.myRsvp !== "none" && (
+                              <button
+                                type="button"
+                                onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "none" })}
+                                className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
+                              >
+                                Remover RSVP
+                              </button>
+                            )}
+                            {canDelete && (
+                              <button
+                                type="button"
+                                onClick={() => deleteEventMut.mutate({ groupId: group.id, eventId: ev.id })}
+                                className="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px]"
+                              >
+                                Excluir
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  <button
+                    type="button"
+                    onClick={() => openEventModal(group)}
+                    className="w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)]"
+                  >
+                    ＋ Criar evento
+                  </button>
+                </div>
               )}
             </section>
             )}
@@ -6321,7 +7367,7 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: f.userId, canEditTags: false, powersFree: false, presence: null })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], userId: f.userId, canEditTags: false, powersFree: false, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName })}
             />
           ) : (
           <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
@@ -6463,19 +7509,27 @@ export function App() {
                         roomParticipants.map((p) => {
                           const isMe = p.peerId === voice.peerId;
                           const speakingNow = inThisRoomVoice && voice.speaking.has(p.peerId) && !p.muted;
+                          const pMember = isMe ? null : memberForParticipant(p);
+                          const pName = pMember ? displayNameOf(pMember) : p.displayName;
                           return (
-                            <div key={p.peerId} className="relative flex items-center gap-1.5 px-2 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-xs">
+                            <div
+                              key={p.peerId}
+                              className="relative flex items-center gap-1.5 px-2 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-xs"
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                if (pMember) openUserMenu(pMember, e.clientX, e.clientY, group.id);
+                              }}
+                            >
                               <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const member = group.members.find((m) => baseMemberName(m.name) === p.displayName || m.name === p.displayName);
-                                  if (member) setProfileMember(member);
+                                  if (pMember) setProfileMember(pMember);
                                 }}
-                                title={`Ver perfil de ${p.displayName}`}
+                                title={`Ver perfil de ${pName}`}
                                 className="font-medium hover:underline underline-offset-2"
                               >
-                                {isMe ? "Você" : p.displayName.split(" ")[0]}
+                                {isMe ? "Você" : pName.split(" ")[0]}
                               </button>
                               {p.sharing && <span className="text-[10px] text-rose-300">🖥️ ao vivo</span>}
                               {/* Fechei a live só para mim: o transmissor
@@ -6968,8 +8022,11 @@ export function App() {
                 )}
                 <div className="flex-1 p-4 space-y-0.5 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
                   {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
-                  {messages.map((msg, idx) => {
-                    const prev = messages[idx - 1];
+                  {/* Bloqueados (1.0.6): as mensagens deles não renderizam. */}
+                  {messages
+                    .filter((m) => !(m.authorId && blockedIds.has(m.authorId)))
+                    .map((msg, idx, arr) => {
+                    const prev = arr[idx - 1];
                     const dayChanged = !prev || !sameDayIso(prev.createdAt, msg.createdAt);
                     const grouped =
                       !dayChanged &&
@@ -6980,6 +8037,29 @@ export function App() {
                     const isOwn = msg.authorId !== null && msg.authorId === account.id;
                     const mentionsMe = msg.text.toLowerCase().includes(`@${selfBase.toLowerCase()}`);
                     const reply = msg.reply;
+                    const authorMember = group.members.find((m) => m.id === msg.senderId) ?? null;
+                    // Ignorados (1.0.6): a mensagem aparece recolhida e só
+                    // mostra com o clique.
+                    if (msg.authorId && ignoredIds.has(msg.authorId) && !revealedIgnored.has(msg.id)) {
+                      return (
+                        <div key={msg.id}>
+                          {dayChanged && (
+                            <div className="flex items-center gap-3 py-2" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
+                              <div className="flex-1 border-t border-[var(--border)]" />
+                              <span className="text-[11px] font-semibold text-[var(--dim)]">{dayLabel(msg.createdAt)}</span>
+                              <div className="flex-1 border-t border-[var(--border)]" />
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setRevealedIgnored((prevSet) => new Set(prevSet).add(msg.id))}
+                            className="w-full text-left px-3 py-2 rounded-lg bg-white/[0.03] text-xs text-[var(--dim)] hover:bg-white/[0.06]"
+                          >
+                            🙈 Mensagem de usuário ignorado — clique para mostrar
+                          </button>
+                        </div>
+                      );
+                    }
                     return (
                       <div key={msg.id}>
                         {dayChanged && (
@@ -7001,7 +8081,14 @@ export function App() {
                             isOwn ? (
                               <PawnBadge pawn={msg.pawn} nickCode={msg.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
                             ) : (
-                              <div className="w-8 h-8 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-sm shrink-0 mt-0.5">
+                              <div
+                                className="w-8 h-8 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-sm shrink-0 mt-0.5"
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  if (authorMember) openUserMenu(authorMember, e.clientX, e.clientY, group.id);
+                                }}
+                              >
                                 {msg.pawn}
                               </div>
                             )
@@ -7019,7 +8106,17 @@ export function App() {
                                     <span className={`text-xs font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
                                   );
                                   return author ? (
-                                    <button type="button" onClick={() => setProfileMember(author)} title={`Ver perfil de ${msg.senderName}`} className="hover:underline underline-offset-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setProfileMember(author)}
+                                      onContextMenu={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        openUserMenu(author, e.clientX, e.clientY, group.id);
+                                      }}
+                                      title={`Ver perfil de ${msg.senderName}`}
+                                      className="hover:underline underline-offset-2"
+                                    >
                                       {nameEl}
                                     </button>
                                   ) : (
@@ -7670,9 +8767,25 @@ export function App() {
                 <strong className="text-zinc-300">Sistema:</strong> <span className="text-[var(--dim)]">Conversa privada iniciada. As mensagens ficam salvas no servidor.</span>
               </div>
             )}
-            {(pvQuery.data?.messages ?? []).map((m) => {
+            {/* Bloqueados (1.0.6): as mensagens deles não renderizam no PV. */}
+            {(pvQuery.data?.messages ?? [])
+              .filter((m) => !(m.authorId && blockedIds.has(m.authorId)))
+              .map((m) => {
               const isOwn = m.authorId !== null && m.authorId === account.id;
               const reply = m.reply;
+              // Ignorados (1.0.6): a mensagem aparece recolhida.
+              if (!m.fromSelf && m.authorId && ignoredIds.has(m.authorId) && !revealedIgnored.has(m.id)) {
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setRevealedIgnored((prevSet) => new Set(prevSet).add(m.id))}
+                    className="w-full text-left rounded-lg px-1.5 py-1 bg-white/[0.03] text-[var(--dim)] hover:bg-white/[0.06]"
+                  >
+                    🙈 Mensagem de usuário ignorado — clique para mostrar
+                  </button>
+                );
+              }
               return (
                 <div key={m.id} className="group rounded-lg px-1.5 py-1 hover:bg-white/[0.04]">
                   <div className="flex items-center gap-1.5">
@@ -8064,6 +9177,1044 @@ export function App() {
           onClose={() => setDevOpen(false)}
           notify={notify}
         />
+      )}
+
+      {/* ===== Menus de botão direito estilo Discord (1.0.6) ===== */}
+      {userMenu &&
+        (() => {
+          const m = userMenu.member;
+          const menuGroup = groups.find((g) => g.id === userMenu.groupId) ?? group;
+          const isSelfMenu = m.isSelf;
+          const friendState = friendStateFor(m.userId);
+          const targetInVoice = userMenu.voiceRoomId !== null;
+          const myGroups: MenuGroupRef[] = groups.map((g) => ({ id: g.id, name: g.name, icon: g.icon }));
+          const acts: MenuActivity[] = groupActivities.map((a) => ({ id: a.id, name: a.name, appName: a.appName, description: a.description }));
+          const close = () => setUserMenu(null);
+          return (
+            <UserContextMenu
+              x={userMenu.x}
+              y={userMenu.y}
+              member={m}
+              isSelf={isSelfMenu}
+              isFriend={friendState === "friends"}
+              isAdmin={isAdminOf(menuGroup)}
+              canMoveVoice={canEditTagsOf(menuGroup) && targetInVoice && !isSelfMenu}
+              inVoiceRoomId={userMenu.voiceRoomId}
+              voiceRooms={(menuGroup?.rooms ?? []).map((r) => ({ id: r.id, name: r.name }))}
+              activities={acts}
+              myGroups={myGroups}
+              volume={voice.peerVolumes[m.name] ?? 100}
+              userMuted={m.userId ? voice.isUserMuted(m.userId) : false}
+              soundMuted={m.userId ? voice.isSoundMuted(m.userId) : false}
+              videoHidden={m.userId ? voice.isVideoHidden(m.userId) : false}
+              isBlocked={m.userId ? blockedIds.has(m.userId) : false}
+              isIgnored={m.userId ? ignoredIds.has(m.userId) : false}
+              onClose={close}
+              onRequestStream={() => {
+                void requestStreamFor(m, userMenu.groupId, userMenu.voiceRoomId);
+                close();
+              }}
+              onProfile={() => {
+                setProfileMember(m);
+                close();
+              }}
+              onMention={() => {
+                const name = baseMemberName(displayNameOf(m));
+                setChatText((t) => (t ? `${t}@${name} ` : `@${name} `));
+                chatInputRef.current?.focus();
+                close();
+              }}
+              onMessage={() => {
+                openPv(m);
+                close();
+              }}
+              onStartCall={() => {
+                void startCallFlow(m);
+                close();
+              }}
+              onEditNote={() => {
+                setNoteEditor(m);
+                setNoteText(m.note ?? "");
+                close();
+              }}
+              onEditFriendNickname={() => {
+                setFriendNickEditor(m);
+                setFriendNickText(m.friendNickname ?? "");
+                close();
+              }}
+              onVolumeChange={(v) => voice.setPeerVolume(m.name, v)}
+              onToggleUserMute={() => {
+                if (m.userId) voice.toggleUserMute(m.userId);
+              }}
+              onToggleSoundMute={() => {
+                if (m.userId) voice.toggleSoundMute(m.userId);
+              }}
+              onToggleVideoHidden={() => {
+                if (m.userId) voice.toggleHiddenVideo(m.userId);
+              }}
+              onShowVerification={() => {
+                setVerifyMember({ member: m, self: isSelfMenu });
+                close();
+              }}
+              onEditServerNickname={() => {
+                setServerNickEditor({ member: m, groupId: menuGroup?.id ?? "" });
+                setServerNickText(m.name !== m.baseName ? m.name : "");
+                close();
+              }}
+              onLaunchActivity={(a) => {
+                const act = groupActivities.find((x) => x.id === a.id);
+                if (act) launchActivity(act);
+                close();
+              }}
+              onOpenDevPortal={() => {
+                setDevOpen(true);
+                close();
+              }}
+              onOpenActivities={() => {
+                setActivityMenuOpen(true);
+                close();
+              }}
+              onInviteToGroup={(groupId) => {
+                void inviteToGroupFor(m, groupId);
+                close();
+              }}
+              onUnfriend={() => {
+                setConfirmUnfriend(m);
+                close();
+              }}
+              onToggleIgnore={() => {
+                if (!m.userId) return;
+                if (ignoredIds.has(m.userId)) unblockUserMut.mutate({ targetUserId: m.userId });
+                else blockUserMut.mutate({ targetUserId: m.userId, kind: "ignore" });
+                close();
+              }}
+              onToggleBlock={() => {
+                if (!m.userId) return;
+                if (blockedIds.has(m.userId)) unblockUserMut.mutate({ targetUserId: m.userId });
+                else blockUserMut.mutate({ targetUserId: m.userId, kind: "block" });
+                close();
+              }}
+              onMoveVoice={(roomId) => {
+                if (!m.userId || !menuGroup) return;
+                moveVoiceUserMut.mutate({ groupId: menuGroup.id, targetUserId: m.userId, toRoomId: roomId });
+                close();
+              }}
+              onEditServerProfile={() => {
+                if (menuGroup) openServerProfile(menuGroup);
+                close();
+              }}
+            />
+          );
+        })()}
+
+      {groupMenu &&
+        (() => {
+          const g = groupMenu.group;
+          const close = () => setGroupMenu(null);
+          const info: GroupMenuInfo = {
+            id: g.id,
+            name: g.name,
+            icon: g.icon,
+            inviteCode: g.inviteCode,
+            mutedUntil: g.mySettings?.mutedUntil ?? null,
+            notifications: g.mySettings?.notifications ?? "all",
+            hideMutedChannels: g.mySettings?.hideMutedChannels ?? false,
+            memberCount: g.members.length,
+          };
+          return (
+            <GroupContextMenu
+              x={groupMenu.x}
+              y={groupMenu.y}
+              group={info}
+              isAdminOrTagEditor={canEditTagsOf(g)}
+              folders={(state?.folders ?? []).map((f) => ({ id: f.id, name: f.name }))}
+              currentFolderId={folderOfGroup(g.id)?.id ?? null}
+              onClose={close}
+              onMarkRead={() => {
+                markGroupReadMut.mutate({ groupId: g.id });
+                notify("Grupo marcado como lido.");
+                close();
+              }}
+              onCopyInvite={() => {
+                const url = `${window.location.origin}/invite/${g.inviteCode}`;
+                void navigator.clipboard?.writeText(url).catch(() => undefined);
+                notify("Link de convite copiado");
+                close();
+              }}
+              onSetMute={(until) => {
+                setGroupMuteMut.mutate({ groupId: g.id, mutedUntil: until });
+                close();
+              }}
+              onSetNotifications={(level) => {
+                setGroupNotificationsMut.mutate({ groupId: g.id, level });
+                close();
+              }}
+              onToggleHideMuted={() => {
+                setHideMutedChannelsMut.mutate({ groupId: g.id, hide: !(g.mySettings?.hideMutedChannels ?? false) });
+              }}
+              onServerSettings={() => {
+                openServerSettings(g);
+                close();
+              }}
+              onPrivacySettings={() => {
+                openSettings("privacy");
+                close();
+              }}
+              onEditServerProfile={() => {
+                openServerProfile(g);
+                close();
+              }}
+              onCreateChannel={() => {
+                setEditingRoomId(null);
+                setModal("room");
+                close();
+              }}
+              onCreateCategory={() => {
+                setCategoryModalGroup(g);
+                setCategoryName("");
+                close();
+              }}
+              onCreateEvent={() => {
+                openEventModal(g);
+                close();
+              }}
+              onMoveToFolder={(folderId) => {
+                moveGroupToFolderMut.mutate({ groupId: g.id, folderId });
+                close();
+              }}
+              onCreateFolder={() => {
+                setFolderCreateFor(g);
+                setFolderName("");
+                close();
+              }}
+              onReport={() => {
+                setReportGroup(g);
+                setReportReason("Spam");
+                setReportDetails("");
+                close();
+              }}
+              onLeave={() => {
+                setConfirmLeaveGroup(g);
+                close();
+              }}
+              onCopyInfo={(what) => {
+                const text =
+                  what === "id" ? g.id : what === "name" ? g.name : what === "invite" ? `${window.location.origin}/invite/${g.inviteCode}` : String(g.members.length);
+                void navigator.clipboard?.writeText(text).catch(() => undefined);
+                notify(what === "members" ? `Número de membros copiado: ${text}` : "Copiado!");
+                close();
+              }}
+            />
+          );
+        })()}
+
+      {roomMenu &&
+        (() => {
+          const rm = roomMenu;
+          const close = () => setRoomMenu(null);
+          const info: RoomMenuInfo = {
+            id: rm.room.id,
+            name: rm.room.name,
+            muted: rm.room.muted ?? false,
+            categoryId: rm.room.categoryId ?? null,
+          };
+          return (
+            <RoomContextMenu
+              x={rm.x}
+              y={rm.y}
+              room={info}
+              canManage={canEditTagsOf(rm.group)}
+              categories={(rm.group.categories ?? []).map((c) => ({ id: c.id, name: c.name }))}
+              onClose={close}
+              onEdit={() => {
+                setEditingRoomId(rm.room.id);
+                setModal("room");
+                close();
+              }}
+              onDelete={() => {
+                setEditingRoomId(rm.room.id);
+                setConfirmDeleteRoom({ room: rm.room, group: rm.group });
+                close();
+              }}
+              onToggleMute={() => {
+                setRoomMutedMut.mutate({ roomId: rm.room.id, muted: !(rm.room.muted ?? false) });
+                close();
+              }}
+              onMarkRead={() => {
+                markRoomReadMut.mutate({ roomId: rm.room.id });
+                close();
+              }}
+              onSetCategory={(categoryId) => {
+                setRoomCategoryMut.mutate({ groupId: rm.group.id, roomId: rm.room.id, categoryId });
+                close();
+              }}
+              onCopyId={() => {
+                void navigator.clipboard?.writeText(rm.room.id).catch(() => undefined);
+                notify("ID da sala copiado.");
+                close();
+              }}
+            />
+          );
+        })()}
+
+      {folderMenu && (
+        <FolderContextMenu
+          x={folderMenu.x}
+          y={folderMenu.y}
+          folderName={folderMenu.folderName}
+          onClose={() => setFolderMenu(null)}
+          onRename={() => {
+            setFolderRename({ id: folderMenu.folderId, name: folderMenu.folderName });
+            setFolderName(folderMenu.folderName);
+            setFolderMenu(null);
+          }}
+          onDelete={() => {
+            setConfirmDeleteFolder({ id: folderMenu.folderId, name: folderMenu.folderName });
+            setFolderMenu(null);
+          }}
+        />
+      )}
+
+      {categoryMenu && (
+        <CategoryContextMenu
+          x={categoryMenu.x}
+          y={categoryMenu.y}
+          categoryName={categoryMenu.categoryName}
+          onClose={() => setCategoryMenu(null)}
+          onRename={() => {
+            setCategoryRename({ groupId: categoryMenu.groupId, categoryId: categoryMenu.categoryId, name: categoryMenu.categoryName });
+            setCategoryName(categoryMenu.categoryName);
+            setCategoryMenu(null);
+          }}
+          onDelete={() => {
+            setConfirmDeleteCategory({ groupId: categoryMenu.groupId, categoryId: categoryMenu.categoryId, name: categoryMenu.categoryName });
+            setCategoryMenu(null);
+          }}
+        />
+      )}
+
+      {/* Barra da chamada 1:1 (1.0.6): fixa embaixo, em qualquer tela. */}
+      {callState && callState.phase === "active" && voice.voiceRoomId === `call-${callState.callId}` && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl">
+          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+          <span className="text-xs font-bold">📞 Chamada com {callState.targetName}</span>
+          <span className="text-[11px] text-[var(--dim)]">{voice.participants.length} na chamada</span>
+          <button type="button" onClick={() => void endCall(callState.callId)} className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+            Encerrar chamada
+          </button>
+        </div>
+      )}
+
+      {callState?.phase === "calling" && (
+        <Modal title={`📞 Chamando ${callState.targetName}…`} onClose={() => void endCall(callState.callId)}>
+          <p className="text-sm text-[var(--dim)]">Aguardando {callState.targetName} atender a chamada…</p>
+          <div className="flex justify-end">
+            <button type="button" onClick={() => void endCall(callState.callId)} className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold">
+              Cancelar chamada
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {incomingCall && (
+        <Modal title={`📞 Chamada de ${incomingCall.fromName}`} onClose={() => setIncomingCall(null)}>
+          <p className="text-sm text-[var(--dim)]">{incomingCall.fromName} está te ligando.</p>
+          <div className="flex gap-2 justify-end">
+            <button type="button" onClick={() => void declineCall(incomingCall.callId, incomingCall.notificationId)} className={btnGhost}>
+              Recusar
+            </button>
+            <button
+              type="button"
+              onClick={() => void acceptCall(incomingCall.callId, incomingCall.fromUserId, incomingCall.fromName, incomingCall.notificationId)}
+              className={btnPrimary}
+            >
+              Aceitar
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* ===== Modais dos menus de botão direito (1.0.6) ===== */}
+      {verifyMember && (
+        <Modal title={verifyMember.self ? "🔐 Meu Código de Verificação" : `🔐 Código de Verificação de ${displayNameOf(verifyMember.member)}`} onClose={() => setVerifyMember(null)}>
+          <p className="text-center text-3xl font-black tracking-[0.3em] mono py-3">
+            {verifyMember.self ? (state?.myVerificationCode ?? "—") : (verifyMember.member.verificationCode ?? "—")}
+          </p>
+          <p className="text-xs text-[var(--dim)] leading-relaxed">
+            Compare este código com o que a pessoa vê no perfil dela. Se os códigos forem iguais, você está falando com a pessoa certa.
+          </p>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                const code = verifyMember.self ? state?.myVerificationCode : verifyMember.member.verificationCode;
+                if (code) void copyText(code, notify);
+              }}
+              className={btnPrimary}
+            >
+              📋 Copiar código
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {noteEditor && (
+        <Modal title={`📝 Nota sobre ${displayNameOf(noteEditor)}`} onClose={() => setNoteEditor(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!noteEditor.userId) return;
+              setUserNoteMut.mutate({ targetUserId: noteEditor.userId, note: noteText.trim() });
+              setNoteEditor(null);
+            }}
+            className="space-y-3"
+          >
+            <textarea
+              value={noteText}
+              onChange={(e) => setNoteText(e.target.value)}
+              rows={4}
+              placeholder="Escreva uma nota sobre esta pessoa…"
+              aria-label="Nota sobre esta pessoa"
+              className={inputCls}
+              autoFocus
+            />
+            <p className="text-[11px] text-[var(--dim)]">Visível apenas para você. Deixe em branco para apagar a nota.</p>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setNoteEditor(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={setUserNoteMut.isPending || !noteEditor.userId}>
+                Salvar nota
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {friendNickEditor && (
+        <Modal title={`🏷️ Apelido de amigo — ${displayNameOf(friendNickEditor)}`} onClose={() => setFriendNickEditor(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!friendNickEditor.userId) return;
+              setFriendNicknameMut.mutate({ friendUserId: friendNickEditor.userId, nickname: friendNickText.trim() });
+              setFriendNickEditor(null);
+            }}
+            className="space-y-3"
+          >
+            <input
+              value={friendNickText}
+              onChange={(e) => setFriendNickText(e.target.value)}
+              type="text"
+              placeholder="Apelido que só você vê"
+              aria-label="Apelido de amigo"
+              className={inputCls}
+              autoFocus
+            />
+            <p className="text-[11px] text-[var(--dim)]">Deixe em branco para apagar o apelido.</p>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setFriendNickEditor(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={setFriendNicknameMut.isPending || !friendNickEditor.userId}>
+                Salvar apelido
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {serverNickEditor && (
+        <Modal title={`✏️ Alterar apelido — ${displayNameOf(serverNickEditor.member)}`} onClose={() => setServerNickEditor(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!serverNickEditor.member.userId) return;
+              setServerNicknameMut.mutate({ groupId: serverNickEditor.groupId, targetUserId: serverNickEditor.member.userId, nickname: serverNickText.trim() });
+              setServerNickEditor(null);
+            }}
+            className="space-y-3"
+          >
+            <input
+              value={serverNickText}
+              onChange={(e) => setServerNickText(e.target.value)}
+              type="text"
+              placeholder="Apelido neste servidor"
+              aria-label="Apelido no servidor"
+              className={inputCls}
+              autoFocus
+            />
+            <p className="text-[11px] text-[var(--dim)]">Só o admin do grupo pode alterar. Deixe em branco para limpar o apelido.</p>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setServerNickEditor(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={setServerNicknameMut.isPending || !serverNickEditor.member.userId}>
+                Salvar apelido
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {confirmUnfriend && (
+        <Modal title="💔 Desfazer amizade" onClose={() => setConfirmUnfriend(null)}>
+          <p className="text-sm">Desfazer amizade com {displayNameOf(confirmUnfriend)}?</p>
+          <div className="flex gap-2 justify-end">
+            <button type="button" onClick={() => setConfirmUnfriend(null)} className={btnGhost}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (confirmUnfriend.userId) removeFriendMut.mutate(confirmUnfriend.userId);
+                setConfirmUnfriend(null);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+            >
+              Desfazer amizade
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {serverSettingsGroup &&
+        (() => {
+          const g = serverSettingsGroup;
+          const admin = isAdminOf(g);
+          return (
+            <Modal title={`⚙️ Config. do servidor — ${g.name}`} onClose={() => setServerSettingsGroup(null)} wide>
+              <div className="space-y-5">
+                <section className="space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Nome e ícone</p>
+                  <div className="flex gap-2 flex-wrap">
+                    <input value={serverSettingsName} onChange={(e) => setServerSettingsName(e.target.value)} type="text" aria-label="Nome do grupo" className={`${inputCls} flex-1 min-w-[200px]`} />
+                    <select value={serverSettingsIcon} onChange={(e) => setServerSettingsIcon(e.target.value)} className={inputCls + " w-32"} aria-label="Ícone do grupo">
+                      <option value="🛡️">🛡️ Escudo</option>
+                      <option value="⚔️">⚔️ Espadas</option>
+                      <option value="👑">👑 Coroa</option>
+                      <option value="🔮">🔮 Orbe</option>
+                      <option value="🌑">🌑 Eclipse</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const args: { groupId: string; name?: string; icon?: string } = { groupId: g.id };
+                        if (serverSettingsName.trim() && serverSettingsName.trim() !== g.name) args.name = serverSettingsName.trim();
+                        if (serverSettingsIcon !== g.icon) args.icon = serverSettingsIcon;
+                        if (args.name || args.icon) updateGroupMut.mutate(args);
+                      }}
+                      disabled={updateGroupMut.isPending}
+                      className={btnPrimary}
+                    >
+                      Salvar
+                    </button>
+                  </div>
+                </section>
+                <section className="space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Convite</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="mono text-xs font-bold break-all">{g.inviteCode}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = `${window.location.origin}/invite/${g.inviteCode}`;
+                        void navigator.clipboard?.writeText(url).catch(() => undefined);
+                        notify("Link de convite copiado");
+                      }}
+                      className={btnGhost + " text-xs"}
+                    >
+                      🔗 Copiar link
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => regenInviteForMut.mutate({ groupId: g.id })}
+                      disabled={regenInviteForMut.isPending}
+                      className={btnGhost + " text-xs"}
+                    >
+                      ↻ Regenerar convite
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[var(--dim)]">Regenerar revoga o convite anterior e copia o link novo.</p>
+                </section>
+                <section className="space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Tags &amp; Cargos</p>
+                  <TagManager
+                    group={g}
+                    canEdit={canEditTagsOf(g)}
+                    isAdmin={admin}
+                    onCreate={(args) => createTagForMut.mutate({ groupId: g.id, ...args })}
+                    onToggle={(memberId, tagId) => toggleTagForMut.mutate({ groupId: g.id, memberId, tagId })}
+                    onDeleteTag={(tagId) => deleteTagForMut.mutate({ groupId: g.id, tagId })}
+                    onSetTagPermission={(memberId, can) => setTagPermissionForMut.mutate({ groupId: g.id, memberId, canEditTags: can })}
+                  />
+                </section>
+                {admin && (
+                  <section className="space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Transferir admin</p>
+                    <div className="flex gap-2 flex-wrap">
+                      <select value={transferTargetId} onChange={(e) => setTransferTargetId(e.target.value)} className={inputCls + " flex-1 min-w-[200px]"} aria-label="Novo admin do grupo">
+                        <option value="">Escolha um membro…</option>
+                        {g.members
+                          .filter((m) => !m.isSelf)
+                          .map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}
+                            </option>
+                          ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = g.members.find((m) => m.id === transferTargetId);
+                          if (target?.userId) transferAdminMut.mutate({ groupId: g.id, targetUserId: target.userId });
+                        }}
+                        disabled={transferAdminMut.isPending || !transferTargetId}
+                        className={btnPrimary}
+                      >
+                        Transferir
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-[var(--dim)]">Você deixa de ser admin e o membro escolhido vira o admin do grupo.</p>
+                  </section>
+                )}
+                {admin && (
+                  <section className="space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Denúncias do servidor</p>
+                    {(reportsQuery.data?.reports ?? []).length === 0 ? (
+                      <p className="text-xs text-[var(--dim)]">Nenhuma denúncia neste grupo.</p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {(reportsQuery.data?.reports ?? []).map((r) => (
+                          <div key={r.id} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)]">
+                            <p className="text-xs font-bold">
+                              {r.reason} <span className="font-normal text-[var(--dim)]">— por {r.reporterName}</span>
+                            </p>
+                            {r.details && <p className="text-xs text-[var(--dim)] mt-0.5 break-words">{r.details}</p>}
+                            <p className="text-[11px] text-[var(--muted)] mt-1">
+                              {formatMessageTime(typeof r.createdAt === "number" ? new Date(r.createdAt).toISOString() : (r.createdAt as string | null | undefined), "")} · {r.status === "pending" ? "pendente" : r.status === "resolved" ? "resolvida" : "descartada"}
+                            </p>
+                            {r.status === "pending" && (
+                              <div className="flex gap-1.5 mt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => resolveServerReportMut.mutate({ groupId: g.id, reportId: r.id, status: "resolved" })}
+                                  className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] font-semibold"
+                                >
+                                  Resolver
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => resolveServerReportMut.mutate({ groupId: g.id, reportId: r.id, status: "dismissed" })}
+                                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
+                                >
+                                  Descartar
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+                {admin && (
+                  <section className="space-y-2 border-t border-[var(--border)] pt-4">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-rose-300">Zona de perigo</p>
+                    {confirmDeleteServer ? (
+                      <div className="space-y-1.5">
+                        <p className="text-xs text-rose-300 font-semibold">Excluir “{g.name}” para todo mundo? Não dá para desfazer.</p>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              deleteGroupForMut.mutate({ groupId: g.id });
+                              setConfirmDeleteServer(false);
+                              setServerSettingsGroup(null);
+                            }}
+                            disabled={deleteGroupForMut.isPending}
+                            className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold disabled:opacity-50"
+                          >
+                            {deleteGroupForMut.isPending ? "Excluindo…" : "Sim, excluir"}
+                          </button>
+                          <button type="button" onClick={() => setConfirmDeleteServer(false)} className={btnGhost}>
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button type="button" onClick={() => setConfirmDeleteServer(true)} className="w-full text-left px-2.5 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/15">
+                        🗑️ Excluir grupo
+                      </button>
+                    )}
+                  </section>
+                )}
+              </div>
+            </Modal>
+          );
+        })()}
+
+      {serverProfileGroup && (
+        <Modal title={`✏️ Editar perfil por servidor — ${serverProfileGroup.name}`} onClose={() => setServerProfileGroup(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              const avatar = serverProfileAvatarUrl.trim() || serverProfileAvatar || null;
+              setMyServerProfileMut.mutate({
+                groupId: serverProfileGroup.id,
+                nickname: serverProfileNick.trim() || null,
+                avatarUrl: avatar,
+              });
+              setServerProfileGroup(null);
+            }}
+            className="space-y-3"
+          >
+            <div>
+              <label htmlFor="server-profile-nick" className="block text-xs text-[var(--dim)] mb-1">Apelido neste servidor</label>
+              <input
+                id="server-profile-nick"
+                value={serverProfileNick}
+                onChange={(e) => setServerProfileNick(e.target.value)}
+                type="text"
+                placeholder={account.displayName}
+                aria-label="Apelido neste servidor"
+                className={inputCls}
+              />
+              <p className="text-[11px] text-[var(--dim)] mt-1">Seu nome neste grupo passa a ser este apelido. Em branco, volta o nome da conta.</p>
+            </div>
+            <div>
+              <p className="text-xs text-[var(--dim)] mb-1">Avatar neste servidor</p>
+              <div className="grid grid-cols-5 gap-2">
+                {DEFAULT_AVATARS.map((a) => {
+                  const value = `default:${a.id}`;
+                  const selected = serverProfileAvatar === value;
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      onClick={() => {
+                        setServerProfileAvatar(value);
+                        setServerProfileAvatarUrl("");
+                      }}
+                      title={a.label}
+                      aria-label={`Avatar ${a.label}`}
+                      aria-pressed={selected}
+                      className={`aspect-square rounded-xl border flex items-center justify-center text-2xl transition ${selected ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/50 bg-white/10" : "border-[var(--border)] bg-white/5 hover:bg-white/10"}`}
+                    >
+                      {a.icon}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setServerProfileAvatar(profile?.avatarUrl ?? "");
+                    setServerProfileAvatarUrl("");
+                  }}
+                  title="Usar meu avatar global"
+                  aria-label="Usar meu avatar global"
+                  className={`aspect-square rounded-xl border flex items-center justify-center text-[11px] font-semibold transition ${serverProfileAvatar === (profile?.avatarUrl ?? "") && !serverProfileAvatarUrl ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/50 bg-white/10" : "border-[var(--border)] bg-white/5 hover:bg-white/10"}`}
+                >
+                  Global
+                </button>
+              </div>
+              <input
+                value={serverProfileAvatarUrl}
+                onChange={(e) => setServerProfileAvatarUrl(e.target.value)}
+                type="text"
+                placeholder="ou cole a URL de uma imagem"
+                aria-label="URL de avatar personalizada"
+                className={`${inputCls} mt-2`}
+              />
+            </div>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setServerProfileGroup(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={setMyServerProfileMut.isPending}>
+                Salvar perfil
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {eventModalGroup && (
+        <Modal title={`📅 Criar evento — ${eventModalGroup.name}`} onClose={() => setEventModalGroup(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!eventName.trim() || !eventWhen) return;
+              const startsAt = new Date(eventWhen).getTime();
+              if (Number.isNaN(startsAt)) return;
+              createEventMut.mutate({
+                groupId: eventModalGroup.id,
+                roomId: eventRoomId || null,
+                name: eventName.trim(),
+                description: eventDesc.trim() || undefined,
+                startsAt,
+              });
+              setEventModalGroup(null);
+            }}
+            className="space-y-3"
+          >
+            <div>
+              <label htmlFor="event-name" className="block text-xs text-[var(--dim)] mb-1">Nome do evento</label>
+              <input id="event-name" value={eventName} onChange={(e) => setEventName(e.target.value)} type="text" placeholder="Ex: Noite de jogos" className={inputCls} autoFocus />
+            </div>
+            <div>
+              <label htmlFor="event-desc" className="block text-xs text-[var(--dim)] mb-1">Descrição (opcional)</label>
+              <textarea id="event-desc" value={eventDesc} onChange={(e) => setEventDesc(e.target.value)} rows={3} placeholder="Detalhes do evento…" className={inputCls} />
+            </div>
+            <div>
+              <label htmlFor="event-room" className="block text-xs text-[var(--dim)] mb-1">Sala</label>
+              <select id="event-room" value={eventRoomId} onChange={(e) => setEventRoomId(e.target.value)} className={inputCls} aria-label="Sala do evento">
+                <option value="">Sem sala específica</option>
+                {eventModalGroup.rooms.map((r) => (
+                  <option key={r.id} value={r.id}>{r.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="event-when" className="block text-xs text-[var(--dim)] mb-1">Data e hora</label>
+              <input id="event-when" value={eventWhen} onChange={(e) => setEventWhen(e.target.value)} type="datetime-local" className={inputCls} />
+            </div>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setEventModalGroup(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={createEventMut.isPending || !eventName.trim() || !eventWhen}>
+                Criar evento
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {reportGroup && (
+        <Modal title={`🚩 Denunciar servidor ${reportGroup.name}`} onClose={() => setReportGroup(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              reportServerMut.mutate({ groupId: reportGroup.id, reason: reportReason, details: reportDetails.trim() || undefined });
+              setReportGroup(null);
+            }}
+            className="space-y-3"
+          >
+            <div>
+              <label htmlFor="report-reason" className="block text-xs text-[var(--dim)] mb-1">Motivo</label>
+              <select id="report-reason" value={reportReason} onChange={(e) => setReportReason(e.target.value)} className={inputCls} aria-label="Motivo da denúncia">
+                <option value="Spam">Spam</option>
+                <option value="Conteúdo impróprio">Conteúdo impróprio</option>
+                <option value="Assédio">Assédio</option>
+                <option value="Comportamento abusivo">Comportamento abusivo</option>
+                <option value="Outro">Outro</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="report-details" className="block text-xs text-[var(--dim)] mb-1">Detalhes (opcional)</label>
+              <textarea id="report-details" value={reportDetails} onChange={(e) => setReportDetails(e.target.value)} rows={3} placeholder="Descreva o problema…" className={inputCls} />
+            </div>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setReportGroup(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={reportServerMut.isPending}>
+                Enviar denúncia
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {categoryModalGroup && (
+        <Modal title="📁 Criar categoria" onClose={() => setCategoryModalGroup(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!categoryName.trim()) return;
+              createCategoryMut.mutate({ groupId: categoryModalGroup.id, name: categoryName.trim() });
+              setCategoryModalGroup(null);
+            }}
+            className="space-y-3"
+          >
+            <input value={categoryName} onChange={(e) => setCategoryName(e.target.value)} type="text" placeholder="Nome da categoria" aria-label="Nome da categoria" className={inputCls} autoFocus />
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setCategoryModalGroup(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={createCategoryMut.isPending || !categoryName.trim()}>
+                Criar categoria
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {categoryRename && (
+        <Modal title="✏️ Renomear categoria" onClose={() => setCategoryRename(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!categoryName.trim()) return;
+              renameCategoryMut.mutate({ groupId: categoryRename.groupId, categoryId: categoryRename.categoryId, name: categoryName.trim() });
+              setCategoryRename(null);
+            }}
+            className="space-y-3"
+          >
+            <input value={categoryName} onChange={(e) => setCategoryName(e.target.value)} type="text" placeholder="Nome da categoria" aria-label="Nome da categoria" className={inputCls} autoFocus />
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setCategoryRename(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={renameCategoryMut.isPending || !categoryName.trim()}>
+                Renomear
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {confirmDeleteCategory && (
+        <Modal title={`🗑️ Excluir categoria ${confirmDeleteCategory.name}?`} onClose={() => setConfirmDeleteCategory(null)}>
+          <p className="text-sm">As salas da categoria voltam para “Sem categoria”. A categoria some para todo mundo.</p>
+          <div className="flex gap-2 justify-end">
+            <button type="button" onClick={() => setConfirmDeleteCategory(null)} className={btnGhost}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                deleteCategoryMut.mutate({ groupId: confirmDeleteCategory.groupId, categoryId: confirmDeleteCategory.categoryId });
+                setConfirmDeleteCategory(null);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+            >
+              Excluir categoria
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {folderCreateFor && (
+        <Modal title="📁 Criar pasta" onClose={() => setFolderCreateFor(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!folderName.trim()) return;
+              const target = folderCreateFor;
+              createGroupFolderMut.mutate(
+                { name: folderName.trim() },
+                {
+                  onSuccess: (res) => {
+                    moveGroupToFolderMut.mutate({ groupId: target.id, folderId: res.folderId });
+                    notify(`Pasta criada e grupo ${target.name} movido para ela.`);
+                    setFolderCreateFor(null);
+                  },
+                },
+              );
+            }}
+            className="space-y-3"
+          >
+            <input value={folderName} onChange={(e) => setFolderName(e.target.value)} type="text" placeholder="Nome da pasta" aria-label="Nome da pasta" className={inputCls} autoFocus />
+            <p className="text-[11px] text-[var(--dim)]">O grupo {folderCreateFor.name} vai para a pasta nova.</p>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setFolderCreateFor(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={createGroupFolderMut.isPending || !folderName.trim()}>
+                Criar pasta
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {folderRename && (
+        <Modal title="✏️ Renomear pasta" onClose={() => setFolderRename(null)}>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!folderName.trim()) return;
+              renameGroupFolderMut.mutate({ folderId: folderRename.id, name: folderName.trim() });
+              setFolderRename(null);
+            }}
+            className="space-y-3"
+          >
+            <input value={folderName} onChange={(e) => setFolderName(e.target.value)} type="text" placeholder="Nome da pasta" aria-label="Nome da pasta" className={inputCls} autoFocus />
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setFolderRename(null)} className={btnGhost}>
+                Cancelar
+              </button>
+              <button type="submit" className={btnPrimary} disabled={renameGroupFolderMut.isPending || !folderName.trim()}>
+                Renomear
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {confirmDeleteFolder && (
+        <Modal title={`🗑️ Excluir pasta ${confirmDeleteFolder.name}?`} onClose={() => setConfirmDeleteFolder(null)}>
+          <p className="text-sm">Os grupos da pasta voltam para fora dela. A pasta some.</p>
+          <div className="flex gap-2 justify-end">
+            <button type="button" onClick={() => setConfirmDeleteFolder(null)} className={btnGhost}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                deleteGroupFolderMut.mutate({ folderId: confirmDeleteFolder.id });
+                setConfirmDeleteFolder(null);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+            >
+              Excluir pasta
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {confirmLeaveGroup && (
+        <Modal title={`🚪 Sair de ${confirmLeaveGroup.name}?`} onClose={() => setConfirmLeaveGroup(null)}>
+          <p className="text-sm">Você vai sair do grupo e só volta com um novo convite.</p>
+          <div className="flex gap-2 justify-end">
+            <button type="button" onClick={() => setConfirmLeaveGroup(null)} className={btnGhost}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                leaveGroupMut.mutate({ groupId: confirmLeaveGroup.id });
+                setConfirmLeaveGroup(null);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+            >
+              Sair do servidor
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {confirmDeleteRoom && (
+        <Modal title={`🗑️ Excluir sala #${confirmDeleteRoom.room.name}?`} onClose={() => setConfirmDeleteRoom(null)}>
+          <p className="text-sm">A sala e o histórico dela somem para todo mundo. Não dá para desfazer.</p>
+          <div className="flex gap-2 justify-end">
+            <button type="button" onClick={() => setConfirmDeleteRoom(null)} className={btnGhost}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                deleteRoomMut.mutate();
+                setConfirmDeleteRoom(null);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+            >
+              Excluir sala
+            </button>
+          </div>
+        </Modal>
       )}
 
       {/* Menu de contexto do chat (Parte 2): botão direito numa mensagem. */}
@@ -9852,8 +12003,11 @@ function MemberProfileCard({
   const owned = ownedMagics
     .map((id) => catalog.find((p) => p.id === id))
     .filter((p): p is PowerItem => Boolean(p));
+  // Nome exibido (1.0.6): apelido de amigo tem prioridade sobre o nome
+  // (que já vem com o apelido por servidor).
+  const displayName = member.friendNickname ?? member.name;
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label={`Perfil de ${member.name}`}>
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label={`Perfil de ${displayName}`}>
       <button type="button" aria-label="Fechar perfil" className="absolute inset-0 cursor-default" onClick={onClose} />
       <div className="relative bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-sm p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl">
         <div className="flex items-start justify-between gap-3">
@@ -9866,11 +12020,14 @@ function MemberProfileCard({
             <div className="min-w-0">
               <div className="text-base font-bold truncate">
                 {isSelf ? (
-                  <StyledName name={member.name} nickCode={nickCode} fallbackClass={magicNameClass(member.magic, group.isSupreme, true)} />
+                  <StyledName name={displayName} nickCode={nickCode} fallbackClass={magicNameClass(member.magic, group.isSupreme, true)} />
                 ) : (
-                  <span className={magicNameClass(member.magic, group.isSupreme, true)}>{member.name}</span>
+                  <span className={magicNameClass(member.magic, group.isSupreme, true)}>{displayName}</span>
                 )}
               </div>
+              {member.friendNickname && member.friendNickname !== member.name && (
+                <p className="text-[11px] text-[var(--dim)] truncate">Nome no servidor: {member.name}</p>
+              )}
               {isSelf && statusText ? (
                 <p className="text-xs text-[var(--dim)] italic truncate">
                   <StyledStatus raw={statusText} />
@@ -9944,6 +12101,15 @@ function MemberProfileCard({
           )}
         </div>
 
+        {/* Minha nota sobre esta pessoa (1.0.6): visível apenas para mim. */}
+        {!isSelf && member.note && (
+          <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">📝 Sua nota</p>
+            <p className="text-sm mt-1 break-words">{member.note}</p>
+            <p className="text-[11px] text-[var(--muted)] mt-1">Visível apenas para você.</p>
+          </div>
+        )}
+
         {/* Adicionar amigo: não aparece para si mesmo nem para bot/linha
             sem conta; pedido enviado/recebido e amizade mostram o estado
             em vez de mandar duplicado. */}
@@ -9954,8 +12120,8 @@ function MemberProfileCard({
                 type="button"
                 onClick={onAddFriend}
                 disabled={addFriendPending}
-                title={`Enviar pedido de amizade para ${member.name}`}
-                aria-label={`Adicionar ${member.name} como amigo`}
+                title={`Enviar pedido de amizade para ${displayName}`}
+                aria-label={`Adicionar ${displayName} como amigo`}
                 className={`${btnPrimary} w-full disabled:opacity-50`}
               >
                 {addFriendPending ? "Enviando…" : "➕ Adicionar amigo"}
@@ -9965,7 +12131,7 @@ function MemberProfileCard({
             ) : friendState === "outgoing" ? (
               <p className="text-xs text-center text-[var(--dim)] py-2 rounded-lg bg-white/5 border border-[var(--border)]">✓ Pedido de amizade enviado — aguardando resposta</p>
             ) : (
-              <p className="text-xs text-center text-[var(--dim)] py-2 rounded-lg bg-white/5 border border-[var(--border)]">📩 {member.name.split(" ")[0]} te enviou um pedido — responda em Amigos → Pedidos</p>
+              <p className="text-xs text-center text-[var(--dim)] py-2 rounded-lg bg-white/5 border border-[var(--border)]">📩 {displayName.split(" ")[0]} te enviou um pedido — responda em Amigos → Pedidos</p>
             )}
           </div>
         )}
