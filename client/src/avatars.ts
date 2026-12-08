@@ -56,3 +56,19 @@ export function resolveAvatarUrl(value: string | null | undefined): string | nul
   }
   return value;
 }
+
+/** Avatar padrão determinístico por usuário (1.0.15): quem não tem foto
+ *  exibe um dos 10 avatares padrão, sempre o mesmo para o mesmo id
+ *  (hash djb2 sobre o id da conta). O usuário pode trocar depois em
+ *  Minha Conta pelo AvatarPicker — isto é só o fallback visual. */
+export function defaultAvatarForUser(userId: string | null | undefined): DefaultAvatar {
+  let h = 5381;
+  const s = userId ?? "";
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return DEFAULT_AVATARS[h % DEFAULT_AVATARS.length]!;
+}
+
+/** URL do avatar padrão determinístico por usuário (1.0.15). */
+export function defaultAvatarUrlForUser(userId: string | null | undefined): string {
+  return defaultAvatarForUser(userId).url;
+}

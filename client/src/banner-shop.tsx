@@ -36,7 +36,8 @@
 // Equipar usa a action real do servidor (setProfileBanner, com posse
 // verificada); comprar usa buyBanner (posse por usuário em
 // owned_banners, devolvida em profile.ownedBanners no estado).
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import gifDragonballVideo2 from "./banners/dragonball-video-2.gif";
 import gifDragonballVideo from "./banners/dragonball-video.gif";
 import gifMarioVideo from "./banners/mario-video.gif";
@@ -313,6 +314,87 @@ export function ProfileBanner({ bannerId, className }: { bannerId: string | null
 // "sujo") — nesse caso o GIF anima sempre, como antes, sem quebrar nada.
 const gifPosterCache = new Map<string, string | null>();
 
+/** Poster do primeiro quadro de um GIF (1.0.15, extraído do PausedGif):
+    carrega o GIF numa Image fora da tela, desenha o quadro 0 num canvas
+    e devolve o PNG como data URL; `null` = a extração falhou (ex.: URL
+    externa sem CORS deixa o canvas "sujo") ou ainda não terminou — nesse
+    caso quem usa mostra o GIF direto, sem quebrar nada. O resultado fica
+    em cache por URL, então cada GIF é extraído uma só vez. */
+export function useGifPoster(src: string | null | undefined): string | null {
+  const [poster, setPoster] = useState<string | null>(() => (src ? (gifPosterCache.get(src) ?? null) : null));
+  useEffect(() => {
+    if (!src) {
+      setPoster(null);
+      return;
+    }
+    if (gifPosterCache.has(src)) {
+      setPoster(gifPosterCache.get(src) ?? null);
+      return;
+    }
+    let cancelled = false;
+    const im = new Image();
+    im.onload = () => {
+      if (cancelled) return;
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = im.naturalWidth;
+        canvas.height = im.naturalHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("sem contexto 2d");
+        // onLoad dispara com o primeiro quadro decodificado: o poster é
+        // o quadro 0 do GIF.
+        ctx.drawImage(im, 0, 0);
+        const data = canvas.toDataURL("image/png");
+        gifPosterCache.set(src, data);
+        setPoster(data);
+      } catch {
+        // Canvas "sujo" (imagem externa sem CORS) ou outro erro: sem
+        // poster — o GIF anima sempre, como antes.
+        gifPosterCache.set(src, null);
+      }
+    };
+    im.onerror = () => {
+      gifPosterCache.set(src, null);
+    };
+    im.src = src;
+    return () => {
+      cancelled = true;
+    };
+  }, [src]);
+  return poster;
+}
+
+/** Moldura de Nameplate (1.0.15): o banner equipado do usuário como
+    fundo decorativo ao redor do nome de exibição. Sem banner, renderiza
+    só `children`, sem wrapper. Com banner, o GIF fica PARADO no primeiro
+    quadro por padrão e só anima no hover do wrapper; dentro de um
+    ancestral `.effects-off` (toggle pessoal de efeitos desligado) nunca
+    anima. O nome vai por cima com sombra escura para legibilidade. */
+export function NameplateFrame({ banner, children, className }: { banner: string | null | undefined; children: ReactNode; className?: string }) {
+  const url = bannerUrlFor(banner);
+  const poster = useGifPoster(url);
+  const [hover, setHover] = useState(false);
+  if (!url) return <>{children}</>;
+  // Sem hover e sem poster, mostra o GIF; com poster pronto, o poster;
+  // no hover, o GIF (a animação recomeça do início).
+  const shown = hover || !poster ? url : poster;
+  return (
+    <span
+      className={`relative inline-flex max-w-full items-center overflow-hidden rounded-md align-middle ${className ?? ""}`}
+      onMouseEnter={(e) => {
+        if (e.currentTarget.closest(".effects-off")) return;
+        setHover(true);
+      }}
+      onMouseLeave={() => setHover(false)}
+    >
+      <img src={shown} alt="" aria-hidden="true" className="absolute inset-0 h-full w-full object-cover pointer-events-none" />
+      <span className="relative z-10 min-w-0 truncate px-1.5 py-1" style={{ textShadow: "0 1px 3px rgba(0,0,0,0.9), 0 0 6px rgba(0,0,0,0.7)" }}>
+        {children}
+      </span>
+    </span>
+  );
+}
+
 /** <img> de GIF que fica parado no primeiro quadro e só anima no hover
     (1.0.14). Enquanto o poster ainda não existe, mostra o GIF (nunca
     fica em branco); no hover troca para o GIF, que recomeça do quadro 0.
@@ -330,50 +412,19 @@ export function PausedGif({
   loading?: "lazy" | "eager";
   decoding?: "async" | "sync" | "auto";
 }) {
-  const [poster, setPoster] = useState<string | null>(() => gifPosterCache.get(src) ?? null);
+  const poster = useGifPoster(src);
   const [hover, setHover] = useState(false);
-  const imgRef = useRef<HTMLImageElement | null>(null);
-  const extractPoster = useCallback(() => {
-    // Já tentado (com ou sem sucesso)? Não tenta de novo.
-    if (gifPosterCache.has(src)) {
-      setPoster(gifPosterCache.get(src) ?? null);
-      return;
-    }
-    const el = imgRef.current;
-    if (!el || !el.naturalWidth || !el.naturalHeight) return;
-    try {
-      const canvas = document.createElement("canvas");
-      canvas.width = el.naturalWidth;
-      canvas.height = el.naturalHeight;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("sem contexto 2d");
-      // onLoad dispara com o primeiro quadro decodificado: o poster é
-      // o quadro 0 do GIF.
-      ctx.drawImage(el, 0, 0);
-      const data = canvas.toDataURL("image/png");
-      gifPosterCache.set(src, data);
-      setPoster(data);
-    } catch {
-      // Canvas "sujo" (imagem externa sem CORS) ou outro erro: sem
-      // poster — o GIF anima sempre, como antes.
-      gifPosterCache.set(src, null);
-    }
-  }, [src]);
   // Sem hover e sem poster, mostra o GIF; com poster pronto, o poster;
   // no hover, o GIF (a animação recomeça do início).
   const shown = hover || !poster ? src : poster;
   return (
     <img
-      ref={imgRef}
       src={shown}
       alt={alt ?? ""}
       aria-hidden={alt ? undefined : true}
       className={className}
       loading={loading}
       decoding={decoding}
-      onLoad={() => {
-        if (!hover) extractPoster();
-      }}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     />

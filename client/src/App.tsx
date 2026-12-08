@@ -46,12 +46,12 @@ import divineDropUrl from "./sounds/divine-drop.mp3";
 import chaosSaidaUrl from "./sounds/chaos-saida.wav";
 import sinoUrl from "./sounds/sino.wav";
 import popUrl from "./sounds/pop.wav";
-import { DEFAULT_AVATARS, defaultAvatarLabel, resolveAvatarUrl } from "./avatars";
+import { DEFAULT_AVATARS, defaultAvatarLabel, defaultAvatarUrlForUser, resolveAvatarUrl } from "./avatars";
 import { nickCss, parseNickCode, resolveXatColor } from "./nick-style";
 // Temas de nome na lista de membros / cartão de perfil (1.0.9) e banner
 // animado de perfil (Loja de Banners, em banner-shop.tsx).
-import { MemberName, highestRoleOf, memberRoleColorHex, roleColorHex } from "./name-themes";
-import { BannerShop, bannerIdFromValue, ProfileBanner } from "./banner-shop";
+import { MemberName, highestNonVipRoleColor, highestRoleOf, memberRoleColorHex, roleColorHex } from "./name-themes";
+import { BannerShop, bannerIdFromValue, NameplateFrame, ProfileBanner } from "./banner-shop";
 
 // Sons de entrada/saída da voz que o usuário pode escolher em
 // Configurações do sistema → Voz e Vídeo. "none" = sem som.
@@ -626,25 +626,32 @@ function MicOffIcon({ className }: { className?: string }) {
   );
 }
 
-function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, big }: { pawn: string; nickCode?: string | null; pawnFx?: string | null; avatarUrl?: string | null; big?: boolean }) {
+function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, userId, big, round }: { pawn: string; nickCode?: string | null; pawnFx?: string | null; avatarUrl?: string | null; userId?: string | null; big?: boolean; round?: boolean }) {
   const zoom = useContext(ZoomContext);
   const st = parseNickCode(nickCode);
   const size = big ? "w-14 h-14 text-3xl" : "w-8 h-8 text-base";
   // "default:<id>" vira o SVG empacotado; data URL e link passam direto.
-  const src = resolveAvatarUrl(avatarUrl);
+  // Sem foto e com o peão genérico 👤, mostra o avatar padrão
+  // determinístico do usuário (1.0.15); peões de powers e o 👑 do
+  // fundador nunca são substituídos.
+  const src = resolveAvatarUrl(avatarUrl) ?? ((!pawn || pawn === "👤") && userId ? defaultAvatarUrlForUser(userId) : null);
+  // Redondo (1.0.15): a lista de membros usa avatar redondo, igual ao
+  // Discord; o resto do app mantém o quadrado arredondado.
+  const rounding = round ? "rounded-full" : "rounded-xl";
+  const imgRounding = round ? "rounded-full" : "rounded-[10px]";
   const hatEmoji = st.hatBase ? (HAT_EMOJI[st.hatBase] ?? "🎩") : null;
   const gemColor = st.everyPrefix ? (EVERY_GEM_COLORS[st.everyPrefix.charAt(1).toLowerCase()] ?? "#22c55e") : null;
   const fx = pawnFx ? PAWN_FX_STYLES[pawnFx] : undefined;
   const zoomable = zoom && !big;
   return (
     <span
-      className={`relative inline-flex items-center justify-center ${size} rounded-xl ${fx ? `${fx.bg} pawn-aura-anim` : "bg-[var(--surface-2)]"} border shrink-0 overflow-visible ${zoomable ? "group cursor-zoom-in" : ""}`}
+      className={`relative inline-flex items-center justify-center ${size} ${rounding} ${fx ? `${fx.bg} pawn-aura-anim` : "bg-[var(--surface-2)]"} border shrink-0 overflow-visible ${zoomable ? "group cursor-zoom-in" : ""}`}
       style={{ borderColor: fx ? fx.border : gemColor ?? undefined, boxShadow: fx ? fx.shadow : gemColor ? `0 0 10px ${gemColor}66` : undefined, ...(fx ? ({ "--pawn-aura": fx.aura } as CSSProperties) : {}) }}
       title={fx ? `Peão ${fx.label}` : zoomable ? "Zoom: avatar ampliado ao passar o mouse" : undefined}
       tabIndex={zoomable ? 0 : undefined}
     >
       {src ? (
-        <img src={src} alt="" className="w-full h-full object-cover rounded-[10px]" />
+        <img src={src} alt="" className={`w-full h-full object-cover ${imgRounding}`} />
       ) : (
         <span className={`leading-none ${fx || hatEmoji || gemColor ? "pw-anim-bob" : ""}`}>{pawn}</span>
       )}
@@ -668,6 +675,16 @@ function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, big }: { pawn: string; n
       )}
     </span>
   );
+}
+
+// Avatar de voz (1.0.15): foto do membro/próprio, senão avatar padrão
+// por id quando o peão é o fallback genérico 👤, senão null (o chamador
+// mantém o emoji do peão — ex.: 👑 do fundador, peões de powers).
+function voiceAvatarSrc(avatarUrl: string | null | undefined, userId: string | null | undefined, pawn: string | null | undefined): string | null {
+  const direct = resolveAvatarUrl(avatarUrl);
+  if (direct) return direct;
+  if ((!pawn || pawn === "👤") && userId) return defaultAvatarUrlForUser(userId);
+  return null;
 }
 
 function readFileAsDataURL(file: File | Blob): Promise<string> {
@@ -4373,8 +4390,19 @@ function FriendsCenter({
             ) : (
               list.map((f) => (
                 <div key={f.userId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
-                  <span className="relative w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center font-bold shrink-0">
-                    {f.displayName.charAt(0).toUpperCase()}
+                  <span className="relative w-9 h-9 rounded-full shrink-0">
+                    {(() => {
+                      // Foto do amigo (1.0.15, listFriends.avatarUrl),
+                      // senão o avatar padrão determinístico por id.
+                      const fSrc = resolveAvatarUrl(f.avatarUrl) ?? defaultAvatarUrlForUser(f.userId);
+                      return fSrc ? (
+                        <img src={fSrc} alt="" className="w-9 h-9 rounded-full object-cover" />
+                      ) : (
+                        <span className="w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center font-bold">
+                          {f.displayName.charAt(0).toUpperCase()}
+                        </span>
+                      );
+                    })()}
                     <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] ${f.online ? "bg-[var(--accent)]" : "bg-zinc-600"}`} title={f.online ? "Online" : "Offline"} />
                   </span>
                   <div className="min-w-0 flex-1">
@@ -5387,6 +5415,9 @@ export function App() {
   const [invitePrefill, setInvitePrefill] = useState("");
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [pvTarget, setPvTarget] = useState<Member | null>(null);
+  // Painel "Gerenciar perfil e status" (1.0.15, item 5): abre ao clicar
+  // no avatar/nome no painel do usuário.
+  const [manageOwnOpen, setManageOwnOpen] = useState(false);
   const [stageExpanded, setStageExpanded] = useState(false);
   // Palco minimizado: a tela vira um PiP flutuante no canto do chat, e o
   // chat volta a ocupar a tela toda. Lembra? Não — é por sessão, volta ao
@@ -6996,10 +7027,33 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: null, canEditTags: false, powersFree: false, bannerUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: null, canEditTags: false, powersFree: false, bannerUrl: null, avatarUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName };
     },
     [group],
   );
+
+  // Banner do outro no PV (1.0.15, Nameplate): o do alvo, senão o da
+  // linha de membro do grupo com o mesmo userId — o alvo vindo da lista
+  // de amigos chega com bannerUrl null.
+  const pvBannerOf = useCallback(
+    (target: Member): string | null => {
+      if (target.bannerUrl) return target.bannerUrl;
+      for (const g of groups) {
+        const m = g.members.find((x) => x.userId === target.userId);
+        if (m?.bannerUrl) return m.bannerUrl;
+      }
+      return null;
+    },
+    [groups],
+  );
+
+  // Cartão do próprio perfil (1.0.15, item 5, igual ao do Discord):
+  // clicar no avatar ou no nome no painel do usuário abre o painel
+  // "Gerenciar perfil e status" (não o cartão completo — ele abre pelo
+  // botão "Ver Perfil Completo" dentro do painel).
+  const openOwnProfile = useCallback(() => {
+    setManageOwnOpen(true);
+  }, []);
 
   // --- Helpers dos menus de botão direito (1.0.6) ---
   const blockedIds = new Set(state?.blockedUserIds ?? []);
@@ -7658,6 +7712,19 @@ export function App() {
   // (o nome do tema vivia no menu de temas do cabeçalho, movido para
   // Configurações do sistema → Aparência)
   const otherRoomName = groups.flatMap((g) => g.rooms).find((r) => r.id === voice.voiceRoomId)?.name;
+  // Painel "Voz conectada" (1.0.15, Discord): sala e grupo onde estou na
+  // voz — o painel do rodapé da sidebar mostra "Sala / Grupo".
+  const voicePanelRoom = voice.voiceRoomId
+    ? (groups.flatMap((g) => g.rooms.map((r) => ({ roomName: r.name, groupName: g.name, roomId: r.id }))).find((x) => x.roomId === voice.voiceRoomId) ?? null)
+    : null;
+  // Avatares do cartão "Em voz" (1.0.15, item 5): quem está na sala de
+  // voz comigo, no máximo 5, com foto ou avatar padrão por id.
+  const voicePanelAvatars = voice.voiceRoomId
+    ? voice.participants.slice(0, 5).map((p) => {
+        const pm = memberForParticipant(p);
+        return { key: p.peerId, src: voiceAvatarSrc(pm?.avatarUrl ?? null, pm?.userId ?? p.userId ?? p.peerId, p.pawn), pawn: p.pawn };
+      })
+    : [];
   // Nome da sala de voz ativa (1.0.12, item 11): o palco mostra a sala
   // DA VOZ/transmissão, não a de texto selecionada. Sem voz, a sala de
   // texto atual; assistindo, a sala assistida.
@@ -7763,8 +7830,8 @@ export function App() {
     const mMagic = m.isSelf ? profile.equippedMagic : m.magic;
     const mDisplay = displayNameOf(m);
     // Banner equipado do usuário: o próprio usa profile.bannerUrl (URL
-    // direta ou "banner:<id>"); os outros membros ainda não trazem banner
-    // no loadState — sem ele, a linha fica normal.
+    // direta ou "banner:<id>"); os outros trazem bannerUrl no loadState
+    // (1.0.9, users.banner_url da conta dona da linha).
     const memberBannerId = m.isSelf
       ? (profile.bannerUrl ?? null)
       : ((m as { bannerId?: string | null }).bannerId ?? (m as { bannerUrl?: string | null }).bannerUrl ?? null);
@@ -7787,16 +7854,25 @@ export function App() {
           </div>
         )}
         <div className="relative flex items-center gap-2">
-        <span
-          className={`w-2 h-2 rounded-full shrink-0 ${inVoice || m.isSelf || m.presence ? "bg-[var(--accent)]" : "bg-zinc-600"}`}
-          title={inVoice ? "Na voz agora" : m.isSelf || m.presence ? "Online" : "Offline"}
-        />
-        {m.isSelf ? (
-          <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
-        ) : (
-          <span className="text-sm">{m.pawn}</span>
-        )}
-        <div className="min-w-0 flex-1">
+        {/* Avatar redondo (1.0.15, igual ao Discord) com a bolinha de
+            status sobreposta no canto inferior direito. Validado no
+            Discord ao vivo: offline NÃO tem ponto; online/na voz tem
+            ponto verde. Membro offline fica com o nome apagado e o
+            avatar dessaturado. */}
+        <span className={`relative shrink-0 ${!inVoice && !m.isSelf && !m.presence ? "grayscale" : ""}`}>
+          {m.isSelf ? (
+            <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} userId={m.userId} round />
+          ) : (
+            <PawnBadge pawn={m.pawn} nickCode={(m as { nickCode?: string | null }).nickCode ?? null} pawnFx={(m as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={m.avatarUrl} userId={m.userId} round />
+          )}
+          {(inVoice || m.isSelf || m.presence) && (
+            <span
+              className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--surface)] bg-[var(--accent)]"
+              title={inVoice ? "Na voz agora" : m.isSelf || m.presence ? "Online" : "Offline"}
+            />
+          )}
+        </span>
+        <div className={`min-w-0 flex-1 ${!inVoice && !m.isSelf && !m.presence ? "opacity-60" : ""}`}>
           <div className="flex items-center gap-1.5">
             <button type="button" onClick={() => { clearHoverCard(); setProfileMember(m); }} title={`Ver perfil de ${mDisplay}`} className="min-w-0 flex-1 overflow-hidden hover:underline underline-offset-2 text-left">
               {/* Nome com tema (1.0.9): glow/cor/gradiente do nick, senão
@@ -7807,13 +7883,30 @@ export function App() {
                   nickCode: m.isSelf ? profile.nickCode : ((m as { nickCode?: string | null }).nickCode ?? null),
                   magic: mMagic,
                   highestRoleColor: m.highestRoleColor,
-                  tagColor: (group.roles ?? []).find((r) => m.roleIds.includes(r.id))?.color ?? highestRoleOf(m, group.tags)?.color ?? null,
+                  tagColor: highestNonVipRoleColor(m, group.roles, group.tags),
                   isSupreme: group.isSupreme,
                   lifetimeActive: profile.lifetimeActive,
+                  bannerUrl: memberBannerId,
                 }}
                 className="block text-xs font-bold truncate"
+                frameClassName="w-full"
               />
             </button>
+            {/* Selos inline (1.0.15, igual ao Discord): Admin/VIP ao lado
+                do nome, não numa linha separada embaixo. */}
+            {m.tagIds.length > 0 && (
+              <span className="flex gap-1 shrink-0 overflow-hidden">
+                {m.tagIds.map((tid) => {
+                  const t = group.tags.find((x) => x.id === tid);
+                  if (!t) return null;
+                  return (
+                    <span key={tid} className={`text-[9px] px-1 py-px rounded border shrink-0 ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
+                      {t.name}
+                    </span>
+                  );
+                })}
+              </span>
+            )}
             {inVoice && (
               <span className="shrink-0 inline-flex items-center justify-center text-[var(--accent)]" title="Na voz">
                 <MicIcon className="w-3 h-3" />
@@ -7835,19 +7928,6 @@ export function App() {
               {m.presence.details ? ` — ${m.presence.details}` : ""}
               {m.presence.state ? ` (${m.presence.state})` : ""}
             </p>
-          )}
-          {m.tagIds.length > 0 && (
-            <div className="flex flex-wrap gap-1 mt-0.5">
-              {m.tagIds.map((tid) => {
-                const t = group.tags.find((x) => x.id === tid);
-                if (!t) return null;
-                return (
-                  <span key={tid} className={`text-[9px] px-1 py-px rounded border ${TAG_STYLES[t.color] ?? TAG_STYLES.sky}`}>
-                    {t.name}
-                  </span>
-                );
-              })}
-            </div>
           )}
         </div>
         <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
@@ -8009,7 +8089,17 @@ export function App() {
                                 if (pMember) openUserMenu(pMember, e.clientX, e.clientY, group.id);
                               }}
                             >
-                              <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
+                              {(() => {
+                                // Miniatura da voz (1.0.15): foto do membro
+                                // ou própria, senão avatar padrão por id
+                                // quando o peão é o fallback 👤.
+                                const vSrc = voiceAvatarSrc(isMe ? profile.avatarUrl : (pMember?.avatarUrl ?? null), isMe ? account.id : (pMember?.userId ?? p.userId ?? p.peerId), p.pawn);
+                                return vSrc ? (
+                                  <img src={vSrc} alt="" className={`w-5 h-5 rounded-full object-cover shrink-0 ${speakingNow ? "speaking-ring" : ""}`} />
+                                ) : (
+                                  <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
+                                );
+                              })()}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -8866,29 +8956,53 @@ export function App() {
                             return (
                               <div
                                 key={p.peerId}
-                                className="flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-[var(--dim)] hover:bg-white/5"
+                                className="flex items-start gap-1.5 px-2 py-1 rounded-md text-xs text-[var(--dim)] hover:bg-white/5"
                                 onContextMenu={(e) => {
                                   e.preventDefault();
                                   if (occMember) openUserMenu(occMember, e.clientX, e.clientY, group.id);
                                 }}
                               >
-                                <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
-                                {/* Ponto de conexão P2P (1.0.14): verde =
-                                    conectado, âmbar = conectando, vermelho =
-                                    falhou — o par mudo por ICE fica visível. */}
-                                {connState && (
-                                  <span
-                                    title={peerConnLabel(connState)}
-                                    className={`w-2 h-2 rounded-full shrink-0 ${peerConnDotClass(connState)}`}
-                                  />
-                                )}
-                                <span className="truncate flex-1">{occName}</span>
-                                {p.sharing && <span title="Transmitindo tela" className="shrink-0 leading-none">🖥️</span>}
-                                {p.muted && (
-                                  <span title="Microfone mutado" className="shrink-0 inline-flex items-center justify-center text-rose-400">
-                                    <MicOffIcon className="w-3 h-3" />
-                                  </span>
-                                )}
+                                {/* Avatar redondo pequeno (1.0.15, validado
+                                    no Discord): com selo vermelho de mic
+                                    silenciado junto ao avatar. */}
+                                <span className="relative shrink-0">
+                                  {(() => {
+                                    // Miniatura da voz (1.0.15): foto do
+                                    // membro, senão avatar padrão por id
+                                    // quando o peão é o fallback 👤.
+                                    const oSrc = voiceAvatarSrc(occMember?.avatarUrl ?? null, occMember?.userId ?? p.userId ?? p.peerId, p.pawn);
+                                    return oSrc ? (
+                                      <img src={oSrc} alt="" className={`w-5 h-5 rounded-full object-cover shrink-0 ${speakingNow ? "speaking-ring" : ""}`} />
+                                    ) : (
+                                      <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
+                                    );
+                                  })()}
+                                  {p.muted && (
+                                    <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#3A2326] border border-[var(--surface)] flex items-center justify-center text-rose-400" title="Microfone silenciado">
+                                      <MicOffIcon className="w-2.5 h-2.5" />
+                                    </span>
+                                  )}
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    {/* Ponto de conexão P2P (1.0.14): verde =
+                                        conectado, âmbar = conectando, vermelho =
+                                        falhou — o par mudo por ICE fica visível. */}
+                                    {connState && (
+                                      <span
+                                        title={peerConnLabel(connState)}
+                                        className={`w-2 h-2 rounded-full shrink-0 ${peerConnDotClass(connState)}`}
+                                      />
+                                    )}
+                                    <span className="truncate">{occName}</span>
+                                    {p.sharing && <span title="Transmitindo tela" className="shrink-0 leading-none">🖥️</span>}
+                                  </div>
+                                  {/* Texto de estado embaixo do nome (1.0.15,
+                                      validado no Discord): "Silenciado(a)"
+                                      quando mutado. "Conectado em outro
+                                      cliente" não existe no FinFo. */}
+                                  {p.muted && <p className="text-[11px] text-rose-300/90 truncate">Silenciado(a)</p>}
+                                </div>
                               </div>
                             );
                           })}
@@ -8973,13 +9087,97 @@ export function App() {
             )}
 
 
+            {/* Painel "Voz conectada" (1.0.15, igual ao do Discord):
+                aparece no rodapé da sidebar enquanto estou na voz, com
+                a sala/grupo, o botão de desconectar e a fileira de
+                transmissão — tela (Go Live) e câmera lado a lado. Os
+                outros botões do Discord (atividades, soundboard) não
+                existem no FinFo e não foram inventados aqui. */}
+            <div className="mt-auto shrink-0 relative">
+            {manageOwnOpen && (
+              <ManageOwnProfilePanel
+                displayName={account.displayName}
+                username={account.username}
+                userId={account.id}
+                pawn={group?.members.find((m) => m.isSelf)?.pawn ?? "👑"}
+                bannerUrl={profile.bannerUrl}
+                avatarUrl={profile.avatarUrl}
+                nickCode={profile.nickCode}
+                pawnFx={profile.pawnFx}
+                isSupreme={group?.isSupreme ?? false}
+                isFounder={group?.createdBy === account.id}
+                powersFree={state.powersFree}
+                voiceRoomLabel={voice.voiceRoomId && voicePanelRoom ? `${voicePanelRoom.roomName} / ${voicePanelRoom.groupName}` : null}
+                voiceAvatars={voicePanelAvatars}
+                onOpenVoice={() => {
+                  setManageOwnOpen(false);
+                  setNavMode("group");
+                  setView("voice");
+                }}
+                onViewFullProfile={() => {
+                  setManageOwnOpen(false);
+                  const selfMember = group?.members.find((m) => m.isSelf) ?? null;
+                  if (selfMember) setProfileMember(selfMember);
+                  else openSettings("account");
+                }}
+                onEditProfile={() => {
+                  setManageOwnOpen(false);
+                  openSettings("account");
+                }}
+                onClose={() => setManageOwnOpen(false)}
+              />
+            )}
+            {voice.voiceRoomId && voicePanelRoom && (
+              <div className="border-t border-[var(--border)] bg-[#14161A] px-3 pt-2.5 pb-2 space-y-2" aria-label="Voz conectada">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[var(--accent)] shrink-0" aria-hidden="true">📶</span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-bold leading-tight">Voz conectada</p>
+                    <p className="text-[11px] text-[var(--dim)] leading-tight truncate" title={`${voicePanelRoom.roomName} / ${voicePanelRoom.groupName}`}>
+                      {voicePanelRoom.roomName} / {voicePanelRoom.groupName}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void voice.leave()}
+                    title="Desconectar da voz"
+                    aria-label="Desconectar da voz"
+                    className="w-7 h-7 rounded-lg flex items-center justify-center text-sm shrink-0 hover:bg-white/10 text-[var(--dim)] hover:text-white"
+                  >
+                    📞
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void voice.toggleVideo()}
+                    title={voice.videoOn ? "Câmera ligada — clique para desligar" : "Ligar a câmera (vídeo pelo SFU LiveKit)"}
+                    aria-label={voice.videoOn ? "Desligar câmera" : "Ligar câmera"}
+                    className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.videoOn ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
+                  >
+                    {voice.videoOn ? "📹 Vídeo ligado" : "📹 Vídeo"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void voice.toggleShare()}
+                    title={voice.sharing ? `Transmitindo tela${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela (Ctrl+Shift+S) — no navegador, escolha a tela inteira ou só a janela do jogo; no app, escolha no seletor"}
+                    aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela"}
+                    className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
+                  >
+                    {voice.sharing ? "🖥️ Parar tela" : "🖥️ Compartilhar tela"}
+                  </button>
+                </div>
+              </div>
+            )}
             {/* Painel do usuário no rodapé da sidebar (mockup Clean):
                 avatar + nome + Online + mic/fone/engrenagem. A engrenagem
                 continua também no trilho esquerdo; mic/fone controlam a voz. */}
-            <div className="mt-auto border-t border-[var(--border)] px-3 py-2.5 flex items-center gap-2.5 bg-[#14161A] shrink-0">
-              <div className="relative shrink-0">
+            <div className="border-t border-[var(--border)] px-3 py-2.5 flex items-center gap-2.5 bg-[#14161A] shrink-0">
+              <button type="button" onClick={openOwnProfile} title="Ver seu perfil" aria-label="Ver seu perfil" className="relative shrink-0">
                 {(() => {
-                  const src = resolveAvatarUrl(profile.avatarUrl);
+                  // Sem foto, o avatar padrão determinístico do usuário
+                  // (1.0.15) — nunca mais a inicial num círculo.
+                  const src = resolveAvatarUrl(profile.avatarUrl) ?? defaultAvatarUrlForUser(account.id);
                   return src ? (
                     <img src={src} alt="" className="w-9 h-9 rounded-full object-cover" />
                   ) : (
@@ -8989,12 +9187,12 @@ export function App() {
                   );
                 })()}
                 <span className="absolute right-0 bottom-0 w-2.5 h-2.5 rounded-full bg-[var(--accent)] border-2 border-[#14161A]" title="Online" />
-              </div>
+              </button>
               <div className="min-w-0 flex-1">
-                <button type="button" onClick={() => openSettings("account")} title="Minha conta" className="block text-[13px] font-bold truncate leading-tight hover:underline text-left max-w-full">
+                <button type="button" onClick={openOwnProfile} title="Ver seu perfil" className="block text-[13px] font-bold truncate leading-tight hover:underline text-left max-w-full">
                   {account.displayName}
                 </button>
-                <span className="block text-xs text-[var(--dim)] leading-tight">Online</span>
+                <span className="block text-xs text-[var(--dim)] leading-tight">{voice.voiceRoomId ? "Em voz" : "Online"}</span>
               </div>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button type="button" onClick={voice.toggleMute} title={voice.muted ? "Microfone mutado — clique para ativar" : "Silenciar microfone"} aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"} className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${voice.muted ? "bg-rose-500/20 text-rose-300" : "hover:bg-white/10 text-[var(--dim)] hover:text-white"}`}>
@@ -9007,6 +9205,7 @@ export function App() {
                   ⚙️
                 </button>
               </div>
+            </div>
             </div>
           </div>
 
@@ -9029,7 +9228,7 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, powersFree: false, bannerUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName })}
             />
           ) : (
           <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
@@ -9122,7 +9321,17 @@ export function App() {
                                   />
                                 ) : (
                                   <div className="w-full aspect-video bg-[var(--surface-3)] rounded-lg flex items-center justify-center text-3xl">
-                                    {pp.pawn}
+                                    {(() => {
+                                      // Foto no tile grande da voz (1.0.15):
+                                      // foto do membro ou própria, senão
+                                      // avatar padrão por id (peão 👤).
+                                      const gSrc = voiceAvatarSrc(isMe ? profile.avatarUrl : (pm?.avatarUrl ?? null), isMe ? account.id : (pm?.userId ?? pp.userId ?? pp.peerId), pp.pawn);
+                                      return gSrc ? (
+                                        <img src={gSrc} alt="" className="w-20 h-20 rounded-full object-cover" />
+                                      ) : (
+                                        pp.pawn
+                                      );
+                                    })()}
                                   </div>
                                 )}
                                 <p className="text-sm font-bold truncate mt-2">{isMe ? "Você" : pName}</p>
@@ -9430,9 +9639,6 @@ export function App() {
                 </div>
               )}
 
-              {renderVoiceBar(room.id, false)}
-
-
               {/* Painel da Activity aberta (Fase 4): a página da atividade
                   num iframe; a ponte postMessage com ela está no efeito
                   "Ponte postMessage" acima. Fechar limpa a presença. */}
@@ -9635,17 +9841,17 @@ export function App() {
                         >
                           {!grouped ? (
                             isOwn ? (
-                              <PawnBadge pawn={msg.pawn} nickCode={msg.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
+                              <PawnBadge pawn={msg.pawn} nickCode={msg.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} userId={account.id} />
                             ) : (
                               <div
-                                className="w-8 h-8 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-sm shrink-0 mt-0.5"
+                                className="mt-0.5 shrink-0"
                                 onContextMenu={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();
                                   if (authorMember) openUserMenu(authorMember, e.clientX, e.clientY, group.id);
                                 }}
                               >
-                                {msg.pawn}
+                                <PawnBadge pawn={msg.pawn} nickCode={(authorMember as { nickCode?: string | null })?.nickCode ?? null} pawnFx={(authorMember as { pawnFx?: string | null })?.pawnFx ?? null} avatarUrl={authorMember?.avatarUrl ?? null} userId={authorMember?.userId ?? msg.authorId ?? null} />
                               </div>
                             )
                           ) : (
@@ -9656,11 +9862,15 @@ export function App() {
                               <div className="flex items-center gap-2 flex-wrap">
                                 {(() => {
                                   const author = group.members.find((m) => m.id === msg.senderId);
+                                  // Nameplate (1.0.15): o banner equipado do autor
+                                  // envolve o nome; sem banner, o nome aparece normal.
+                                  const authorBanner = isOwn ? profile.bannerUrl : (authorMember?.bannerUrl ?? null);
                                   const nameEl = isOwn ? (
                                     <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-[15px] font-bold" />
                                   ) : (
                                     <span className={`text-[15px] font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
                                   );
+                                  const framedNameEl = <NameplateFrame banner={authorBanner}>{nameEl}</NameplateFrame>;
                                   return author ? (
                                     <button
                                       type="button"
@@ -9675,10 +9885,10 @@ export function App() {
                                       title={`Ver perfil de ${msg.senderName}`}
                                       className="hover:underline underline-offset-2"
                                     >
-                                      {nameEl}
+                                      {framedNameEl}
                                     </button>
                                   ) : (
-                                    nameEl
+                                    framedNameEl
                                   );
                                 })()}
                                 <span className="text-[10px] text-[var(--muted)] mono">{formatMessageTime(msg.createdAt, msg.time)}</span>
@@ -10306,6 +10516,7 @@ export function App() {
             savedStatus: profile.statusText,
             savedPawnFx: profile.pawnFx,
             savedAvatar: profile.avatarUrl,
+            userId: account.id,
             onSave: (args) => updateNickMut.mutate(args),
             saving: updateNickMut.isPending,
           }}
@@ -10320,7 +10531,7 @@ export function App() {
           <div className="px-3.5 py-2.5 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" />
-              <span className="text-xs font-bold truncate">PV: {pvTarget.name}</span>
+              <span className="text-xs font-bold truncate">PV: <NameplateFrame banner={pvBannerOf(pvTarget)}>{pvTarget.name}</NameplateFrame></span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <button type="button" onClick={() => setPvTarget(null)} aria-label="Fechar chat privado" className="text-[var(--dim)] hover:text-white text-sm px-1">
@@ -10357,9 +10568,9 @@ export function App() {
                 <div key={m.id} className="group rounded-lg px-1.5 py-1 hover:bg-white/[0.04]">
                   <div className="flex items-center gap-1.5">
                     {m.fromSelf ? (
-                      <StyledName name="Você" nickCode={profile.nickCode} fallbackClass="text-zinc-300 font-bold" />
+                      <NameplateFrame banner={profile.bannerUrl}><StyledName name="Você" nickCode={profile.nickCode} fallbackClass="text-zinc-300 font-bold" /></NameplateFrame>
                     ) : (
-                      <strong className="text-zinc-300 truncate min-w-0">{pvTarget.name}</strong>
+                      <NameplateFrame banner={pvBannerOf(pvTarget)}><strong className="text-zinc-300 truncate min-w-0">{pvTarget.name}</strong></NameplateFrame>
                     )}
                     <span className="text-[10px] text-[var(--muted)] mono shrink-0">{formatMessageTime(m.createdAt, m.time)}</span>
                     <span className="ml-auto flex gap-0.5 shrink-0 opacity-0 group-hover:opacity-100">
@@ -10795,6 +11006,12 @@ export function App() {
           coins={profile.coins}
           bannerUrl={profile?.bannerUrl ?? null}
           about={profile?.about ?? null}
+          voiceRoomLabel={voice.voiceRoomId && voicePanelRoom ? `${voicePanelRoom.roomName} / ${voicePanelRoom.groupName}` : null}
+          onOpenVoice={() => {
+            setProfileMember(null);
+            setNavMode("group");
+            setView("voice");
+          }}
         />
       )}
 
@@ -12447,6 +12664,7 @@ function NickStudio({
   savedStatus,
   savedPawnFx,
   savedAvatar,
+  userId,
   onSave,
   saving,
   notify,
@@ -12460,6 +12678,9 @@ function NickStudio({
   savedStatus: string | null;
   savedPawnFx: string | null;
   savedAvatar: string | null;
+  /** Id da conta (1.0.15): avatar padrão determinístico na prévia quando
+      não há foto — o peão genérico 👤 não aparece mais. */
+  userId?: string | null;
   onSave: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => void;
   saving: boolean;
   notify: (m: string) => void;
@@ -12546,7 +12767,7 @@ function NickStudio({
           <div className="rounded-xl bg-black/45 border border-[var(--border)] p-4">
             <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] mb-3">Prévia — você no chat</p>
             <div className="flex items-start gap-3">
-              <PawnBadge pawn={pawn} nickCode={code} pawnFx={pawnFx === "none" ? null : pawnFx} avatarUrl={avatar || null} big />
+              <PawnBadge pawn={pawn} nickCode={code} pawnFx={pawnFx === "none" ? null : pawnFx} avatarUrl={avatar || null} userId={userId} big />
               <div className="min-w-0">
                 <span className={`text-lg font-bold ${previewStyle.className}`} style={previewStyle.style}>{displayName}</span>
                 {status.trim() && <p className="text-xs text-[var(--dim)] italic"><StyledStatus raw={composedStatus} /></p>}
@@ -12557,7 +12778,7 @@ function NickStudio({
           <div className="rounded-xl bg-black/45 border border-[var(--border)] p-4">
             <p className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] mb-3">Prévia — lista de membros (lado direito)</p>
             <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
-              <PawnBadge pawn={pawn} nickCode={code} pawnFx={pawnFx === "none" ? null : pawnFx} avatarUrl={avatar || null} />
+              <PawnBadge pawn={pawn} nickCode={code} pawnFx={pawnFx === "none" ? null : pawnFx} avatarUrl={avatar || null} userId={userId} />
               <div className="min-w-0">
                 <span className={`text-sm font-bold ${previewStyle.className}`} style={previewStyle.style}>{displayName}</span>
                 {status.trim() ? <p className="text-[11px] text-[var(--dim)] truncate"><StyledStatus raw={composedStatus} /></p> : <p className="text-[11px] text-[var(--muted)]">Sem status</p>}
@@ -12896,6 +13117,7 @@ function PowersStore({
     savedStatus: string | null;
     savedPawnFx: string | null;
     savedAvatar: string | null;
+    userId: string;
     onSave: (args: { nickCode: string; statusText: string; pawnFx: "none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower"; avatarUrl: string }) => void;
     saving: boolean;
   };
@@ -13055,6 +13277,7 @@ function PowersStore({
           savedStatus={nickStudio.savedStatus}
           savedPawnFx={nickStudio.savedPawnFx}
           savedAvatar={nickStudio.savedAvatar}
+          userId={nickStudio.userId}
           onSave={nickStudio.onSave}
           saving={nickStudio.saving}
           notify={notify}
@@ -14369,6 +14592,178 @@ function CopyId({ id, prefix }: { id: string; prefix?: string }) {
   );
 }
 
+// Painel "Gerenciar perfil e status" (1.0.15, item 5 — igual ao do
+// Discord, validado ao vivo em 2026-12-08): abre ao clicar no avatar ou
+// no nome no painel do usuário. Ordem exata: barra superior ("Gerenciar
+// perfil e status" + "Ver Perfil Completo" + X); banner do próprio
+// perfil (parado/hover da 1.0.14) com avatar grande redondo sobreposto
+// + ponto de status; nome + @usuário com copiar; cartão "Em voz" SÓ
+// quando estiver numa sala (avatares de quem está na voz + sala/grupo +
+// botão de largura total para a view "Voz & Tela"); menu com "Editar
+// perfil" (Minha Conta), "Insígnias" (selos existentes) e "Copiar ID do
+// usuário". NÃO tem: balão "+ O que você tem jogado?" (o FinFo não tem
+// como o usuário definir a atividade manualmente — a presença vem só de
+// Activities/bots) nem seletor de status (o FinFo não tem estados
+// Online/Não perturbar) — ver TEST-REPORT 1.0.15.
+function ManageOwnProfilePanel({
+  displayName,
+  username,
+  userId,
+  pawn,
+  bannerUrl,
+  avatarUrl,
+  nickCode,
+  pawnFx,
+  isSupreme,
+  isFounder,
+  powersFree,
+  voiceRoomLabel,
+  voiceAvatars,
+  onOpenVoice,
+  onViewFullProfile,
+  onEditProfile,
+  onClose,
+}: {
+  displayName: string;
+  username: string;
+  userId: string;
+  pawn: string;
+  bannerUrl: string | null;
+  avatarUrl: string | null;
+  nickCode: string | null;
+  pawnFx: string | null;
+  isSupreme: boolean;
+  isFounder: boolean;
+  powersFree: boolean;
+  voiceRoomLabel: string | null;
+  voiceAvatars: { key: string; src: string | null; pawn: string }[];
+  onOpenVoice: () => void;
+  onViewFullProfile: () => void;
+  onEditProfile: () => void;
+  onClose: () => void;
+}) {
+  const [copiedUser, setCopiedUser] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+  const copyText = async (text: string, which: "user" | "id") => {
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch {
+      /* sem clipboard: nada a fazer */
+    }
+    if (which === "user") {
+      setCopiedUser(true);
+      window.setTimeout(() => setCopiedUser(false), 1500);
+    } else {
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1500);
+    }
+  };
+  const seals: { label: string; title: string }[] = [];
+  if (powersFree) seals.push({ label: "🎉 Primeiros 100", title: "Todos os powers liberados, de graça" });
+  if (isSupreme) seals.push({ label: "👑 Supremo", title: "Grupo Supremo" });
+  if (isFounder) seals.push({ label: "👑 Fundador", title: "Criou este grupo" });
+  return (
+    <>
+      <button type="button" aria-label="Fechar" className="fixed inset-0 z-40 cursor-default" onClick={onClose} />
+      <div
+        className="absolute bottom-full left-2 mb-2 w-[320px] max-w-[calc(100vw-16px)] z-50 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl overflow-hidden"
+        role="dialog"
+        aria-label="Gerenciar perfil e status"
+      >
+        <div className="flex items-center gap-2 px-3 py-2 border-b border-[var(--border)]">
+          <p className="text-xs font-bold flex-1 truncate">Gerenciar perfil e status</p>
+          <button
+            type="button"
+            onClick={onViewFullProfile}
+            className="text-[11px] font-semibold px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] shrink-0"
+          >
+            Ver Perfil Completo
+          </button>
+          <button type="button" onClick={onClose} aria-label="Fechar" className="w-6 h-6 rounded-full hover:bg-white/10 text-xs shrink-0">
+            ✕
+          </button>
+        </div>
+        <div className="relative h-20 shrink-0">
+          {bannerUrl ? (
+            <ProfileBanner bannerId={bannerUrl} className="absolute inset-0 w-full h-full object-cover" />
+          ) : (
+            <div className="absolute inset-0" style={{ backgroundImage: "linear-gradient(90deg,#2E3D12,#76B900)" }} aria-hidden="true" />
+          )}
+        </div>
+        <div className="px-4 pb-4 space-y-3">
+          <div className="flex items-end -mt-8 relative">
+            <span className="relative shrink-0">
+              <PawnBadge pawn={pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} userId={userId} big round />
+              <span className="absolute bottom-0 right-0 w-4 h-4 rounded-full border-[3px] border-[var(--surface-2)] bg-[var(--accent)]" title="Online" />
+            </span>
+          </div>
+          <div className="min-w-0">
+            <p className="text-lg font-bold truncate text-white">{displayName}</p>
+            <p className="text-xs text-[var(--dim)] truncate flex items-center gap-1">
+              <span className="truncate">@{username}</span>
+              <button
+                type="button"
+                onClick={() => void copyText(username, "user")}
+                title="Copiar nome de usuário"
+                aria-label="Copiar nome de usuário"
+                className="shrink-0 px-1 rounded hover:bg-white/10 text-[var(--dim)] hover:text-white"
+              >
+                {copiedUser ? "✓" : "📋"}
+              </button>
+            </p>
+          </div>
+          {voiceRoomLabel && (
+            <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Em voz</p>
+              <div className="flex items-center gap-2 mt-1.5">
+                <span className="flex -space-x-1.5 shrink-0">
+                  {voiceAvatars.map((a) =>
+                    a.src ? (
+                      <img key={a.key} src={a.src} alt="" className="w-6 h-6 rounded-full object-cover border-2 border-[var(--surface-2)]" />
+                    ) : (
+                      <span key={a.key} className="w-6 h-6 rounded-full bg-[var(--surface-3)] border-2 border-[var(--surface-2)] flex items-center justify-center text-[10px]">
+                        {a.pawn}
+                      </span>
+                    ),
+                  )}
+                </span>
+                <p className="text-xs truncate min-w-0" title={voiceRoomLabel}>
+                  🔊 {voiceRoomLabel}
+                </p>
+              </div>
+              <button type="button" onClick={onOpenVoice} className={`${btnPrimary} w-full mt-2`}>
+                Entrar na chamada de voz
+              </button>
+            </div>
+          )}
+          <div className="rounded-xl bg-black/30 border border-[var(--border)] divide-y divide-[var(--border)]">
+            <button type="button" onClick={onEditProfile} className="w-full text-left px-3 py-2.5 text-sm hover:bg-white/5 rounded-t-xl">
+              ✏️ Editar perfil
+            </button>
+            <div className="px-3 py-2.5">
+              <p className="text-xs font-semibold text-[var(--dim)]">🏅 Insígnias</p>
+              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                {seals.length > 0 ? (
+                  seals.map((s) => (
+                    <span key={s.label} title={s.title} className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white/5 border border-[var(--border)]">
+                      {s.label}
+                    </span>
+                  ))
+                ) : (
+                  <p className="text-xs text-[var(--muted)]">Sem insígnias por enquanto.</p>
+                )}
+              </div>
+            </div>
+            <button type="button" onClick={() => void copyText(userId, "id")} className="w-full text-left px-3 py-2.5 text-sm hover:bg-white/5 rounded-b-xl">
+              📋 Copiar ID do usuário{copiedId ? " ✓ copiado" : ""}
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
 function MemberProfileCard({
   member,
   group,
@@ -14391,6 +14786,8 @@ function MemberProfileCard({
   coins,
   bannerUrl,
   about,
+  voiceRoomLabel,
+  onOpenVoice,
 }: {
   member: Member;
   group: Group;
@@ -14420,6 +14817,11 @@ function MemberProfileCard({
   /** Banner e "sobre mim" do próprio perfil (profile.bannerUrl/about). */
   bannerUrl: string | null;
   about: string | null;
+  /** Sala de voz onde estou ("Sala / Grupo", 1.0.15, item 5): só o
+      próprio cartão recebe — mostra a seção "Em voz". */
+  voiceRoomLabel?: string | null;
+  /** Abre a view "Voz & Tela" (1.0.15, item 5). */
+  onOpenVoice?: () => void;
 }) {
   const equipped = catalog.find((p) => p.id === member.magic) ?? null;
   const owned = ownedMagics
@@ -14458,9 +14860,9 @@ function MemberProfileCard({
         <div className="flex items-end justify-between gap-3 -mt-8 relative">
           <div className="relative shrink-0">
             {isSelf ? (
-              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} big />
+              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} userId={member.userId} big />
             ) : (
-              <span className="w-16 h-16 rounded-2xl bg-[var(--surface-3)] border-4 border-[var(--surface-2)] flex items-center justify-center text-3xl shrink-0">{member.pawn}</span>
+              <PawnBadge pawn={member.pawn} nickCode={(member as { nickCode?: string | null }).nickCode ?? null} pawnFx={(member as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={member.avatarUrl} userId={member.userId} big />
             )}
             {/* Bolinha de status: verde quando há atividade (jogando);
                 o servidor ainda não manda online/offline por membro. */}
@@ -14495,10 +14897,12 @@ function MemberProfileCard({
                 nickCode: isSelf ? nickCode : ((member as { nickCode?: string | null }).nickCode ?? null),
                 magic: member.magic,
                 highestRoleColor: member.highestRoleColor,
-                tagColor: (group.roles ?? []).find((r) => member.roleIds.includes(r.id))?.color ?? highestRoleOf(member, group.tags)?.color ?? null,
+                tagColor: highestNonVipRoleColor(member, group.roles, group.tags),
                 isSupreme: group.isSupreme,
                 lifetimeActive: true,
+                bannerUrl: memberBannerId,
               }}
+              frameClassName="w-full"
             />
           </div>
           <p className="text-xs text-[var(--dim)] truncate">
@@ -14541,6 +14945,20 @@ function MemberProfileCard({
           <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)]">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Sobre mim</p>
             <p className="text-sm mt-1 break-words">{memberAbout}</p>
+          </div>
+        )}
+
+        {/* "Em voz" (1.0.15, item 5, igual ao do Discord): só o próprio
+            cartão recebe a sala — com o botão para abrir a Voz & Tela. */}
+        {voiceRoomLabel && (
+          <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)]">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Em voz</p>
+            <p className="text-sm mt-1 truncate" title={voiceRoomLabel}>🔊 {voiceRoomLabel}</p>
+            {onOpenVoice && (
+              <button type="button" onClick={onOpenVoice} className={`${btnPrimary} w-full mt-2`}>
+                Abrir Voz &amp; Tela
+              </button>
+            )}
           </div>
         )}
 
@@ -14665,6 +15083,11 @@ function MemberProfileCard({
             </button>
           )}
           {isSelf && (
+            <button type="button" onClick={onEditAvatar} className={btnGhost} title="Editar nome, avatar e tema em Minha Conta">
+              ✏️ Editar perfil
+            </button>
+          )}
+          {isSelf && (
             <button type="button" onClick={onEditAvatar} className={btnGhost}>
               🖼️ Trocar avatar
             </button>
@@ -14758,9 +15181,9 @@ function MemberHoverCard({
         <div className="flex items-end justify-between gap-2 -mt-6 relative">
           <div className="relative shrink-0">
             {isSelf ? (
-              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} big />
+              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} userId={member.userId} big />
             ) : (
-              <span className="w-12 h-12 rounded-2xl bg-[var(--surface-3)] border-4 border-[var(--surface-2)] flex items-center justify-center text-2xl shrink-0">{member.pawn}</span>
+              <PawnBadge pawn={member.pawn} nickCode={(member as { nickCode?: string | null }).nickCode ?? null} pawnFx={(member as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={member.avatarUrl} userId={member.userId} big />
             )}
             <span
               className={`absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full border-[3px] border-[var(--surface-2)] ${member.presence || isSelf ? "bg-[var(--accent)]" : "bg-zinc-500"}`}
@@ -14788,10 +15211,12 @@ function MemberHoverCard({
                 nickCode: isSelf ? nickCode : ((member as { nickCode?: string | null }).nickCode ?? null),
                 magic: member.magic,
                 highestRoleColor: member.highestRoleColor,
-                tagColor: (group.roles ?? []).find((r) => member.roleIds.includes(r.id))?.color ?? highestRoleOf(member, group.tags)?.color ?? null,
+                tagColor: highestNonVipRoleColor(member, group.roles, group.tags),
                 isSupreme: group.isSupreme,
                 lifetimeActive: true,
+                bannerUrl: memberBannerId,
               }}
+              frameClassName="w-full"
             />
           </div>
           <p className="text-[11px] text-[var(--dim)] truncate">
@@ -16381,13 +16806,18 @@ function AccountPanel({
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-3">
-        {resolveAvatarUrl(avatarUrl) ? (
-          <img src={resolveAvatarUrl(avatarUrl) as string} alt="Sua foto de avatar" className="w-12 h-12 rounded-full object-cover border border-[var(--border)] shrink-0" />
-        ) : (
-          <span className="w-12 h-12 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-lg font-bold">
-            {account.displayName.charAt(0).toUpperCase()}
-          </span>
-        )}
+        {(() => {
+          // Prévia da conta (1.0.15): sem foto, o avatar padrão
+          // determinístico — a inicial só aparece se nem o id existir.
+          const previewSrc = resolveAvatarUrl(avatarUrl) ?? defaultAvatarUrlForUser(account.id);
+          return previewSrc ? (
+            <img src={previewSrc} alt="Sua foto de avatar" className="w-12 h-12 rounded-full object-cover border border-[var(--border)] shrink-0" />
+          ) : (
+            <span className="w-12 h-12 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-lg font-bold">
+              {account.displayName.charAt(0).toUpperCase()}
+            </span>
+          );
+        })()}
         <div className="min-w-0">
           <p className="font-bold truncate">{account.displayName}</p>
           <p className="text-xs text-[var(--dim)] truncate">@{account.username}</p>

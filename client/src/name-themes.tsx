@@ -37,6 +37,7 @@
 // StyledName) — a API é só `MemberName({ user, className })`.
 import type { CSSProperties } from "react";
 import { nickCss, parseNickCode } from "./nick-style";
+import { NameplateFrame } from "./banner-shop";
 
 // Hex das cores de cargo. O servidor manda a cor da tag como NOME
 // ("sky", "rose"... — o mesmo vocabulário de TAG_STYLES em App.tsx);
@@ -82,6 +83,30 @@ export type MemberWithTags = {
 export function highestRoleOf<T extends { tagIds: string[] }>(member: T, tags: RoleTag[]): RoleTag | null {
   for (const t of tags) {
     if (member.tagIds.includes(t.id)) return t;
+  }
+  return null;
+}
+
+/** Id do cargo VIP universal (1.0.14, `tag-vip-<grupo>`): todo mundo tem
+    VIP, então ele não pode pintar o nome — senão todos os nomes ficam
+    âmbar. O selo VIP continua aparecendo; só a cor do nome o ignora. */
+export function isVipRoleId(roleId: string | null | undefined): boolean {
+  return !!roleId && roleId.startsWith("tag-vip-");
+}
+
+/** Cor do cargo mais alto do membro, ignorando o VIP: primeiro cargo em
+    `roles` (ordem de posição, o mais alto primeiro) que o membro tem e
+    não é VIP; senão, a primeira tag não-VIP. */
+export function highestNonVipRoleColor(
+  member: { roleIds: string[]; tagIds: string[] },
+  roles: { id: string; color: string | null }[] | undefined | null,
+  tags: RoleTag[] | undefined | null,
+): string | null {
+  for (const r of roles ?? []) {
+    if (!isVipRoleId(r.id) && member.roleIds.includes(r.id)) return r.color;
+  }
+  for (const t of tags ?? []) {
+    if (!isVipRoleId(t.id) && member.tagIds.includes(t.id)) return t.color;
   }
   return null;
 }
@@ -137,21 +162,28 @@ export type MemberNameUser = {
   roleColor?: string | null;
   /** Nome da cor da primeira tag ("sky", "rose"...), fallback. */
   tagColor?: string | null;
+  /** Banner equipado do usuário (Nameplate, 1.0.15): vira a moldura/
+      fundo decorativo ao redor do nome; null sem banner. */
+  bannerUrl?: string | null;
   isSupreme?: boolean;
   lifetimeActive?: boolean;
 };
 
 /** Nome com tema: glow/cor/gradiente do nick, senão classe do power
-    equipado, senão cor do cargo mais alto. Mesma precedência do chat. */
-export function MemberName({ user, className }: { user: MemberNameUser; className?: string }) {
+    equipado, senão cor do cargo mais alto. Mesma precedência do chat.
+    Nameplate (1.0.15): o banner equipado envolve o nome nos dois
+    caminhos — sem banner, o nome aparece normal. */
+export function MemberName({ user, className, frameClassName }: { user: MemberNameUser; className?: string; frameClassName?: string }) {
   const st = parseNickCode(user.nickCode);
   const hasFx = !!(st.glow || st.textColor || st.grad || st.flag || st.jewel);
   if (hasFx) {
     const { style, className: fxCls } = nickCss(st);
     return (
-      <span className={`${fxCls} ${className ?? ""}`} style={style}>
-        {user.name}
-      </span>
+      <NameplateFrame banner={user.bannerUrl} className={frameClassName}>
+        <span className={`${fxCls} ${className ?? ""}`} style={style}>
+          {user.name}
+        </span>
+      </NameplateFrame>
     );
   }
   const magicCls = magicNameClassOf(user);
@@ -163,8 +195,10 @@ export function MemberName({ user, className }: { user: MemberNameUser; classNam
     if (roleHex) style.color = roleHex;
   }
   return (
-    <span className={`${magicCls} ${className ?? ""}`} style={style}>
-      {user.name}
-    </span>
+    <NameplateFrame banner={user.bannerUrl} className={frameClassName}>
+      <span className={`${magicCls} ${className ?? ""}`} style={style}>
+        {user.name}
+      </span>
+    </NameplateFrame>
   );
 }
