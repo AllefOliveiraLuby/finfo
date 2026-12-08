@@ -161,17 +161,34 @@ usuário/senha não mudam.
 
 ## Deep links (`finfo://invite/<code>`)
 
-O app registra o protocolo `finfo://` (só quando empacotado; em dev o
-registro apontaria para o binário do Electron de desenvolvimento).
+O protocolo `finfo://` é registrado de dois jeitos (1.0.14):
 
-- **App fechado:** o SO abre o app com o link; a janela abre direto na rota
-  de convite (`https://finfo.rtsystems.app/invite/<code>`).
-- **App aberto:** o link foca a janela e navega para a rota de convite
-  (segunda instância no Windows, evento `open-url` no macOS).
-- **Mecanismo:** navegar para a rota é o principal — o cliente já lê
-  `/invite/<code>` da URL e guarda o código em `localStorage` até o login.
-  Além disso, o main envia o evento `finfo:deep-link` para o renderer
-  (`window.finfo.onDeepLink`), para um futuro hook do cliente.
+- **Na instalação:** o `electron-builder.yml` declara `protocols: [{ name:
+  FinFo, schemes: [finfo] }]` e o instalador NSIS grava a associação no
+  registro do Windows. É o registro que faz o clique no navegador abrir
+  o app — sem ele, só o registro em runtime existia e o clique morria em
+  silêncio quando o registro falhava ou se perdia.
+- **Em runtime:** o `main.js` chama `app.setAsDefaultProtocolClient("finfo")`
+  a cada abertura do app empacotado (reforço), com log do resultado — o
+  retorno ignorado escondia falhas de registro. Em dev o registro é
+  pulado (apontaria para o binário do Electron de desenvolvimento).
+
+- **App fechado:** o SO abre o app com o link na linha de comando; a
+  janela abre direto na rota de convite
+  (`https://finfo.rtsystems.app/invite/<code>`).
+- **App aberto:** segunda instância no Windows (`second-instance`, o link
+  chega no argv) ou evento `open-url` no macOS. O main restaura/mostra a
+  janela e entrega o convite ao cliente pelo evento `finfo:deep-link`
+  (`window.finfo.onDeepLink`, com buffer no preload caso o React ainda
+  não tenha assinado) — **sem recarregar a página**, para não derrubar
+  uma chamada de voz ativa. Só navega para a rota quando a janela ainda
+  não carregou o app.
+- **Cliente:** o App assina `onDeepLink` e o código vira o `pendingInvite`
+  normal — a tela do convite abre e o fluxo de entrada (ou login)
+  continua igual ao do link web. Dentro do próprio app, o botão "Abrir
+  no aplicativo FinFo" é escondido (não faz sentido abrir o app de
+  dentro dele); o fallback web ("Continuar no navegador") continua
+  funcionando em todos os casos.
 
 ## Atualização automática (dentro do app)
 

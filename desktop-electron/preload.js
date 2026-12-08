@@ -11,6 +11,9 @@
 //   window.finfo.onDeepLink(cb)     -> registra cb({ code, url }) para
 //                                        links finfo://invite/<code>
 //                                        recebidos com o app aberto;
+//                                        se o convite chegou antes da
+//                                        assinatura, é entregue na hora
+//                                        (buffer, igual ao token de login);
 //                                        retorna função para cancelar
 //   window.finfo.listCaptureSources() -> Promise<{ id, name, thumbnail,
 //                                        appIcon }[]> com as telas e
@@ -53,6 +56,12 @@
 //   window.finfo.setAutoStart(on)   -> Promise<{ ok, enabled }>: liga ou
 //                                        desliga abrir junto com o Windows;
 //                                        devolve o valor real aplicado
+//   window.finfo.getMinimizeToTray() -> Promise<{ ok, enabled }>: lê se
+//                                        fechar a janela minimiza para a
+//                                        bandeja (padrão: ligado)
+//   window.finfo.setMinimizeToTray(on) -> Promise<{ ok, enabled }>: liga
+//                                        ou desliga "fechar minimiza para
+//                                        a bandeja"
 //
 // Não há controles de janela aqui: a v1 usa a barra de título nativa.
 "use strict";
@@ -68,7 +77,16 @@ const updateListeners = new Set();
 // montado o listener): fica guardado e é entregue na primeira assinatura.
 let pendingAuthToken = null;
 
+// Convite que chegou antes de o cliente assinar onDeepLink (mesma corrida
+// do token: o main envia o evento e o React pode ainda não ter montado o
+// listener): fica guardado e é entregue na primeira assinatura.
+let pendingDeepLink = null;
+
 ipcRenderer.on("finfo:deep-link", (_event, payload) => {
+  if (deepLinkListeners.size === 0) {
+    pendingDeepLink = payload;
+    return;
+  }
   for (const listener of [...deepLinkListeners]) {
     try {
       listener(payload);
@@ -120,6 +138,15 @@ contextBridge.exposeInMainWorld("finfo", {
       throw new TypeError("onDeepLink espera uma função");
     }
     deepLinkListeners.add(callback);
+    if (pendingDeepLink) {
+      const payload = pendingDeepLink;
+      pendingDeepLink = null;
+      try {
+        callback(payload);
+      } catch (err) {
+        console.error("[finfo] erro no listener de deep link:", err);
+      }
+    }
     return () => {
       deepLinkListeners.delete(callback);
     };
@@ -198,4 +225,10 @@ contextBridge.exposeInMainWorld("finfo", {
   getAutoStart: () => ipcRenderer.invoke("finfo:get-auto-start"),
 
   setAutoStart: (enabled) => ipcRenderer.invoke("finfo:set-auto-start", enabled === true),
+
+  // Fechar minimiza para a bandeja (1.0.14): preferência guardada no main
+  // (userData), padrão ligado. O set devolve o valor aplicado.
+  getMinimizeToTray: () => ipcRenderer.invoke("finfo:get-minimize-to-tray"),
+
+  setMinimizeToTray: (enabled) => ipcRenderer.invoke("finfo:set-minimize-to-tray", enabled === true),
 });

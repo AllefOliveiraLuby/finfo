@@ -11,6 +11,10 @@ files:
   - main.js
   - preload.js
   - package.json
+  # Ícone da bandeja (1.0.14): o Tray do main lê icon.png desta pasta —
+  # sem ele, o app empacotado não teria o arquivo (o ícone do instalador
+  # vem do Tauri, fora do pacote).
+  - icon.png
   # Dependências de produção (electron-updater). As devDependencies
   # (electron, electron-builder) ficam fora do instalador.
   - node_modules/**/*
@@ -18,6 +22,16 @@ win:
   target: nsis
   icon: ../desktop/src-tauri/icons/icon.ico
   artifactName: FinFo_${version}_x64-setup.exe
+# Registro do protocolo finfo:// no Windows (deep links de convite e do
+# login Google): o instalador NSIS grava a associação no registro na
+# instalação — sem depender só do registro em runtime no main.js (que
+# falhava em silêncio e deixava o clique em finfo://invite/<code> sem
+# efeito nenhum no navegador). O main.js mantém o registro em runtime
+# como reforço, com log do resultado.
+protocols:
+  - name: FinFo
+    schemes:
+      - finfo
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true

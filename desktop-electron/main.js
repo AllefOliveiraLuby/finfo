@@ -10,7 +10,7 @@
 // renderer só vê o que o preload expõe em `window.finfo`.
 "use strict";
 
-const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } = require("electron");
+const { app, BrowserWindow, Tray, Menu, nativeImage, desktopCapturer, ipcMain, session, shell } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { autoUpdater } = require("electron-updater");
@@ -31,6 +31,106 @@ function resolveAppUrl() {
 const APP_URL = resolveAppUrl();
 
 let mainWindow = null;
+// Bandeja do sistema (1.0.14): fechar a janela NÃO encerra o app — ele
+// some da barra de tarefas e fica minimizado perto do relógio, com a
+// voz/tela continuando. O app só sai de verdade pelo menu da bandeja
+// ("Sair") ou pelo quit-and-install do atualizador.
+let tray = null;
+let isQuitting = false;
+
+// "Fechar minimiza para a bandeja": preferência guardada num JSON em
+// userData (não há estado do SO para ler aqui, ao contrário do
+// auto-start). Padrão: ligado.
+function trayPrefsPath() {
+  return path.join(app.getPath("userData"), "finfo-prefs.json");
+}
+
+function getMinimizeToTrayState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(trayPrefsPath(), "utf8"));
+    if (typeof raw.minimizeToTray === "boolean") return { ok: true, enabled: raw.minimizeToTray };
+  } catch {
+    /* sem arquivo ou corrompido: padrão ligado */
+  }
+  return { ok: true, enabled: true };
+}
+
+function setMinimizeToTrayState(want) {
+  try {
+    fs.mkdirSync(path.dirname(trayPrefsPath()), { recursive: true });
+    fs.writeFileSync(trayPrefsPath(), JSON.stringify({ minimizeToTray: want === true }), "utf8");
+  } catch (err) {
+    console.error(`[finfo] falha ao gravar minimize-to-tray: ${err.message}`);
+    return { ok: false, enabled: getMinimizeToTrayState().enabled };
+  }
+  const actual = getMinimizeToTrayState();
+  return { ok: actual.enabled === want, enabled: actual.enabled };
+}
+
+function loadTrayIcon() {
+  const candidates = [
+    path.join(__dirname, "icon.png"),
+    path.join(__dirname, "..", "desktop", "src-tauri", "icons", "icon.png"),
+    path.join(__dirname, "..", "desktop", "src-tauri", "icons", "icon.ico"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const img = nativeImage.createFromPath(candidate);
+      if (img && !img.isEmpty()) return img;
+    } catch {
+      /* tenta o próximo */
+    }
+  }
+  return null;
+}
+
+function showMainWindow() {
+  if (!mainWindow) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function createTray() {
+  if (tray) return;
+  try {
+    const icon = loadTrayIcon();
+    if (!icon) {
+      console.error("[finfo] bandeja: nenhum ícone do FinFo encontrado — bandeja desativada");
+      return;
+    }
+    tray = new Tray(icon);
+    tray.setToolTip("FinFo");
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: "Abrir FinFo",
+          click: () => showMainWindow(),
+        },
+        { type: "separator" },
+        {
+          label: "Sair",
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        },
+      ]),
+    );
+    tray.on("click", () => showMainWindow());
+    tray.on("double-click", () => showMainWindow());
+    console.log("[finfo] bandeja criada (fechar minimiza para a bandeja)");
+  } catch (err) {
+    // Sem host de bandeja (ex.: Linux sem tray, Xvfb): o fechar-ainda-
+    // minimiza continua valendo — a janela some e o processo fica vivo;
+    // a restauração volta pela segunda instância / dock.
+    tray = null;
+    console.error(`[finfo] bandeja indisponível: ${err.message}`);
+  }
+}
 // Link finfo:// recebido antes da janela existir / terminar de carregar.
 // Guarda a URL finfo:// crua (convite ou login Google); a entrega acontece
 // no did-finish-load, quando o renderer já existe.
@@ -68,6 +168,9 @@ function deliverAuthToken(payload) {
 
 // Extrai o código de convite de uma URL finfo://. Aceita
 // finfo://invite/FNF-XXXX (e, por tolerância, finfo://FNF-XXXX).
+// "auth" e "invite" como hostname nunca são códigos: sem essa guarda,
+// finfo://auth?token=... viraria o código "AUTH" e finfo://invite/
+// viraria "INVITE".
 function parseInviteLink(raw) {
   try {
     const url = new URL(raw);
@@ -76,7 +179,12 @@ function parseInviteLink(raw) {
     if (url.hostname === "invite" && segments.length >= 1) {
       return segments[0].toUpperCase();
     }
-    if (url.hostname && /^[A-Za-z0-9-]+$/.test(url.hostname)) {
+    if (
+      url.hostname &&
+      url.hostname !== "auth" &&
+      url.hostname !== "invite" &&
+      /^[A-Za-z0-9-]+$/.test(url.hostname)
+    ) {
       return url.hostname.toUpperCase();
     }
     return null;
@@ -85,9 +193,8 @@ function parseInviteLink(raw) {
   }
 }
 
-// Entrega o convite ao app já aberto: navega para a rota de convite (o
-// cliente já sabe lidar com /invite/<code>, inclusive guardando o código
-// em localStorage até o login) e avisa o renderer pela ponte do preload.
+// Entrega o convite ao app já aberto: o cliente abre a tela do convite
+// (o código fica guardado em localStorage até o login).
 function handleDeepLink(raw) {
   // Login Google primeiro: "auth" também casaria com o padrão de convite
   // (hostname alfanumérico), então o auth tem que ser testado antes.
@@ -114,14 +221,33 @@ function handleDeepLink(raw) {
   deliverInvite(inviteUrl, code);
 }
 
+// Entrega o convite ao app já aberto: o cliente abre a tela do convite
+// (o código fica guardado em localStorage até o login) e avisa o renderer
+// pela ponte do preload. App já carregado: entrega pelo evento, sem
+// recarregar — recarregar derrubaria uma chamada de voz ativa. Janela
+// ainda sem o app (ou em outra origem): navega para a rota de convite
+// (o cliente também lê /invite/<code> da URL).
 function deliverInvite(inviteUrl, code) {
   if (mainWindow.isMinimized()) mainWindow.restore();
+  // A janela pode estar oculta (ex.: minimizada para a bandeja): focus()
+  // sozinho não a mostra de volta.
+  if (!mainWindow.isVisible()) mainWindow.show();
   mainWindow.focus();
-  // Navegar é o mecanismo principal (o cliente lê /invite/<code> da URL).
-  // O evento é um extra para um futuro hook do cliente (ver README).
-  mainWindow.loadURL(inviteUrl).catch((err) => {
-    console.error(`[finfo] falha ao navegar para o convite: ${err.message}`);
-  });
+  let alreadyInApp = false;
+  try {
+    alreadyInApp =
+      new URL(mainWindow.webContents.getURL()).origin ===
+      new URL(APP_URL).origin;
+  } catch {
+    alreadyInApp = false;
+  }
+  if (alreadyInApp) {
+    console.log(`[finfo] deep link de convite entregue por evento (sem recarregar): ${code}`);
+  } else {
+    mainWindow.loadURL(inviteUrl).catch((err) => {
+      console.error(`[finfo] falha ao navegar para o convite: ${err.message}`);
+    });
+  }
   mainWindow.webContents.send("finfo:deep-link", { code, url: inviteUrl });
 }
 
@@ -273,6 +399,19 @@ function createWindow() {
     mainWindow = null;
   });
 
+  // Fechar minimiza para a bandeja (1.0.14, estilo Discord): o X esconde
+  // a janela em vez de encerrar o processo — a voz e a tela continuam.
+  // Sair de verdade só pelo menu da bandeja ("Sair"), pelo before-quit
+  // (quit-and-install do atualizador) ou com o interruptor desligado em
+  // Configurações → Geral.
+  mainWindow.on("close", (event) => {
+    if (!isQuitting && getMinimizeToTrayState().enabled) {
+      event.preventDefault();
+      mainWindow.hide();
+      console.log("[finfo] fechar minimiza para a bandeja (app continua na voz)");
+    }
+  });
+
   // Links externos (ex.: links colados no chat) abrem no navegador padrão,
   // nunca dentro da janela do app.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -332,7 +471,7 @@ function createWindow() {
             const info = await mainWindow.webContents.executeJavaScript(`(async () => {
               const f = window.finfo;
               if (!f) return { ok: false, reason: "window.finfo ausente" };
-              const keys = ["isDesktop", "getVersion", "getPlatform", "onDeepLink", "listCaptureSources", "setCaptureSource", "getAudioInfo", "openGoogleAuth", "onAuthToken", "checkForUpdates", "downloadUpdate", "quitAndInstall", "onUpdateEvent", "getAutoStart", "setAutoStart"];
+              const keys = ["isDesktop", "getVersion", "getPlatform", "onDeepLink", "listCaptureSources", "setCaptureSource", "getAudioInfo", "openGoogleAuth", "onAuthToken", "checkForUpdates", "downloadUpdate", "quitAndInstall", "onUpdateEvent", "getAutoStart", "setAutoStart", "getMinimizeToTray", "setMinimizeToTray"];
               const missing = keys.filter((k) => typeof f[k] !== "function");
               if (missing.length) return { ok: false, reason: "faltando: " + missing.join(", ") };
               const sources = await f.listCaptureSources();
@@ -534,9 +673,16 @@ ipcMain.handle("finfo:quit-and-install", () => {
   if (!app.isPackaged) return false;
   if (!updateDownloadedVersion) return false;
   // Fecha o app e instala a atualização baixada (não volta daqui).
+  isQuitting = true;
   autoUpdater.quitAndInstall();
   return true;
 });
+
+// Fechar minimiza para a bandeja (1.0.14): preferência guardada em
+// userData (ver getMinimizeToTrayState), padrão ligado.
+ipcMain.handle("finfo:get-minimize-to-tray", () => getMinimizeToTrayState());
+
+ipcMain.handle("finfo:set-minimize-to-tray", (_event, enabled) => setMinimizeToTrayState(enabled === true));
 
 // Iniciar com o Windows (auto-start).
 //
@@ -691,14 +837,13 @@ if (!gotLock) {
   app.quit();
 } else {
   // Segunda instância (ex.: clique num link finfo:// com o app aberto):
-  // foca a janela existente e entrega o link.
+  // foca a janela existente e entrega o link. Se a janela estava
+  // escondida na bandeja, mostra de volta (show() — restore() sozinho
+  // não traz uma janela escondida).
   app.on("second-instance", (_event, argv) => {
     const link = deepLinkFromArgv(argv);
     if (link) handleDeepLink(link);
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    showMainWindow();
   });
 
   // macOS: links finfo:// chegam por este evento.
@@ -710,10 +855,24 @@ if (!gotLock) {
   app.whenReady().then(() => {
     setupDesktopCapture();
     // Registra o protocolo finfo:// só no app empacotado: em dev o registro
-    // apontaria para o binário do Electron de desenvolvimento.
+    // apontaria para o binário do Electron de desenvolvimento. O instalador
+    // NSIS também registra o protocolo (electron-builder.yml `protocols`);
+    // este é o reforço em runtime, com log: o retorno ignorado escondia
+    // falhas de registro — sem protocolo registrado, o clique em
+    // finfo://invite/<code> no navegador morre em silêncio.
     if (app.isPackaged) {
-      if (!app.isDefaultProtocolClient(PROTOCOL)) {
-        app.setAsDefaultProtocolClient(PROTOCOL);
+      try {
+        if (app.isDefaultProtocolClient(PROTOCOL)) {
+          console.log(`[finfo] protocolo ${PROTOCOL}:// já registrado`);
+        } else {
+          const registered = app.setAsDefaultProtocolClient(PROTOCOL);
+          console.log(`[finfo] protocolo ${PROTOCOL}:// registrado em runtime: ${registered}`);
+          if (!registered) {
+            console.error(`[finfo] ATENÇÃO: falha ao registrar o protocolo ${PROTOCOL}:// — links finfo:// não vão abrir o app`);
+          }
+        }
+      } catch (err) {
+        console.error(`[finfo] falha ao registrar o protocolo ${PROTOCOL}://: ${err.message}`);
       }
     }
 
@@ -726,15 +885,32 @@ if (!gotLock) {
     }
 
     createWindow();
+    createTray();
     setupAutoUpdater();
 
     app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      // macOS: clique no ícone do dock restaura a janela — inclusive
+      // quando ela estava escondida na bandeja.
+      if (mainWindow) showMainWindow();
+      else createWindow();
     });
   });
 
+  // Sair de verdade (menu da bandeja ou quit-and-install): marca o flag
+  // ANTES das janelas fecharem, para o handler de "close" não esconder
+  // a janela no lugar de encerrar o app.
+  app.on("before-quit", () => {
+    isQuitting = true;
+  });
+
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    if (process.platform === "darwin") return;
+    // Com bandeja E o interruptor ligado, fechar a janela não fecha o
+    // app: sem janelas e com tray, o processo fica vivo perto do
+    // relógio. Com o interruptor desligado, fechar a janela fecha o
+    // app de verdade (o "close" já não escondeu a janela).
+    if (tray && !isQuitting && getMinimizeToTrayState().enabled) return;
+    app.quit();
   });
 
   // Versão do app para a ponte do preload (o preload em sandbox não pode
