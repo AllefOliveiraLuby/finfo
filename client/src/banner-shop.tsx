@@ -345,7 +345,7 @@ function BannerActionButton({
         onClick={() => onEquip(banner.id)}
         disabled={equipped || pending}
         className={`w-full py-2 rounded-xl text-xs font-bold ${
-          equipped ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : BTN_GHOST
+          equipped ? "bg-[var(--surface-3)] text-[var(--dim)] border border-[var(--border)]" : BTN_GHOST
         } disabled:opacity-70`}
       >
         {equipped ? "✓ Banner Equipado" : pending ? "Equipando…" : "Equipar Banner"}
@@ -443,7 +443,7 @@ export function BannerShop({
           </p>
           <p className="text-[11px] text-[var(--dim)]">banners seus</p>
           {equippedBannerId && (
-            <p className="text-[11px] text-emerald-300 font-semibold mt-1">✓ {bannerById(equippedBannerId)?.name ?? equippedBannerId}</p>
+            <p className="text-[11px] text-[#BFE97A] font-semibold mt-1">✓ {bannerById(equippedBannerId)?.name ?? equippedBannerId}</p>
           )}
         </div>
       </section>
@@ -525,8 +525,8 @@ export function BannerShop({
                       >
                         <img src={b.gif} alt={`Banner animado ${b.name}, de ${b.franchise}`} loading="lazy" decoding="async" className="w-full h-full object-contain" />
                         <span className="absolute top-2 left-2 text-[10px] px-2 py-0.5 rounded-full bg-black/60 text-white font-bold">▶ Vídeo</span>
-                        {equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/90 text-zinc-950 font-bold">✓ Equipado</span>}
-                        {owned && !equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-black/60 text-emerald-300 font-bold">Seu</span>}
+                        {equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-100 font-bold">✓ Equipado</span>}
+                        {owned && !equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-black/60 text-zinc-100 font-bold">Seu</span>}
                         <span className="absolute inset-x-0 bottom-0 py-1 text-center text-[11px] font-semibold text-white bg-black/50 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
                           👁️ Ver prévia no perfil
                         </span>

@@ -1,4 +1,6 @@
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&display=swap');
+/* FinFo Clean: tipografia do mockup aprovado é Manrope. */
+@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap');
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
@@ -19,19 +21,22 @@
 
 :root {
   color-scheme: dark;
-  --bg: #09090b;
-  --surface: #121215;
-  --surface-2: #18181b;
-  --surface-3: #27272a;
-  --text: #fafafa;
-  --dim: #a1a1aa;
-  --muted: #71717a;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --accent: #f59e0b;
-  --accent-ink: #09090b;
-  --accent-subtle: rgba(245, 158, 11, 0.12);
-  --live: #10b981;
+  /* FinFo Clean 1.0.9 (mockup aprovado): fundo #0F1113, painel #1D2025,
+     verde #76B900, texto #EDEEF0. O verde vale só para botão primário,
+     quem está falando, estado ao vivo e o F da logo. */
+  --bg: #0f1113;
+  --surface: #1d2025;
+  --surface-2: #17191d;
+  --surface-3: #23262c;
+  --text: #edeef0;
+  --dim: #9aa0aa;
+  --muted: #7c838e;
+  --border: #2a2e35;
+  --border-strong: #3a3e46;
+  --accent: #76b900;
+  --accent-ink: #101600;
+  --accent-subtle: rgba(118, 185, 0, 0.12);
+  --live: #76b900;
   --danger: #f43f5e;
   --radius: 12px;
   --space-surface: var(--surface);
@@ -41,35 +46,10 @@
   --space-accent: var(--accent);
 }
 
-[data-theme="graphite"] {
-  --bg: #111318;
-  --surface: #191c24;
-  --surface-2: #222631;
-  --surface-3: #2e3442;
-  --text: #f1f5f9;
-  --dim: #94a3b8;
-  --muted: #64748b;
-  --border: rgba(148, 163, 184, 0.12);
-  --border-strong: rgba(148, 163, 184, 0.22);
-  --accent: #38bdf8;
-  --accent-ink: #09090b;
-  --accent-subtle: rgba(56, 189, 248, 0.1);
-}
-
-[data-theme="nebula"] {
-  --bg: #070913;
-  --surface: #111628;
-  --surface-2: #1a213a;
-  --surface-3: #2a3458;
-  --text: #f8fafc;
-  --dim: #cbd5e1;
-  --muted: #94a3b8;
-  --border: rgba(167, 139, 250, 0.22);
-  --border-strong: rgba(167, 139, 250, 0.38);
-  --accent: #a78bfa;
-  --accent-ink: #ffffff;
-  --accent-subtle: rgba(167, 139, 250, 0.18);
-}
+/* Clean (correção 1.0.9): só existe o tema escuro, com verde #76B900 como
+   único destaque — os temas Grafite (azul) e Nebula (roxo) foram removidos
+   porque contrariavam a proposta aprovada. Contas com um tema antigo salvo
+   caem no :root acima. */
 
 .mono {
   font-family: "JetBrains Mono", ui-monospace, monospace;
@@ -323,8 +303,8 @@
 }
 
 @keyframes pulseSpeaking {
-  0%, 100% { box-shadow: 0 0 0 2px #10b981, 0 0 10px rgba(16, 185, 129, 0.45); }
-  50% { box-shadow: 0 0 0 3px #34d399, 0 0 16px rgba(52, 211, 153, 0.75); }
+  0%, 100% { box-shadow: 0 0 0 2px #76b900, 0 0 10px rgba(118, 185, 0, 0.45); }
+  50% { box-shadow: 0 0 0 3px #a8d94a, 0 0 16px rgba(168, 217, 74, 0.75); }
 }
 .speaking-ring {
   animation: pulseSpeaking 1.2s infinite ease-in-out;
@@ -343,9 +323,34 @@
 .custom-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 99px; }
 
 @layer base {
+  body {
+    font-family: "Manrope", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2.25rem;
   }
+}
+
+/* Efeitos de Powers desligados (preferência pessoal, Clean 1.0.9 —
+   Configurações → Aparência → "Efeitos de Powers"): os nomes ficam
+   limpos, sem glow/gradiente. O efeito continua existindo para quem
+   deixa ligado; aqui só se neutraliza a renderização. As regras com
+   !important vencem os estilos inline do nick (nickCss). */
+.effects-off .magic-neon,
+.effects-off .magic-gold,
+.effects-off .magic-crimson,
+.effects-off .magic-emerald,
+.effects-off .nick-wave,
+.effects-off .nick-jewel,
+.effects-off .nick-flag {
+  background: none !important;
+  background-image: none !important;
+  -webkit-background-clip: border-box !important;
+  background-clip: border-box !important;
+  -webkit-text-fill-color: currentColor !important;
+  color: inherit !important;
+  text-shadow: none !important;
+  animation: none !important;
 }
 
 /* Tela cheia da transmissão (palco e PiP): o vídeo preenche a tela de
@@ -362,6 +367,9 @@
   flex-direction: column;
   width: 100%;
   height: 100%;
+  margin: 0;
+  max-width: none;
+  border-radius: 0;
   background: #000;
 }
 .stage-box:fullscreen .stage-video-wrap,
@@ -376,6 +384,8 @@
   flex-direction: column;
   width: 100%;
   height: 100%;
+  margin: 0;
+  border-radius: 0;
   background: #000;
 }
 .pip-box:fullscreen .pip-video,
@@ -398,6 +408,8 @@
   inset: 0;
   width: 100%;
   height: 100%;
+  margin: 0;
+  max-width: none;
   z-index: 40;
   display: flex;
   flex-direction: column;

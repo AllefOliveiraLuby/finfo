@@ -765,7 +765,7 @@ function AvatarPicker({
           <p className="text-[11px] text-[var(--dim)] mt-0.5 leading-relaxed">
             Aparece no lugar do peão no chat, na lista de membros e no seu perfil. Foto ou GIF animado — os dois são gratuitos.
           </p>
-          {chosenDefault && <p className="text-[11px] text-emerald-300 mt-0.5">Avatar padrão escolhido: {chosenDefault}.</p>}
+          {chosenDefault && <p className="text-[11px] text-[#BFE97A] mt-0.5">Avatar padrão escolhido: {chosenDefault}.</p>}
         </div>
       </div>
 
@@ -819,7 +819,7 @@ function AvatarPicker({
                   setDraft(`default:${a.id}`);
                   setError("");
                 }}
-                className={`aspect-square rounded-xl overflow-hidden border-2 transition ${active ? "border-emerald-400 ring-2 ring-emerald-400/40" : "border-transparent hover:border-white/40"}`}
+                className={`aspect-square rounded-xl overflow-hidden border-2 transition ${active ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/40" : "border-transparent hover:border-white/40"}`}
               >
                 <img src={a.url} alt={a.label} className="w-full h-full object-cover" />
               </button>
@@ -1000,7 +1000,7 @@ function renderPlainChat(text: string, memberNames: string[] | undefined, selfBa
       {urlParts.map((part, i) => {
         if (/^https?:\/\//.test(part)) {
           return (
-            <a key={i} href={part} target="_blank" rel="noreferrer" className="text-sky-300 underline break-all">
+            <a key={i} href={part} target="_blank" rel="noreferrer" className="text-[#A8D94A] underline break-all">
               {part}
             </a>
           );
@@ -1025,7 +1025,7 @@ function renderPlainChat(text: string, memberNames: string[] | undefined, selfBa
           }
           const isSelf = selfBaseName !== undefined && hit.toLowerCase() === selfBaseName.toLowerCase();
           segs.push(
-            <span key={k++} className={isSelf ? "bg-amber-500/30 text-amber-200 rounded px-0.5 font-semibold" : "bg-sky-500/25 text-sky-200 rounded px-0.5 font-semibold"}>
+            <span key={k++} className={isSelf ? "bg-[var(--accent)]/30 text-[#BFE97A] rounded px-0.5 font-semibold" : "bg-white/10 text-zinc-100 rounded px-0.5 font-semibold"}>
               @{hit}
             </span>,
           );
@@ -3869,7 +3869,7 @@ function FriendsCenter({
               aria-selected={friendsTab === tab}
               onClick={() => onTab(tab)}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-                friendsTab === tab ? "bg-white text-zinc-950 border-white" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"
+                friendsTab === tab ? "bg-[var(--border)] text-white border-[var(--border)]" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"
               }`}
             >
               {label}
@@ -3922,7 +3922,7 @@ function FriendsCenter({
                     <p className="text-sm font-bold truncate">{r.fromDisplayName}</p>
                     <p className="text-[11px] text-[var(--dim)] truncate">@{r.fromUsername} quer ser seu amigo</p>
                   </div>
-                  <button type="button" onClick={() => onRespond(r.fromUserId, true)} className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold">
+                  <button type="button" onClick={() => onRespond(r.fromUserId, true)} className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold">
                     Aceitar
                   </button>
                   <button type="button" onClick={() => onRespond(r.fromUserId, false)} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
@@ -3960,7 +3960,7 @@ function FriendsCenter({
                 <div key={f.userId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
                   <span className="relative w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center font-bold shrink-0">
                     {f.displayName.charAt(0).toUpperCase()}
-                    <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] ${f.online ? "bg-emerald-400" : "bg-zinc-600"}`} title={f.online ? "Online" : "Offline"} />
+                    <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] ${f.online ? "bg-[var(--accent)]" : "bg-zinc-600"}`} title={f.online ? "Online" : "Offline"} />
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-bold truncate">{f.displayName}</p>
@@ -3973,7 +3973,7 @@ function FriendsCenter({
                   </button>
                   {confirmingRemoveFriend === f.userId ? (
                     <span className="flex items-center gap-1">
-                      <button type="button" onClick={() => onRemove(f.userId)} className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+                      <button type="button" onClick={() => onRemove(f.userId)} className="px-2.5 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
                         Remover?
                       </button>
                       <button type="button" onClick={() => onConfirmRemove(null)} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
@@ -5076,6 +5076,8 @@ export function App() {
   const [roomsOpen, setRoomsOpen] = useState(() => {
     try { const v = localStorage.getItem("finfo_rooms_open"); return v === null ? true : v === "1"; } catch { return true; }
   });
+  // Busca da sidebar (mockup Clean): filtra as salas de texto por nome.
+  const [roomSearch, setRoomSearch] = useState("");
   // Canais de voz (modelo Discord): seção própria, recolhível como a de texto.
   const [voiceRoomsOpen, setVoiceRoomsOpen] = useState(() => {
     try { const v = localStorage.getItem("finfo_voice_rooms_open"); return v === null ? true : v === "1"; } catch { return true; }
@@ -6214,15 +6216,6 @@ export function App() {
     onError: onErr,
   });
 
-  const addCoinsMut = useMutation({
-    mutationFn: () => api.addCoins({ amount: 1000 }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["state"] });
-      notify("+1.000 Coins adicionados!");
-    },
-    onError: onErr,
-  });
-
   const lifetimeMut = useMutation({
     mutationFn: () => api.toggleLifetime({}),
     onSuccess: (res) => {
@@ -7136,7 +7129,7 @@ export function App() {
           </div>
         )}
         <div className="relative flex items-center gap-2">
-        <span className={`w-2 h-2 rounded-full shrink-0 ${inVoice ? "bg-emerald-400" : "bg-zinc-600"}`} title={inVoice ? "Na voz agora" : "Offline"} />
+        <span className={`w-2 h-2 rounded-full shrink-0 ${inVoice ? "bg-[var(--accent)]" : "bg-zinc-600"}`} title={inVoice ? "Na voz agora" : "Offline"} />
         {m.isSelf ? (
           <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} />
         ) : (
@@ -7161,14 +7154,14 @@ export function App() {
               />
             </button>
             {inVoice && (
-              <span className="shrink-0 inline-flex items-center justify-center text-emerald-400" title="Na voz">
+              <span className="shrink-0 inline-flex items-center justify-center text-[var(--accent)]" title="Na voz">
                 <MicIcon className="w-3 h-3" />
               </span>
             )}
           </div>
           {m.isSelf && profile.statusText && <p className="text-[11px] text-[var(--dim)] italic truncate"><StyledStatus raw={profile.statusText} /></p>}
           {m.presence && (
-            <p className="text-[11px] text-emerald-300/90 truncate" title={`Jogando ${m.presence.name}`}>
+            <p className="text-[11px] text-[#BFE97A]/90 truncate" title={`Jogando ${m.presence.name}`}>
               🎮 Jogando {m.presence.name}
               {m.presence.details ? ` — ${m.presence.details}` : ""}
               {m.presence.state ? ` (${m.presence.state})` : ""}
@@ -7254,7 +7247,7 @@ export function App() {
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1.5 text-xs font-bold truncate">
               {threadName}
-              {unread && <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" title="Mensagem nova" />}
+              {unread && <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" title="Mensagem nova" />}
             </span>
             <span className="block text-[11px] text-[var(--dim)] truncate">{t.lastText}</span>
           </span>
@@ -7314,12 +7307,12 @@ export function App() {
           e.preventDefault();
           setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
         }}
-        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
       >
         <span className="text-[var(--dim)]">{r.restricted ? (rAllowed ? "🔓" : "🔒") : "#"}</span>
         <span className="truncate flex-1">{r.name}</span>
         {r.muted && <span className="text-[10px] shrink-0" title="Sala silenciada">🔇</span>}
-        {unread && <span className={`w-2 h-2 rounded-full shrink-0 ${isCurrent ? "bg-zinc-950" : "bg-white"}`} title="Mensagens não lidas" />}
+        {unread && <span className="w-2 h-2 rounded-full shrink-0 bg-[var(--accent)]" title="Mensagens não lidas" />}
       </button>
     );
   };
@@ -7477,7 +7470,7 @@ export function App() {
                         <span className="truncate">{g.name}</span>
                       </span>
                       <span className="flex items-center gap-1 shrink-0">
-                        {g.isSupreme && <span className="text-amber-300">👑</span>}
+                        {g.isSupreme && <span>👑</span>}
                         <span>{g.unlocked ? "🔓" : "🔒"}</span>
                       </span>
                     </button>
@@ -7501,7 +7494,7 @@ export function App() {
                             type="button"
                             onClick={() => deleteGroupMut.mutate()}
                             disabled={deleteGroupMut.isPending}
-                            className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold disabled:opacity-50"
+                            className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
                           >
                             {deleteGroupMut.isPending ? "Excluindo…" : "Sim, excluir"}
                           </button>
@@ -7533,14 +7526,14 @@ export function App() {
           <button
             type="button"
             onClick={() => setView("arena")}
-            className={`px-4 py-1.5 rounded-lg text-sm transition ${view === "arena" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+            className={`px-4 py-1.5 rounded-lg text-sm transition ${view === "arena" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
           >
             💬 Salas & Voz
           </button>
           <button
             type="button"
             onClick={() => setView("sanctuary")}
-            className={`px-4 py-1.5 rounded-lg text-sm transition ${view === "sanctuary" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+            className={`px-4 py-1.5 rounded-lg text-sm transition ${view === "sanctuary" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
           >
             ⚡ Loja de Powers
           </button>
@@ -7565,7 +7558,7 @@ export function App() {
             >
               🔔
               {pendingNotifications.length > 0 && (
-                <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold flex items-center justify-center">
                   {pendingNotifications.length}
                 </span>
               )}
@@ -7600,7 +7593,7 @@ export function App() {
                                       setNotifOpen(false);
                                       void acceptCall(p.callId as string, p.fromUserId as string, p.fromName ?? "Alguém", n.id);
                                     }}
-                                    className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold"
+                                    className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold"
                                   >
                                     Aceitar
                                   </button>
@@ -7623,7 +7616,7 @@ export function App() {
                                       setNotifOpen(false);
                                       void acceptStreamRequest(n.id);
                                     }}
-                                    className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold"
+                                    className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold"
                                   >
                                     Aceitar e transmitir
                                   </button>
@@ -7685,11 +7678,11 @@ export function App() {
       {/* ===== Main ===== */}
       {view === "arena" ? (
         <main
-          className="flex-1 grid min-h-0 gap-3 p-3"
-          style={{ gridTemplateColumns: navMode === "friends" || stageExpanded ? "240px 1fr" : "240px 1fr 240px" }}
+          className="flex-1 grid min-h-0"
+          style={{ gridTemplateColumns: navMode === "friends" || stageExpanded ? "248px 1fr" : "248px 1fr 236px" }}
         >
           {/* --- Left rail: rooms + group --- */}
-          <div className="flex flex-col min-h-0 bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden">
+          <div className="flex flex-col min-h-0 bg-[var(--surface-2)] border-r border-[var(--border)] overflow-hidden">
             {navMode === "friends" ? (
               <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center gap-2 shrink-0">
                 <span className="text-base" aria-hidden="true">
@@ -7711,6 +7704,18 @@ export function App() {
               </div>
             )}
             {navMode === "group" && (
+              <div className="px-2 pt-2 shrink-0">
+                <input
+                  type="text"
+                  value={roomSearch}
+                  onChange={(e) => setRoomSearch(e.target.value)}
+                  placeholder="⌕ Buscar ou ir para…"
+                  aria-label="Buscar sala"
+                  className="w-full bg-[var(--surface-3)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[13px] text-[var(--text)] placeholder:text-[var(--dim)] outline-none focus:border-[var(--accent)]/50"
+                />
+              </div>
+            )}
+            {navMode === "group" && (
             <section className="p-2 flex flex-col min-h-0 flex-1 overflow-y-auto custom-scroll" aria-label="Canais do grupo">
               {/* Canais de texto (modelo Discord): cada sala é um canal de
                   texto — clicar abre o chat da sala, como antes. */}
@@ -7721,7 +7726,6 @@ export function App() {
                 className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
               >
                 <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Canais de texto</span>
-                <span>{group.rooms.length}</span>
               </button>
               {roomsOpen && (
               <div className="space-y-0.5">
@@ -7731,7 +7735,7 @@ export function App() {
                   // Salas silenciadas somem quando "Ocultar canais
                   // silenciados" está ligado no grupo.
                   const hideMuted = group.mySettings?.hideMutedChannels ?? false;
-                  const visible = group.rooms.filter((r) => !(hideMuted && r.muted));
+                  const visible = group.rooms.filter((r) => !(hideMuted && r.muted) && (roomSearch.trim() === "" || r.name.toLowerCase().includes(roomSearch.trim().toLowerCase())));
                   const catIds = new Set((group.categories ?? []).map((c) => c.id));
                   const uncat = visible.filter((r) => !r.categoryId || !catIds.has(r.categoryId));
                   const cats = (group.categories ?? []).map((c) => ({ ...c, rooms: visible.filter((r) => r.categoryId === c.id) }));
@@ -7757,7 +7761,6 @@ export function App() {
                               className="w-full px-2 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
                             >
                               <span><span className="text-[9px] mr-1">{open ? "▾" : "▸"}</span>{c.name}</span>
-                              <span>{c.rooms.length}</span>
                             </button>
                             {open && c.rooms.map((r) => renderTextRoomButton(r))}
                           </div>
@@ -7786,7 +7789,6 @@ export function App() {
                 className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
               >
                 <span><span className="text-[9px] mr-1">{voiceRoomsOpen ? "▾" : "▸"}</span>Canais de voz</span>
-                <span>{group.rooms.length}</span>
               </button>
               {voiceRoomsOpen && (
               <div className="space-y-0.5">
@@ -7807,13 +7809,13 @@ export function App() {
                           setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
                         }}
                         title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
-                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""} ${isCurrentVoice ? "ring-1 ring-emerald-500/50" : ""}`}
+                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""}`}
                       >
                         <span>{r.restricted && !rAllowed ? "🔒" : "🔊"}</span>
                         <span className="truncate flex-1">{r.name}</span>
-                        {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" title="Você está aqui" />}
+                        {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" title="Você está aqui" />}
                         {occupants.length > 0 && (
-                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentVoice ? "bg-emerald-600 text-white" : "bg-emerald-500/20 text-emerald-300"}`}>
+                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentVoice ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-[var(--accent)]/15 text-[#BFE97A]"}`}>
                             {occupants.length}
                           </span>
                         )}
@@ -7890,14 +7892,14 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "interested" })}
-                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-sky-500/25 text-sky-200 border border-sky-500/40" : "bg-white/5 hover:bg-white/10"}`}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
                             >
                               Tenho interesse
                             </button>
                             <button
                               type="button"
                               onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "going" })}
-                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-emerald-500/25 text-emerald-200 border border-emerald-500/40" : "bg-white/5 hover:bg-white/10"}`}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-[var(--accent)]/20 text-[#BFE97A] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
                             >
                               Vou
                             </button>
@@ -7951,12 +7953,12 @@ export function App() {
                       type="button"
                       onClick={() => setFriendsTab(tab)}
                       className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${
-                        friendsTab === tab ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                        friendsTab === tab ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
                       }`}
                     >
                       <span className="truncate flex-1">{label}</span>
                       {tab === "pending" && (friendRequestsQuery.data?.incoming.length ?? 0) > 0 && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold">
+                        <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold">
                           {friendRequestsQuery.data?.incoming.length}
                         </span>
                       )}
@@ -8003,12 +8005,6 @@ export function App() {
             </>
             )}
 
-            {/* O painel inferior do usuário (avatar, mic, fone, tela,
-                sair, engrenagem) foi removido: a engrenagem vive agora no
-                trilho esquerdo; mic/fone/tela/sair estão na barra de voz
-                da sala (cabeçalho do chat) quando se está na voz; entrar
-                na voz e parar de assistir também estão lá / no palco. */}
-
             {navMode === "group" && (
             <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3" aria-label="Grupo privado">
               <div className="flex items-center gap-1.5 flex-wrap">
@@ -8046,6 +8042,39 @@ export function App() {
               </button>
             </section>
             )}
+            {/* Painel do usuário no rodapé da sidebar (mockup Clean):
+                avatar + nome + Online + mic/fone/engrenagem. A engrenagem
+                continua também no trilho esquerdo; mic/fone controlam a voz. */}
+            <div className="mt-auto border-t border-[var(--border)] px-3 py-2.5 flex items-center gap-2.5 bg-[#14161A] shrink-0">
+              <div className="relative shrink-0">
+                {(() => {
+                  const src = resolveAvatarUrl(profile.avatarUrl);
+                  return src ? (
+                    <img src={src} alt="" className="w-9 h-9 rounded-full object-cover" />
+                  ) : (
+                    <span className="w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-sm font-bold">
+                      {account.displayName.charAt(0).toUpperCase()}
+                    </span>
+                  );
+                })()}
+                <span className="absolute right-0 bottom-0 w-2.5 h-2.5 rounded-full bg-[var(--accent)] border-2 border-[#14161A]" title="Online" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <span className="block text-[13px] font-bold truncate leading-tight">{account.displayName}</span>
+                <span className="block text-xs text-[var(--dim)] leading-tight">Online</span>
+              </div>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button type="button" onClick={voice.toggleMute} title={voice.muted ? "Microfone mutado — clique para ativar" : "Silenciar microfone"} aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"} className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${voice.muted ? "bg-rose-500/20 text-rose-300" : "hover:bg-white/10 text-[var(--dim)] hover:text-white"}`}>
+                  {voice.muted ? "🔇" : "🎙️"}
+                </button>
+                <button type="button" onClick={voice.toggleDeafen} title={voice.deafened ? "Ensurdecido — clique para voltar a ouvir" : "Ensurdecer"} aria-label={voice.deafened ? "Voltar a ouvir" : "Ensurdecer"} className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${voice.deafened ? "bg-rose-500/20 text-rose-300" : "hover:bg-white/10 text-[var(--dim)] hover:text-white"}`}>
+                  {voice.deafened ? "🔕" : "🎧"}
+                </button>
+                <button type="button" onClick={() => openSettings("general")} title="Configurações do sistema" aria-label="Configurações do sistema" className="w-8 h-8 rounded-lg flex items-center justify-center text-sm hover:bg-white/10 text-[var(--dim)] hover:text-white">
+                  ⚙️
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* --- Center: Amigos ou sala ativa --- */}
@@ -8070,7 +8099,7 @@ export function App() {
               onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, powersFree: false, bannerUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName })}
             />
           ) : (
-          <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
+          <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
             {/* Cabeçalho enxuto: nome da sala + estado da voz. Busca, fixadas
                 e o resto vivem em botões de ícone / menu "···". */}
             <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] space-y-2.5 shrink-0 relative">
@@ -8091,7 +8120,7 @@ export function App() {
                     aria-expanded={chatSearchOpen}
                     title="Buscar no chat"
                     aria-label="Buscar no chat"
-                    className={`px-2 py-1.5 rounded-lg border text-xs ${chatSearchOpen ? "bg-sky-500/20 text-sky-200 border-sky-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                    className={`px-2 py-1.5 rounded-lg border text-xs ${chatSearchOpen ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
                   >
                     🔍
                   </button>
@@ -8201,7 +8230,7 @@ export function App() {
               {allowed && (
                 <div className="rounded-xl p-2.5 border border-[var(--border)] bg-black/40 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${inThisRoomVoice ? "bg-emerald-400 animate-pulse" : "bg-zinc-500"}`} title={inThisRoomVoice ? "Você está na voz desta sala" : "Voz desta sala"} />
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${inThisRoomVoice ? "bg-[var(--accent)] animate-pulse" : "bg-zinc-500"}`} title={inThisRoomVoice ? "Você está na voz desta sala" : "Voz desta sala"} />
                     <div className="flex items-center gap-2 flex-wrap">
                       {roomParticipants.length === 0 ? (
                         <span className="text-xs text-[var(--muted)]">Ninguém na chamada ainda</span>
@@ -8231,7 +8260,7 @@ export function App() {
                               >
                                 {isMe ? "Você" : pName.split(" ")[0]}
                               </button>
-                              {p.sharing && <span className="text-[10px] text-rose-300">🖥️ ao vivo</span>}
+                              {p.sharing && <span className="text-[10px] text-[#BFE97A]">🖥️ ao vivo</span>}
                               {/* Fechei a live só para mim: o transmissor
                                   continua ao vivo — este botão volta a
                                   assistir (na voz o palco remonta; fora
@@ -8339,11 +8368,11 @@ export function App() {
                           onClick={() => void voice.toggleShare()}
                           title={voice.sharing ? `Transmitindo tela${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela (Ctrl+Shift+S) — no navegador, escolha a tela inteira ou só a janela do jogo; no app, escolha no seletor"}
                           aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela"}
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-sky-500/20 text-sky-300 border-sky-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
                         >
                           🖥️
                         </button>
-                        <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+                        <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="px-2 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
                           🚪
                         </button>
                       </>
@@ -8432,7 +8461,7 @@ export function App() {
                       type="button"
                       onClick={() => void voice.join(room.id)}
                       disabled={voice.joining}
-                      className="px-2.5 py-1.5 rounded bg-rose-500 hover:bg-rose-400 text-white font-semibold disabled:opacity-50"
+                      className="px-2.5 py-1.5 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] font-semibold disabled:opacity-50"
                     >
                       Tentar de novo
                     </button>
@@ -8481,7 +8510,7 @@ export function App() {
               <div ref={stageBoxRef} className={`stage-box mx-3 mt-3 w-[calc(100%-24px)] max-w-[880px] self-center rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shrink-0${theaterMode === "stage" ? " stage-theater" : ""}`}>
                 <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--surface-2)]/80">
                   <div className="flex items-center gap-2 text-xs min-w-0">
-                    <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
+                    <span className="px-2 py-0.5 rounded bg-[#E5484D] text-white border border-[#E5484D] font-bold shrink-0">AO VIVO</span>
                     <span className="font-semibold truncate">
                       {displayedRemoteScreen
                         ? `${sharerName(displayedRemoteScreen.peerId)} está transmitindo em "${room.name}"${voice.sharing ? " · você também está transmitindo" : ""}`
@@ -8548,7 +8577,7 @@ export function App() {
                       </button>
                     )}
                     {voice.sharing && (
-                      <button type="button" onClick={() => void voice.toggleShare()} title="Encerrar sua transmissão de tela" className="px-2 py-1 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-medium">
+                      <button type="button" onClick={() => void voice.toggleShare()} title="Encerrar sua transmissão de tela" className="px-2 py-1 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-medium">
                         Encerrar Tela
                       </button>
                     )}
@@ -8640,91 +8669,12 @@ export function App() {
               </div>
             )}
 
-            {/* PiP da tela (palco minimizado, Clean 1.0.9): mini-player
-                ancorado no canto inferior direito da coluna do chat, acima
-                do compositor — nunca sobre o texto: quando ele está ativo,
-                a lista de mensagens ganha um respiro no fim para o último
-                texto rolar para cima dele. Fechar para de assistir; ⤢ volta
-                ao palco; ⛶ tela cheia. */}
-            {stageActive && allowed && stageMinimized && (
-              <div ref={pipBoxRef} className={`pip-box absolute bottom-20 right-4 z-30 w-[320px] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}>
-                <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs">
-                  <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold shrink-0">AO VIVO</span>
-                  <span className="font-semibold truncate flex-1">
-                    {displayedRemoteScreen ? `${sharerName(displayedRemoteScreen.peerId)} está transmitindo` : voice.sharing ? "Você está transmitindo" : remoteSharer ? `${remoteSharer.displayName} está transmitindo` : "Transmissão de tela"}
-                  </span>
-                  {voice.sharing && voice.isDesktop && (
-                    <button type="button" onClick={() => void voice.switchShareSource()} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Trocar a tela ou janela transmitida sem sair da voz" aria-label="Trocar fonte da transmissão">
-                      ⇄
-                    </button>
-                  )}
-                  <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current, "pip")} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
-                    ⛶
-                  </button>
-                  {/* No PiP só cabe o mudo (o slider fica no palco): o
-                      volume em si é o mesmo, lembrado. Só quando estou
-                      assistindo à tela de alguém — transmitindo sem
-                      assistir, a minha prévia é muda. */}
-                  {displayedRemoteScreen && (
-                    <button
-                      type="button"
-                      onClick={() => setScreenMuted((m) => !m)}
-                      className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
-                      title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
-                      aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
-                    >
-                      {screenMuted || screenVolume === 0 ? "🔇" : "🔊"}
-                    </button>
-                  )}
-                  <button type="button" onClick={() => setStageMinimized(false)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Voltar ao palco" aria-label="Voltar ao palco">
-                    ⤢
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      // Transmitindo, o ✕ só volta ao palco (o "Encerrar
-                      // Tela" é o que acaba a live). Assistindo, fecha a
-                      // live só para mim — a transmissão continua.
-                      if (voice.sharing) {
-                        setStageMinimized(false);
-                        return;
-                      }
-                      closeScreenForMe();
-                    }}
-                    className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
-                    title={voice.sharing ? "Voltar ao palco" : "Fechar só para mim — a transmissão continua para os outros"}
-                    aria-label={voice.sharing ? "Voltar ao palco" : "Fechar transmissão só para mim"}
-                  >
-                    ✕
-                  </button>
-                </div>
-                {voice.sharing || displayedRemoteScreen ? (
-                  <video
-                    ref={pipVideoRef}
-                    autoPlay
-                    playsInline
-                    muted={voice.sharing && !displayedRemoteScreen}
-                    onDoubleClick={() => toggleFullscreen(pipBoxRef.current, "pip")}
-                    className="pip-video w-full aspect-video bg-black object-contain"
-                    aria-label="Transmissão de tela minimizada"
-                  />
-                ) : (
-                  <div className="aspect-video bg-black flex flex-col items-center justify-center p-3 text-center">
-                    <p className="text-xs font-semibold">{voice.spectating ? "Conectando à transmissão…" : "Aguardando transmissão…"}</p>
-                    {voice.spectating && (
-                      <button type="button" onClick={() => voice.stopWatching()} className="mt-2 px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-[var(--border)] text-[11px]">
-                        Parar de assistir
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+
 
             {/* Locked by tag */}
             {!allowed ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-                <div className="w-14 h-14 rounded-2xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-center text-2xl mb-3">🔒</div>
+                <div className="w-14 h-14 rounded-2xl bg-white/5 border border-[var(--border)] flex items-center justify-center text-2xl mb-3">🔒</div>
                 <h3 className="text-lg font-bold">Acesso Restrito por Tag</h3>
                 <p className="text-sm text-[var(--dim)] max-w-md mt-1.5">
                   Esta sala (tanto o chat de texto quanto a chamada de voz) exige que você possua pelo menos uma das Tags abaixo atribuída pelo Administrador do grupo:
@@ -8774,7 +8724,7 @@ export function App() {
                     ))}
                   </div>
                 )}
-                <div className="flex-1 px-4 pt-4 pb-5 space-y-0.5 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
+                <div className="flex-1 px-5 pt-5 pb-2 space-y-0 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
                   {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
                   {/* Bloqueados (1.0.6): as mensagens deles não renderizam. */}
                   {messages
@@ -8945,7 +8895,7 @@ export function App() {
                                         type="button"
                                         title={`${r.users.join(", ")} — clique para ${r.reactedByMe ? "remover sua reação" : "reagir também"}`}
                                         onClick={() => toggleReactionMut.mutate({ kind: "room", messageId: msg.id, emoji: r.emoji })}
-                                        className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-sky-500/25 border-sky-500/50 text-sky-200" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                                        className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)]/50 text-[#BFE97A]" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
                                       >
                                         {r.emoji} {r.count}
                                       </button>
@@ -8957,7 +8907,7 @@ export function App() {
                             {confirmingDeleteId === msg.id && (
                               <div className="mt-1 flex items-center gap-2 text-xs">
                                 <span className="text-[var(--dim)]">Apagar esta mensagem para todo mundo?</span>
-                                <button type="button" onClick={() => deleteMessageMut.mutate(msg.id)} className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold">
+                                <button type="button" onClick={() => deleteMessageMut.mutate(msg.id)} className="px-2.5 py-1 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] font-semibold">
                                   Apagar
                                 </button>
                                 <button type="button" onClick={() => setConfirmingDeleteId(null)} className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10">
@@ -9045,19 +8995,93 @@ export function App() {
                       </div>
                     );
                   })}
-                  {/* PiP ativo: respiro no fim da lista para o último texto
-                      rolar para cima do mini-player, sem ficar escondido
-                      atrás dele. */}
-                  {stageActive && allowed && stageMinimized && <div className="h-60 shrink-0" aria-hidden="true" />}
                   <div ref={messagesEndRef} />
                 </div>
+                {/* PiP da tela (palco minimizado, correção Clean): dock no
+                    fim da coluna do chat, acima do compositor — dentro do
+                    fluxo, nunca sobre o texto. Fechar para de assistir;
+                    ⤢ volta ao palco; ⛶ tela cheia. */}
+                {stageActive && allowed && stageMinimized && (
+                  <div ref={pipBoxRef} className={`pip-box shrink-0 self-end mx-3 mb-3 w-[320px] max-w-[calc(100%-24px)] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}>
+                    <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs">
+                      <span className="px-1.5 py-0.5 rounded bg-[#E5484D] text-white border border-[#E5484D] font-bold shrink-0">AO VIVO</span>
+                      <span className="font-semibold truncate flex-1">
+                        {displayedRemoteScreen ? `${sharerName(displayedRemoteScreen.peerId)} está transmitindo` : voice.sharing ? "Você está transmitindo" : remoteSharer ? `${remoteSharer.displayName} está transmitindo` : "Transmissão de tela"}
+                      </span>
+                      {voice.sharing && voice.isDesktop && (
+                        <button type="button" onClick={() => void voice.switchShareSource()} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Trocar a tela ou janela transmitida sem sair da voz" aria-label="Trocar fonte da transmissão">
+                          ⇄
+                        </button>
+                      )}
+                      <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current, "pip")} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
+                        ⛶
+                      </button>
+                      {/* No PiP só cabe o mudo (o slider fica no palco): o
+                          volume em si é o mesmo, lembrado. Só quando estou
+                          assistindo à tela de alguém — transmitindo sem
+                          assistir, a minha prévia é muda. */}
+                      {displayedRemoteScreen && (
+                        <button
+                          type="button"
+                          onClick={() => setScreenMuted((m) => !m)}
+                          className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                          title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                          aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                        >
+                          {screenMuted || screenVolume === 0 ? "🔇" : "🔊"}
+                        </button>
+                      )}
+                      <button type="button" onClick={() => setStageMinimized(false)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Voltar ao palco" aria-label="Voltar ao palco">
+                        ⤢
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          // Transmitindo, o ✕ só volta ao palco (o "Encerrar
+                          // Tela" é o que acaba a live). Assistindo, fecha a
+                          // live só para mim — a transmissão continua.
+                          if (voice.sharing) {
+                            setStageMinimized(false);
+                            return;
+                          }
+                          closeScreenForMe();
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                        title={voice.sharing ? "Voltar ao palco" : "Fechar só para mim — a transmissão continua para os outros"}
+                        aria-label={voice.sharing ? "Voltar ao palco" : "Fechar transmissão só para mim"}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    {voice.sharing || displayedRemoteScreen ? (
+                      <video
+                        ref={pipVideoRef}
+                        autoPlay
+                        playsInline
+                        muted={voice.sharing && !displayedRemoteScreen}
+                        onDoubleClick={() => toggleFullscreen(pipBoxRef.current, "pip")}
+                        className="pip-video w-full aspect-video bg-black object-contain"
+                        aria-label="Transmissão de tela minimizada"
+                      />
+                    ) : (
+                      <div className="aspect-video bg-black flex flex-col items-center justify-center p-3 text-center">
+                        <p className="text-xs font-semibold">{voice.spectating ? "Conectando à transmissão…" : "Aguardando transmissão…"}</p>
+                        {voice.spectating && (
+                          <button type="button" onClick={() => voice.stopWatching()} className="mt-2 px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-[var(--border)] text-[11px]">
+                            Parar de assistir
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {(typingQuery.data?.typing.length ?? 0) > 0 && (
                   <div className="px-4 py-1 text-[11px] text-[var(--dim)] italic shrink-0" aria-live="polite">
                     {typingQuery.data?.typing.map((t) => t.displayName).join(", ")} está digitando…
                   </div>
                 )}
 
-                <div className="p-3 border-t border-[var(--border)] bg-black/25 shrink-0">
+                <div className="px-4 pt-3 pb-4 shrink-0">
                   {emojiPickerOpen && (
                     <button type="button" aria-label="Fechar seletor de smilies e powers" className="fixed inset-0 z-40 cursor-default" onClick={() => setEmojiPickerOpen(false)} />
                   )}
@@ -9074,7 +9098,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setEmojiPickerTab("powers")}
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold ${emojiPickerTab === "powers" ? "bg-amber-500/25 text-amber-200" : "text-[var(--dim)] hover:text-white"}`}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold ${emojiPickerTab === "powers" ? "bg-[var(--accent)]/15 text-[#BFE97A]" : "text-[var(--dim)] hover:text-white"}`}
                         >
                           ⚡ Powers ({usablePowers.length})
                         </button>
@@ -9221,7 +9245,7 @@ export function App() {
                                       type="button"
                                       aria-label={`Inserir combinação ${combo.code} no chat`}
                                       onClick={() => insertChatCode(combo.code)}
-                                      className="shrink-0 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-200 text-[11px] font-semibold"
+                                      className="shrink-0 px-2 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 border border-[var(--accent)]/30 text-[#BFE97A] text-[11px] font-semibold"
                                     >
                                       Usar
                                     </button>
@@ -9324,7 +9348,7 @@ export function App() {
                       }
                       sendMessageMut.mutate();
                     }}
-                    className="flex items-center gap-2"
+                    className="flex items-center gap-1 rounded-xl bg-[var(--surface-3)] p-1.5 pl-2"
                   >
                     <input
                       ref={chatImageInputRef}
@@ -9343,7 +9367,7 @@ export function App() {
                       onClick={() => chatImageInputRef.current?.click()}
                       title="Anexar print (imagem)"
                       aria-label="Anexar print"
-                      className="px-2.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] text-sm shrink-0"
+                      className="px-2 py-2 rounded-lg bg-transparent hover:bg-white/10 text-sm shrink-0"
                     >
                       📎
                     </button>
@@ -9399,7 +9423,7 @@ export function App() {
                       autoComplete="off"
                       placeholder={`Enviar mensagem em ${room.name}… (digite @ para mencionar)`}
                       aria-label="Mensagem da sala"
-                      className="flex-1 bg-[#09090b]/70 border border-[var(--border)] focus:border-[var(--border-strong)] rounded-xl px-3.5 py-2.5 text-sm outline-none"
+                      className="flex-1 bg-transparent border-0 px-2 py-2 text-[15px] outline-none min-w-0"
                     />
                     <button
                       type="button"
@@ -9407,12 +9431,12 @@ export function App() {
                       title="Smilies e Powers"
                       aria-label="Abrir seletor de smilies e powers"
                       aria-expanded={emojiPickerOpen}
-                      className={`px-2.5 py-2.5 rounded-xl border text-sm shrink-0 ${emojiPickerOpen ? "bg-amber-500/20 border-amber-500/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                      className={`px-2 py-2 rounded-lg text-sm shrink-0 ${emojiPickerOpen ? "bg-[var(--accent)]/20" : "hover:bg-white/10"}`}
                     >
                       😀
                     </button>
-                    <button type="submit" className={btnPrimary} disabled={sendMessageMut.isPending || runAppCommandMut.isPending}>
-                      Enviar
+                    <button type="submit" className="w-9 h-9 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-extrabold flex items-center justify-center shrink-0 disabled:opacity-40" aria-label="Enviar mensagem" disabled={sendMessageMut.isPending || runAppCommandMut.isPending}>
+                      ↑
                     </button>
                   </form>
                   {chatError && <p className="text-xs text-rose-300 mt-1.5">{chatError}</p>}
@@ -9425,14 +9449,14 @@ export function App() {
           {/* --- Right rail: members (enxuta: na voz no topo, offline atrás
               de toggle e agrupado por tag; ações só no hover/foco) --- */}
           {!stageExpanded && navMode === "group" && (
-            <aside className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-3 flex flex-col min-h-0" aria-label="Membros do grupo">
+            <aside className="bg-[var(--surface-2)] border-l border-[var(--border)] p-3 flex flex-col min-h-0" aria-label="Membros do grupo">
               <div className="flex items-center justify-between shrink-0 px-1">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros ({group.members.length})</h3>
               </div>
               <div className="space-y-0.5 overflow-y-auto custom-scroll pr-1 mt-2 min-h-0">
                 {onlineMembers.length > 0 && (
                   <>
-                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">Na voz · {onlineMembers.length}</p>
+                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">Na voz · {onlineMembers.length}</p>
                     {onlineMembers.map((m) => renderMemberRow(m, true))}
                   </>
                 )}
@@ -9508,7 +9532,7 @@ export function App() {
         <div className="fixed bottom-4 right-4 w-96 rounded-2xl bg-[var(--surface-2)] shadow-2xl z-40 overflow-hidden border border-[var(--border-strong)]">
           <div className="px-3.5 py-2.5 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between">
             <div className="flex items-center gap-2 min-w-0 flex-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+              <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" />
               <span className="text-xs font-bold truncate">PV: {pvTarget.name}</span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -9518,7 +9542,7 @@ export function App() {
                   setTradeTarget(pvTarget);
                   setModal("trade");
                 }}
-                className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                className="text-[11px] px-2 py-0.5 rounded bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/30"
               >
                 🤝 Trade
               </button>
@@ -9651,7 +9675,7 @@ export function App() {
                               type="button"
                               title={r.users.join(", ")}
                               onClick={() => toggleReactionMut.mutate({ kind: "pv", messageId: m.id, emoji: r.emoji })}
-                              className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-sky-500/25 border-sky-500/50 text-sky-200" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                              className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)]/50 text-[#BFE97A]" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
                             >
                               {r.emoji} {r.count}
                             </button>
@@ -9663,7 +9687,7 @@ export function App() {
                   {pvConfirmingDeleteId === m.id && (
                     <span className="flex items-center gap-1.5 mt-1 text-[11px]">
                       Apagar?
-                      <button type="button" onClick={() => deletePvMut.mutate(m.id)} className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold">
+                      <button type="button" onClick={() => deletePvMut.mutate(m.id)} className="px-2 py-0.5 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] font-semibold">
                         Apagar
                       </button>
                       <button type="button" onClick={() => setPvConfirmingDeleteId(null)} className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10">
@@ -10275,10 +10299,10 @@ export function App() {
       {/* Barra da chamada 1:1 (1.0.6): fixa embaixo, em qualquer tela. */}
       {callState && callState.phase === "active" && voice.voiceRoomId === `call-${callState.callId}` && (
         <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+          <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
           <span className="text-xs font-bold">📞 Chamada com {callState.targetName}</span>
           <span className="text-[11px] text-[var(--dim)]">{voice.participants.length} na chamada</span>
-          <button type="button" onClick={() => void endCall(callState.callId)} className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+          <button type="button" onClick={() => void endCall(callState.callId)} className="px-3 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
             Encerrar chamada
           </button>
         </div>
@@ -10288,7 +10312,7 @@ export function App() {
         <Modal title={`📞 Chamando ${callState.targetName}…`} onClose={() => void endCall(callState.callId)}>
           <p className="text-sm text-[var(--dim)]">Aguardando {callState.targetName} atender a chamada…</p>
           <div className="flex justify-end">
-            <button type="button" onClick={() => void endCall(callState.callId)} className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold">
+            <button type="button" onClick={() => void endCall(callState.callId)} className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold">
               Cancelar chamada
             </button>
           </div>
@@ -10449,7 +10473,7 @@ export function App() {
                 if (confirmUnfriend.userId) removeFriendMut.mutate(confirmUnfriend.userId);
                 setConfirmUnfriend(null);
               }}
-              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
             >
               Desfazer amizade
             </button>
@@ -10633,7 +10657,7 @@ export function App() {
                                 <button
                                   type="button"
                                   onClick={() => resolveServerReportMut.mutate({ groupId: g.id, reportId: r.id, status: "resolved" })}
-                                  className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] font-semibold"
+                                  className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[#BFE97A] text-[11px] font-semibold"
                                 >
                                   Resolver
                                 </button>
@@ -10667,7 +10691,7 @@ export function App() {
                               setServerSettingsGroup(null);
                             }}
                             disabled={deleteGroupForMut.isPending}
-                            className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold disabled:opacity-50"
+                            className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
                           >
                             {deleteGroupForMut.isPending ? "Excluindo…" : "Sim, excluir"}
                           </button>
@@ -10922,7 +10946,7 @@ export function App() {
                 deleteCategoryMut.mutate({ groupId: confirmDeleteCategory.groupId, categoryId: confirmDeleteCategory.categoryId });
                 setConfirmDeleteCategory(null);
               }}
-              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
             >
               Excluir categoria
             </button>
@@ -11001,7 +11025,7 @@ export function App() {
                 deleteGroupFolderMut.mutate({ folderId: confirmDeleteFolder.id });
                 setConfirmDeleteFolder(null);
               }}
-              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
             >
               Excluir pasta
             </button>
@@ -11022,7 +11046,7 @@ export function App() {
                 leaveGroupMut.mutate({ groupId: confirmLeaveGroup.id });
                 setConfirmLeaveGroup(null);
               }}
-              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
             >
               Sair do servidor
             </button>
@@ -11043,7 +11067,7 @@ export function App() {
                 deleteRoomMut.mutate();
                 setConfirmDeleteRoom(null);
               }}
-              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
             >
               Excluir sala
             </button>
@@ -11503,8 +11527,8 @@ function NickStudio({
   const previewStyle = nickCss(parseNickCode(code));
 
   return (
-    <section className="relative overflow-hidden bg-[var(--surface)] border border-amber-500/25 rounded-2xl" aria-label="Estúdio de Nick estilo xat">
-      <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-rose-500 via-amber-400 to-sky-500" aria-hidden="true" />
+    <section className="relative overflow-hidden bg-[var(--surface)] border border-[var(--border)] rounded-2xl" aria-label="Estúdio de Nick estilo xat">
+      <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#76B900] via-[#BFE97A] to-[#76B900]" aria-hidden="true" />
       <div className="p-5 space-y-5">
         <p className="text-xs text-[var(--dim)] leading-relaxed">
           No xat, a combinação vai <strong className="text-zinc-100">dentro do seu nome</strong> e aparece em toda conversa: brilho, cor, gradiente em onda, bandeira, gema, chapéu no peão e status.
@@ -11772,7 +11796,7 @@ function NickStudio({
                   <button type="button" onClick={() => setAvatar("")} className="px-2 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs" aria-label="Remover foto de avatar">Remover</button>
                 )}
               </div>
-              {avatar.startsWith("default:") && <p className="text-[11px] text-emerald-300 mt-1.5">Avatar padrão escolhido: {defaultAvatarLabel(avatar) ?? "padrão"} — dá para trocar em Minha Conta.</p>}
+              {avatar.startsWith("default:") && <p className="text-[11px] text-[#BFE97A] mt-1.5">Avatar padrão escolhido: {defaultAvatarLabel(avatar) ?? "padrão"} — dá para trocar em Minha Conta.</p>}
               {avatarError && <p className="text-[11px] text-rose-300 mt-1.5">{avatarError}</p>}
             </div>
           </div>
@@ -11784,12 +11808,12 @@ function NickStudio({
           <div className="flex flex-wrap items-center gap-1.5" aria-label="Powers necessários para esta combinação">
             <span className="text-[11px] text-[var(--muted)] mr-1">Precisa de:</span>
             {[...reqs].map((r) => (
-              <span key={r} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${ownedSet.has(r) ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-rose-500/10 text-rose-300 border-rose-500/30"}`}>
+              <span key={r} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${ownedSet.has(r) ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/30" : "bg-white/5 text-[var(--dim)] border-[var(--border)]"}`}>
                 {powerName(r)} {ownedSet.has(r) ? "✓" : "✗ falta"}
               </span>
             ))}
             {collReqs.map((c) => (
-              <span key={c} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${collUnlocked(c) ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-rose-500/10 text-rose-300 border-rose-500/30"}`}>
+              <span key={c} className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${collUnlocked(c) ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/30" : "bg-white/5 text-[var(--dim)] border-[var(--border)]"}`}>
                 {c === "allpowers" ? "AllPowers" : "EveryPower"} {collUnlocked(c) ? "✓" : "✗ incompleto"}
               </span>
             ))}
@@ -11959,7 +11983,7 @@ function PowersStore({
             role="tab"
             aria-selected={shopTab === "powers"}
             onClick={() => setShopTab("powers")}
-            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "powers" ? "bg-white text-zinc-950" : "text-[var(--dim)] hover:text-white"}`}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "powers" ? "bg-[var(--border)] text-white" : "text-[var(--dim)] hover:text-white"}`}
           >
             ⚡ Powers
           </button>
@@ -11968,7 +11992,7 @@ function PowersStore({
             role="tab"
             aria-selected={shopTab === "banners"}
             onClick={() => setShopTab("banners")}
-            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "banners" ? "bg-white text-zinc-950" : "text-[var(--dim)] hover:text-white"}`}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${shopTab === "banners" ? "bg-[var(--border)] text-white" : "text-[var(--dim)] hover:text-white"}`}
           >
             🖼️ Banners Animados
             {bannerShop.ownedBanners.length > 0 && <span className="ml-1.5 text-[11px] opacity-70">({bannerShop.ownedBanners.length})</span>}
@@ -11989,7 +12013,7 @@ function PowersStore({
           />
         ) : (
           <>
-        <section className="bg-[var(--surface)] border border-amber-500/25 rounded-2xl overflow-hidden" aria-label="Estúdio de Nick estilo xat">
+        <section className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl overflow-hidden" aria-label="Estúdio de Nick estilo xat">
           <button
             type="button"
             onClick={() => setNickOpen((v) => !v)}
@@ -11998,9 +12022,9 @@ function PowersStore({
           >
             <span className="flex items-center gap-2 min-w-0">
               <span className="text-base">🎨</span>
-              <span className="font-bold truncate">Estúdio de Nick <span className="text-sm font-semibold text-amber-300">estilo xat</span></span>
+              <span className="font-bold truncate">Estúdio de Nick <span className="text-sm font-semibold text-[#BFE97A]">estilo xat</span></span>
               {nickStudio.savedNickCode ? (
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold shrink-0">✓ ativo</span>
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/30 font-bold shrink-0">✓ ativo</span>
               ) : (
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/5 text-[var(--dim)] border border-[var(--border)] font-bold shrink-0">sem nick salvo</span>
               )}
@@ -12029,7 +12053,7 @@ function PowersStore({
             <h2 className="text-xl font-bold">Loja de Powers FinFo</h2>
             {powersFree ? (
               <p className="text-sm mt-1 max-w-2xl">
-                <strong className="text-emerald-300">🎉 Liberado — primeiros 100:</strong>{" "}
+                <strong className="text-[#BFE97A]">🎉 Liberado — primeiros 100:</strong>{" "}
                 <span className="text-[var(--dim)]">sua conta está entre as 100 primeiras do FinFo — todos os {powers.length} powers são seus, de graça. Use os códigos direto no chat.</span>
               </p>
             ) : (
@@ -12045,13 +12069,18 @@ function PowersStore({
               </p>
             )}
           </div>
-          <button type="button" onClick={onCreateSupreme} className={btnPrimary}>
-            👑 Criar Grupo Supremo (Todos os Powers Ativos)
-          </button>
+          <div className="flex flex-col items-end gap-2 shrink-0">
+            <span className="bg-[var(--surface-3)] border border-[var(--border)] px-3 py-1.5 rounded-full text-[13px] font-bold whitespace-nowrap">
+              🪙 {coins.toLocaleString("pt-BR")} Coins{powersFree ? " · Todos liberados p/ os 100 primeiros" : ""}
+            </span>
+            <button type="button" onClick={onCreateSupreme} className={btnPrimary}>
+              👑 Criar Grupo Supremo (Todos os Powers Ativos)
+            </button>
+          </div>
         </div>
 
         {/* ===== Buy all powers ===== */}
-        <section className="bg-[var(--surface)] border border-amber-500/30 rounded-xl p-5" aria-label="Comprar todos os powers de uma vez">
+        <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5" aria-label="Comprar todos os powers de uma vez">
           {powers.length === 0 ? (
             <p className="text-sm text-[var(--dim)]">Carregando o catálogo para calcular o pacote completo…</p>
           ) : missingPowers.length === 0 ? (
@@ -12135,7 +12164,7 @@ function PowersStore({
               <div key={c.id} className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="font-bold text-sm"><span className="power-icon-anim" style={{ animationDelay: `${idx * 0.3}s` }}>{c.icon}</span> {c.name}</h3>
-                  <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold ${c.unlocked ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-white/5 text-[var(--dim)] border-[var(--border)]"}`}>
+                  <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold ${c.unlocked ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/30" : "bg-white/5 text-[var(--dim)] border-[var(--border)]"}`}>
                     {c.unlocked ? "✓ DESBLOQUEADA" : `${c.ownedCount}/${c.total} powers`}
                   </span>
                 </div>
@@ -12435,7 +12464,7 @@ function PowersStore({
                         <p className="text-[11px] mt-1.5">
                           <span className="text-[var(--muted)]">Exige: </span>
                           {m.requires.map((r) => (
-                            <span key={r} className={`px-1.5 py-0.5 rounded border text-[10px] mr-1 ${ownedSet.has(r) ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-rose-500/10 text-rose-300 border-rose-500/30"}`}>
+                            <span key={r} className={`px-1.5 py-0.5 rounded border text-[10px] mr-1 ${ownedSet.has(r) ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/30" : "bg-white/5 text-[var(--dim)] border-[var(--border)]"}`}>
                               {nameOf(r)} {ownedSet.has(r) ? "✓" : "✗"}
                             </span>
                           ))}
@@ -12446,7 +12475,7 @@ function PowersStore({
                       <button
                         type="button"
                         onClick={() => onEquip(m.id)}
-                        className={`w-full py-2 rounded-xl text-xs font-bold ${equipped ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : btnGhost}`}
+                        className={`w-full py-2 rounded-xl text-xs font-bold ${equipped ? "bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/30" : btnGhost}`}
                       >
                         {equipped ? "✓ Power Equipado" : "Equipar Power"}
                       </button>
@@ -12536,7 +12565,7 @@ function CreateGroupForm({
             <span className="block text-[11px] text-[var(--dim)]">Convite exclusivo, salas ilimitadas de texto + voz e controle de Tags.</span>
           </span>
         </label>
-        <label className={`flex items-start gap-2.5 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 ${COINS_PAUSED ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}>
+        <label className={`flex items-start gap-2.5 p-3 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent)]/[0.06] ${COINS_PAUSED ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}>
           <input type="radio" name="groupTier" checked={tier === "supreme"} disabled={COINS_PAUSED} onChange={() => setTier("supreme")} className="mt-0.5" />
           <span>
             <span className="block text-xs font-bold text-amber-300">👑 Grupo Supremo — Todos os Powers Ativos (2.500 Coins)</span>
@@ -12801,7 +12830,7 @@ function TagManager({
                     checked={m.canEditTags}
                     onChange={(e) => onSetTagPermission(m.id, e.target.checked)}
                     aria-label={`Permitir que ${m.name} edite tags`}
-                    className="w-4 h-4 shrink-0 accent-emerald-500"
+                    className="w-4 h-4 shrink-0 accent-[#76B900]"
                   />
                 </label>
               ))}
@@ -13103,7 +13132,7 @@ function MemberProfileCard({
           {memberBannerId ? (
             <ProfileBanner bannerId={memberBannerId} className="absolute inset-0 w-full h-full object-cover" />
           ) : (
-            <div className="absolute inset-0" style={{ backgroundImage: "linear-gradient(120deg, #312e81, #831843, #78350f)" }} aria-hidden="true" />
+            <div className="absolute inset-0" style={{ backgroundImage: "linear-gradient(90deg,#2E3D12,#76B900)" }} aria-hidden="true" />
           )}
           <button type="button" onClick={onClose} aria-label="Fechar perfil" className="absolute top-2 right-2 w-8 h-8 rounded-full bg-black/60 text-white text-sm flex items-center justify-center hover:bg-black/80">
             ✕
@@ -13120,23 +13149,23 @@ function MemberProfileCard({
             {/* Bolinha de status: verde quando há atividade (jogando);
                 o servidor ainda não manda online/offline por membro. */}
             <span
-              className={`absolute bottom-0 right-0 w-4 h-4 rounded-full border-[3px] border-[var(--surface-2)] ${member.presence ? "bg-emerald-400" : "bg-zinc-500"}`}
+              className={`absolute bottom-0 right-0 w-4 h-4 rounded-full border-[3px] border-[var(--surface-2)] ${member.presence ? "bg-[var(--accent)]" : "bg-zinc-500"}`}
               title={member.presence ? `Jogando ${member.presence.name}` : "Offline"}
             />
           </div>
           <div className="flex items-center gap-1.5 pb-1 flex-wrap justify-end">
             {isTurbo && (
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40" title="FinFo Turbo">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/30" title="FinFo Turbo">
                 ⚡ TURBO
               </span>
             )}
             {group.isSupreme && (
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30" title="Grupo Supremo">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#76B900] text-[#0F1600] border border-[#76B900]" title="Grupo Supremo">
                 👑 SUPREMO
               </span>
             )}
             {isSelf && (
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30" title="Seus Coins">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#76B900] text-[#0F1600] border border-[#76B900]" title="Seus Coins">
                 🪙 {coins.toLocaleString("pt-BR")}
               </span>
             )}
@@ -13165,7 +13194,7 @@ function MemberProfileCard({
               <StyledStatus raw={statusText} />
             </p>
           ) : member.presence ? (
-            <p className="text-xs text-emerald-300/90 truncate mt-0.5">
+            <p className="text-xs text-[#BFE97A]/90 truncate mt-0.5">
               🎮 Jogando {member.presence.name}
               {member.presence.details ? ` — ${member.presence.details}` : ""}
             </p>
@@ -13199,8 +13228,8 @@ function MemberProfileCard({
             grant (users.powers_free) — todos os powers liberados, de
             graça. Sem o grant, nada extra aparece no card. */}
         {member.powersFree && (
-          <p className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs">
-            <strong className="text-emerald-300">🎉 Liberado — primeiros 100:</strong>{" "}
+          <p className="px-3 py-2 rounded-xl bg-[var(--accent)]/10 border border-[var(--accent)]/30 text-xs">
+            <strong className="text-[#BFE97A]">🎉 Liberado — primeiros 100:</strong>{" "}
             <span className="text-[var(--dim)]">todos os {catalog.length} powers liberados, de graça.</span>
           </p>
         )}
@@ -13284,7 +13313,7 @@ function MemberProfileCard({
                 {addFriendPending ? "Enviando…" : "➕ Adicionar amigo"}
               </button>
             ) : friendState === "friends" ? (
-              <p className="text-xs text-center text-emerald-300 font-semibold py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30">✓ Vocês já são amigos</p>
+              <p className="text-xs text-center text-[#BFE97A] font-semibold py-2 rounded-lg bg-[var(--accent)]/10 border border-[var(--accent)]/30">✓ Vocês já são amigos</p>
             ) : friendState === "outgoing" ? (
               <p className="text-xs text-center text-[var(--dim)] py-2 rounded-lg bg-white/5 border border-[var(--border)]">✓ Pedido de amizade enviado — aguardando resposta</p>
             ) : (
@@ -13380,7 +13409,7 @@ function TradeForm({
             placeholder="Ex.: Power Prisma"
             className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
           />
-          <div className="text-[11px] text-emerald-400">✓ Verificado pelo sistema</div>
+          <div className="text-[11px] text-[var(--accent)]">✓ Verificado pelo sistema</div>
         </div>
       </div>
       {trades.length > 0 && (
@@ -13480,7 +13509,7 @@ function LgpdConsentFields({
           type="checkbox"
           checked={acceptedPrivacy}
           onChange={(e) => onAcceptedPrivacy(e.target.checked)}
-          className="mt-0.5 accent-violet-500"
+          className="mt-0.5 accent-[#76B900]"
         />
         <span>
           Li e aceito a{" "}
@@ -13494,7 +13523,7 @@ function LgpdConsentFields({
           type="checkbox"
           checked={acceptedTerms}
           onChange={(e) => onAcceptedTerms(e.target.checked)}
-          className="mt-0.5 accent-violet-500"
+          className="mt-0.5 accent-[#76B900]"
         />
         <span>
           Li e aceito os{" "}
@@ -13726,7 +13755,7 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
             </div>
           ) : null}
           {notice ? (
-            <div role="status" className="flex items-start gap-2 rounded-xl border border-sky-500/50 bg-sky-500/10 px-3 py-2 text-sm text-sky-200">
+            <div role="status" className="flex items-start gap-2 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-2 text-sm text-[#BFE97A]">
               <span className="flex-1">{notice}</span>
             </div>
           ) : null}
@@ -13806,7 +13835,7 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
                   role="tab"
                   aria-selected={tab === "login"}
                   onClick={() => setTab("login")}
-                  className={`px-4 py-1.5 rounded-lg text-sm transition ${tab === "login" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+                  className={`px-4 py-1.5 rounded-lg text-sm transition ${tab === "login" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
                 >
                   Entrar
                 </button>
@@ -13815,7 +13844,7 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
                   role="tab"
                   aria-selected={tab === "register"}
                   onClick={() => setTab("register")}
-                  className={`px-4 py-1.5 rounded-lg text-sm transition ${tab === "register" ? "bg-white text-zinc-950 font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
+                  className={`px-4 py-1.5 rounded-lg text-sm transition ${tab === "register" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:text-white font-medium"}`}
                 >
                   Criar conta
                 </button>
@@ -13967,7 +13996,7 @@ function CaptureSourceModal({
       title={s.name}
       className={`text-left rounded-xl overflow-hidden border transition ${
         selectedId === s.id
-          ? "border-sky-500 ring-2 ring-sky-500/40"
+          ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/40"
           : "border-[var(--border)] hover:border-white/30"
       } bg-black/40`}
     >
@@ -14003,7 +14032,7 @@ function CaptureSourceModal({
               type="button"
               onClick={() => pickMode("screen")}
               aria-pressed={shareMode === "screen"}
-              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "screen" ? "border-sky-500 bg-sky-500/15 ring-1 ring-sky-500/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "screen" ? "border-[var(--accent)] bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
             >
               <span className="block text-sm font-bold">🖥️ Tela inteira</span>
               <span className="block text-[11px] text-[var(--dim)] mt-0.5">Tudo o que está no seu monitor</span>
@@ -14012,7 +14041,7 @@ function CaptureSourceModal({
               type="button"
               onClick={() => pickMode("game")}
               aria-pressed={shareMode === "game"}
-              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "game" ? "border-sky-500 bg-sky-500/15 ring-1 ring-sky-500/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "game" ? "border-[var(--accent)] bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
             >
               <span className="block text-sm font-bold">🎮 Somente o jogo</span>
               <span className="block text-[11px] text-[var(--dim)] mt-0.5">Só a janela do game — o resto fica escondido</span>
@@ -14047,7 +14076,7 @@ function CaptureSourceModal({
               checked={includeAudio}
               disabled={!selectedIsScreen}
               onChange={(e) => setIncludeAudio(e.target.checked)}
-              className="accent-sky-500"
+              className="accent-[#76B900]"
             />
             🔊 Incluir o áudio do sistema
             {!selectedIsScreen && <span className="text-[var(--dim)]">(só para tela inteira)</span>}
@@ -14060,7 +14089,7 @@ function CaptureSourceModal({
               type="button"
               onClick={confirm}
               disabled={!selectedId}
-              className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-white text-xs font-bold"
+              className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 disabled:opacity-40 text-[var(--accent-ink)] text-xs font-bold"
             >
               {picker.mode === "switch" ? "Trocar fonte" : "Transmitir"}
             </button>
@@ -14199,10 +14228,10 @@ function SystemSettings({
     ? voice.selectedMicId
     : (voice.micDevices[0]?.deviceId ?? "");
   const outValue = voice.outputDevices.some((d) => d.deviceId === voice.selectedOutputId) ? voice.selectedOutputId : "";
+  // Clean (correção 1.0.9): só o tema escuro existe — Grafite (azul) e
+  // Nebula (roxo) contrariavam a proposta ("verde como único destaque").
   const themes: { id: "dark" | "graphite" | "nebula"; label: string; desc: string }[] = [
     { id: "dark", label: "🌑 Dark (Padrão)", desc: "O tema escuro clássico do FinFo." },
-    { id: "graphite", label: "🪨 Grafite", desc: "Cinza grafite, mais neutro e discreto." },
-    { id: "nebula", label: "🌌 Nebula Colorido", desc: "Cores vibrantes com brilho neon." },
   ];
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="Configurações do sistema">
@@ -14252,7 +14281,7 @@ function SystemSettings({
                     disabled={autoStart === null || autoStartSaving}
                     onClick={() => onToggleAutoStart(autoStart !== true)}
                     className={`shrink-0 w-11 h-6 rounded-full relative transition disabled:opacity-40 ${
-                      autoStart === true ? "bg-emerald-500" : "bg-white/15"
+                      autoStart === true ? "bg-[var(--accent)]" : "bg-white/15"
                     }`}
                   >
                     <span
@@ -14302,7 +14331,7 @@ function SystemSettings({
                 <h4 className="font-bold text-base">🎙️ Voz e Vídeo</h4>
                 <p className="text-xs text-[var(--dim)] mt-0.5">Microfone, fone de ouvido e sons da chamada. As escolhas ficam salvas neste navegador.</p>
                 {voice.isDesktop && (
-                  <p className="mt-2 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-300 font-semibold">
+                  <p className="mt-2 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--accent)]/10 border border-[var(--accent)]/30 text-[11px] text-[#BFE97A] font-semibold">
                     🖥️ Áudio nativo (Electron) — microfone e fone usam o caminho nativo do app de desktop.
                   </p>
                 )}
@@ -14384,14 +14413,14 @@ function SystemSettings({
                   onClick={voice.toggleNoiseReduction}
                   aria-pressed={voice.noiseReduction}
                   className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
-                    voice.noiseReduction ? "bg-emerald-500/10 border-emerald-500/30" : "bg-black/30 border-[var(--border)]"
+                    voice.noiseReduction ? "bg-[var(--accent)]/10 border-[var(--accent)]/30" : "bg-black/30 border-[var(--border)]"
                   }`}
                 >
                   <span>
                     <span className="block text-sm font-semibold">🎧 Redução de ruído</span>
                     <span className="block text-[11px] text-[var(--dim)] mt-0.5">Corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica.</span>
                   </span>
-                  <span className={`text-xs font-bold shrink-0 ${voice.noiseReduction ? "text-emerald-300" : "text-[var(--dim)]"}`}>
+                  <span className={`text-xs font-bold shrink-0 ${voice.noiseReduction ? "text-[#BFE97A]" : "text-[var(--dim)]"}`}>
                     {voice.noiseReduction ? "Ligada" : "Desligada"}
                   </span>
                 </button>
@@ -14404,14 +14433,14 @@ function SystemSettings({
                   onClick={voice.toggleVoiceSounds}
                   aria-pressed={voice.voiceSounds}
                   className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
-                    voice.voiceSounds ? "bg-violet-500/10 border-violet-500/30" : "bg-black/30 border-[var(--border)]"
+                    voice.voiceSounds ? "bg-[var(--accent)]/10 border-[var(--accent)]/30" : "bg-black/30 border-[var(--border)]"
                   }`}
                 >
                   <span>
                     <span className="block text-sm font-semibold">🔔 Sons de entrada/saída da voz</span>
                     <span className="block text-[11px] text-[var(--dim)] mt-0.5">Toca um som quando alguém entra ou sai da voz. Não toca quando você está ensurdecido.</span>
                   </span>
-                  <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-violet-300" : "text-[var(--dim)]"}`}>
+                  <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-[#BFE97A]" : "text-[var(--dim)]"}`}>
                     {voice.voiceSounds ? "Ligados" : "Desligados"}
                   </span>
                 </button>
@@ -14502,7 +14531,7 @@ function SystemSettings({
                       <span className="block text-sm font-semibold">{t.label}</span>
                       <span className="block text-[11px] text-[var(--dim)] mt-0.5">{t.desc}</span>
                     </span>
-                    {theme === t.id && <span className="text-emerald-400 font-bold shrink-0">✓ Ativo</span>}
+                    {theme === t.id && <span className="text-[var(--accent)] font-bold shrink-0">✓ Ativo</span>}
                   </button>
                 ))}
               </div>
@@ -14558,7 +14587,7 @@ function SystemSettings({
                     {updateStatus === "downloading" && (
                       <div>
                         <div className="h-2 rounded-full bg-white/10 overflow-hidden">
-                          <div className="h-full bg-emerald-400 transition-all" style={{ width: `${Math.min(100, Math.max(0, updateProgress))}%` }} />
+                          <div className="h-full bg-[var(--accent)] transition-all" style={{ width: `${Math.min(100, Math.max(0, updateProgress))}%` }} />
                         </div>
                         <p className="text-[11px] text-[var(--dim)] mt-1">{updateProgress}% baixado — não feche o app até terminar.</p>
                       </div>
@@ -14580,7 +14609,7 @@ function SystemSettings({
                       <button
                         type="button"
                         onClick={onDownloadUpdate}
-                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200"
+                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 border border-[var(--accent)]/40 text-[#BFE97A]"
                       >
                         ⬇️ Baixar atualização (v{updateVersion})
                       </button>
@@ -14589,7 +14618,7 @@ function SystemSettings({
                       <button
                         type="button"
                         onClick={onQuitAndInstall}
-                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200"
+                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 border border-[var(--accent)]/40 text-[#BFE97A]"
                       >
                         ↻ Reiniciar e instalar{updateVersion ? ` (v${updateVersion})` : ""}
                       </button>
