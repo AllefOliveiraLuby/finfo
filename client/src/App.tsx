@@ -114,6 +114,18 @@ function readStoredPendingInvite(): string | null {
   }
 }
 
+// Convite personalizado (1.0.16 — Pacote 10, P1-14): um grupo casa com
+// o código pendente pelo convite primário OU pelo vanity ("FNF-nego" ou
+// "nego" — o servidor resolve os dois, aqui só o atalho da tela).
+function groupMatchesInviteCode(g: { inviteCode: string; vanityCode?: string | null }, code: string): boolean {
+  const normalized = code.trim().toUpperCase();
+  if (!normalized) return false;
+  if (g.inviteCode.toUpperCase() === normalized) return true;
+  const vanity = (g.vanityCode ?? "").trim();
+  if (!vanity) return false;
+  return `FNF-${vanity}`.toUpperCase() === normalized || vanity.toUpperCase() === normalized;
+}
+
 // ---------------------------------------------------------------------------
 // Reference data (mirrors the server catalog in server/src/actions.ts)
 // ---------------------------------------------------------------------------
@@ -626,6 +638,38 @@ function MicOffIcon({ className }: { className?: string }) {
   );
 }
 
+// Alto-falante do canal de voz (1.0.16 — Pacote 5, layout Discord):
+// verde quando há chamada ativa na sala, cinza quando vazia.
+function SpeakerIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
+      <path d="M3 9v6h4l5 5V4L7 9H3z" />
+      <path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />
+    </svg>
+  );
+}
+
+// Cronômetro verde ao vivo da chamada (1.0.16 — Pacote 5): conta a
+// partir do início REAL da sessão de voz (startedAt do servidor). Sem
+// startedAt não renderiza nada — nunca inventa tempo.
+function VoiceCallTimer({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  const s = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const label = h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  return (
+    <span className="text-[11px] font-semibold text-[#3BA55D] tabular-nums shrink-0" title="Tempo da chamada">
+      {label}
+    </span>
+  );
+}
+
 function PawnBadge({ pawn, nickCode, pawnFx, avatarUrl, userId, big, round }: { pawn: string; nickCode?: string | null; pawnFx?: string | null; avatarUrl?: string | null; userId?: string | null; big?: boolean; round?: boolean }) {
   const zoom = useContext(ZoomContext);
   const st = parseNickCode(nickCode);
@@ -1061,11 +1105,12 @@ function renderPlainChat(text: string, memberNames: string[] | undefined, selfBa
 
 const REACTION_EMOJIS = ["❤️", "😂", "🔥", "👍", "😮", "😢"] as const;
 
-// Pré-visualizar link: busca título/imagem no servidor (com cache por URL);
-// quando não dá para ler a página, o cartão mostra só domínio + URL.
-const linkPreviewCache = new Map<string, { domain: string; title: string | null; image: string | null } | null>();
+// Pré-visualizar link: busca título/descrição/imagem no servidor (com
+// cache por URL); quando não dá para ler a página, o cartão mostra só
+// domínio + URL.
+const linkPreviewCache = new Map<string, { domain: string; title: string | null; description: string | null; image: string | null } | null>();
 function LinkPreviewCard({ url }: { url: string | null }) {
-  const [preview, setPreview] = useState<{ domain: string; title: string | null; image: string | null } | null>(() => linkPreviewCache.get(url ?? "") ?? null);
+  const [preview, setPreview] = useState<{ domain: string; title: string | null; description: string | null; image: string | null } | null>(() => linkPreviewCache.get(url ?? "") ?? null);
   useEffect(() => {
     if (!url) return;
     if (linkPreviewCache.has(url)) {
@@ -1098,6 +1143,7 @@ function LinkPreviewCard({ url }: { url: string | null }) {
       {preview?.image && <img src={preview.image} alt="" className="w-24 object-cover shrink-0" />}
       <span className="min-w-0 py-2 pr-2.5">
         <span className="block text-xs font-semibold text-zinc-200 truncate">{preview?.title ?? domain}</span>
+        {preview?.description && <span className="block text-[11px] text-zinc-400 leading-snug line-clamp-2">{preview.description}</span>}
         <span className="block text-[11px] text-[var(--muted)] truncate">{preview?.title ? domain : url}</span>
       </span>
     </a>
@@ -1248,6 +1294,9 @@ type VoiceApi = {
   peerId: string;
   voiceRoomId: string | null;
   participants: Participant[];
+  // Início da sessão de voz da sala atual (1.0.16 — Pacote 5): epoch ms
+  // do primeiro join; null sem chamada ou sem registro real no servidor.
+  voiceStartedAt: number | null;
   muted: boolean;
   deafened: boolean;
   sharing: boolean;
@@ -1297,7 +1346,14 @@ type VoiceApi = {
   switchShareSource: () => Promise<void>;
   joining: boolean;
   clearMicError: () => void;
-  join: (roomId: string) => Promise<void>;
+  // Entrar na voz; com opts.audience, entra como PLATEIA de palco
+  // (1.0.16 — Pacote 9, P1-3): sem microfone — não adquire o mic e os
+  // peers não recebem faixa de áudio, só recebem. `audience` diz se a
+  // chamada atual é como plateia; `setStageRoom` desliga os sons de
+  // entrada/saída na sala (no palco não há sons, art. 71).
+  audience: boolean;
+  setStageRoom: (isStage: boolean) => void;
+  join: (roomId: string, opts?: { audience?: boolean }) => Promise<void>;
   leave: () => Promise<void>;
   // Assistir à tela sem entrar na voz (modo espectador, estilo Discord):
   // entra só no stream da tela — LiveKit subscribe-only ou P2P só-vídeo.
@@ -1450,7 +1506,7 @@ function useVoice(
   // Sinais "move"/"disconnect"/"call-end" (menus 1.0.6): o handleSignal é
   // definido antes de join/leave, então fala com eles por refs — os
   // efeitos de sincronização ficam logo depois de join/leave.
-  const joinRef = useRef<((roomId: string) => Promise<void>) | null>(null);
+  const joinRef = useRef<((roomId: string, opts?: { audience?: boolean }) => Promise<void>) | null>(null);
   const leaveRef = useRef<(() => Promise<void>) | null>(null);
   const onCallEndRef = useRef(onCallEnd);
   useEffect(() => {
@@ -1458,6 +1514,15 @@ function useVoice(
   }, [onCallEnd]);
   const [voiceRoomId, setVoiceRoomId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<Participant[]>([]);
+  // Plateia de palco (1.0.16 — Pacote 9, P1-3): true quando entrei na
+  // voz de um palco como plateia (sem microfone — só recebo áudio).
+  const [audience, setAudience] = useState(false);
+  // Sala de palco atual (ref, lida pelo playVoiceCue): no palco não
+  // há sons de entrada/saída (art. 71) — o App atualiza via setStageRoom.
+  const isStageRoomRef = useRef(false);
+  // Início da sessão de voz da sala atual (1.0.16 — Pacote 5): vem do
+  // voiceJoin/voiceHeartbeat; null sem chamada ou sem registro real.
+  const [voiceStartedAt, setVoiceStartedAt] = useState<number | null>(null);
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   // Redução de ruído do microfone (noiseSuppression do navegador): ligada
@@ -2140,6 +2205,9 @@ function useVoice(
   const playVoiceCue = useCallback(
     (kind: "join" | "leave", peerIdArg?: string) => {
       if (!voiceSoundsRef.current || deafenedRef.current) return;
+      // Palco (1.0.16 — Pacote 9, P1-3): sem sons de entrada/saída no
+      // palco (art. 71) — a plateia entrando e saindo não toca nada.
+      if (isStageRoomRef.current) return;
       // Menu de usuário (1.0.6): efeitos sonoros silenciados para esta
       // pessoa não tocam (peerId -> userId pela presença da sala).
       if (peerIdArg) {
@@ -2820,7 +2888,21 @@ function useVoice(
         try {
           const to = (JSON.parse(payload) as { toRoomId?: string | null }).toRoomId ?? null;
           if (to === null) void leaveRef.current?.();
-          else if (to !== roomRef.current) void joinRef.current?.(to);
+          else if (to !== roomRef.current) {
+            // Mover para um palco: quem não é orador entra como
+            // plateia (sem microfone) — o estado do palco diz quem
+            // fala; sala comum entra com microfone, como antes.
+            void (async () => {
+              let audience = false;
+              try {
+                const st = await api.getStageState({ roomId: to, token: tokenRef.current ?? "" });
+                audience = !st.amSpeaker;
+              } catch {
+                /* sala comum ou sem acesso ao palco: entra normal */
+              }
+              void joinRef.current?.(to, audience ? { audience: true } : undefined);
+            })();
+          }
         } catch {
           /* payload inválido; presença mantém a chamada consistente */
         }
@@ -3096,9 +3178,13 @@ function useVoice(
       const roomId = roomRef.current;
       roomRef.current = null;
       setVoiceRoomId(null);
+      // Plateia de palco (1.0.16 — Pacote 9, P1-3): sair da voz limpa
+      // o modo plateia (o próximo join decide de novo).
+      setAudience(false);
       prevParticipantsRef.current = null;
       participantsRef.current = [];
       setParticipants([]);
+      setVoiceStartedAt(null);
       setSpeaking(new Set());
       if (keepScreen) {
         // Para a NOSSA tela (se estávamos transmitindo), mas mantém a
@@ -3365,7 +3451,7 @@ function useVoice(
   }, [notify, refreshMicDevices]);
 
   const join = useCallback(
-    async (roomId: string) => {
+    async (roomId: string, opts?: { audience?: boolean }) => {
       if (roomRef.current === roomId || joinInFlightRef.current) return;
       joinInFlightRef.current = true;
       setMicError(null);
@@ -3375,6 +3461,27 @@ function useVoice(
       // outra sala, o espectador acaba antes de entrar na voz.
       const watchingSameRoom = spectatingRef.current && spectateRoomRef.current === roomId;
       if (spectatingRef.current && !watchingSameRoom) stopWatching();
+      // Plateia de palco (1.0.16 — Pacote 9, P1-3): entra SEM microfone
+      // — não adquire o mic (e para o stream antigo, se estava numa
+      // sala comum antes); sem stream local, o attachMedia não anexa
+      // faixa de áudio aos peers — a plateia só recebe áudio. O gesto
+      // do clique ainda desbloqueia o áudio de saída (ensureAudioCtx).
+      // O ICE (STUN + TURN) é buscado nos dois caminhos — o join
+      // aguarda antes do syncPeers, quando os peers são criados.
+      const icePromise = ensureIceServers();
+      const asAudience = opts?.audience === true;
+      setAudience(asAudience);
+      // O stream do microfone vive fora do if/else — o catch do join
+      // para o stream quando a entrada falha (só existe no caminho
+      // com microfone; plateia fica null).
+      let stream: MediaStream | null = null;
+      if (asAudience) {
+        if (localStreamRef.current) {
+          localStreamRef.current.getTracks().forEach((t) => t.stop());
+          localStreamRef.current = null;
+        }
+        ensureAudioCtx();
+      } else {
       // 1) Microphone FIRST, straight from the click: the old flow awaited a
       // server round-trip (voiceLeave) before getUserMedia when switching
       // rooms, which can outlast the click's user activation and make the
@@ -3382,8 +3489,7 @@ function useVoice(
       // os servidores ICE (STUN + TURN) — sem aguardar aqui, para não
       // atrasar o gesto; o join aguarda antes do syncPeers, quando os
       // peers são criados.
-      const icePromise = ensureIceServers();
-      let stream = localStreamRef.current;
+      stream = localStreamRef.current;
       const micLive = stream?.getAudioTracks().some((t) => t.readyState === "live") ?? false;
       if (!stream || !micLive) {
         if (stream) {
@@ -3404,6 +3510,7 @@ function useVoice(
         // saída de quem chega depois não tocariam (o contexto nasceria
         // suspenso e o `new Audio()` do timer era recusado em silêncio).
         ensureAudioCtx();
+      }
       }
       // 2) Only then leave the previous room — keeping the mic stream alive.
       // 1.0.14: sem await — o teardown já limpou o estado local na parte
@@ -3437,6 +3544,7 @@ function useVoice(
           /* o poll normal do heartbeat cobre */
         }
         handleParticipantChange(res.participants);
+        setVoiceStartedAt(res.startedAt ?? null);
         // 1.0.14: os peers são criados com os ICE servers (STUN + TURN)
         // — aguarda a busca antes do syncPeers.
         await icePromise;
@@ -3455,8 +3563,8 @@ function useVoice(
       } catch {
         roomRef.current = null;
         setVoiceRoomId(null);
-        stream.getTracks().forEach((t) => t.stop());
-        if (localStreamRef.current === stream) localStreamRef.current = null;
+        stream?.getTracks().forEach((t) => t.stop());
+        if (stream && localStreamRef.current === stream) localStreamRef.current = null;
         notify("Não foi possível entrar na voz agora. Verifique sua conexão e tente de novo.");
       }
       joinInFlightRef.current = false;
@@ -3544,6 +3652,7 @@ function useVoice(
             return;
           }
           handleParticipantChange(res.participants);
+          setVoiceStartedAt(res.startedAt ?? null);
           syncPeers(res.participants);
           maybeJoinLkWatch(res.participants);
           // Watchdog de negociação travada (1.0.7, Bug 2): peer na sala
@@ -4156,6 +4265,7 @@ function useVoice(
     peerId,
     voiceRoomId,
     participants,
+    voiceStartedAt,
     muted,
     deafened,
     sharing,
@@ -4186,6 +4296,13 @@ function useVoice(
     clearMicError: () => {
       setMicError(null);
       setMicDetail(null);
+    },
+    // Plateia de palco (1.0.16 — Pacote 9, P1-3): se a chamada atual é
+    // como plateia (sem microfone) e o interruptor de "sala de palco"
+    // (sons de entrada/saída desligados no palco).
+    audience,
+    setStageRoom: (isStage: boolean) => {
+      isStageRoomRef.current = isStage;
     },
     join,
     leave,
@@ -4262,6 +4379,7 @@ function FriendsCenter({
   confirmingRemoveFriend,
   onConfirmRemove,
   onOpenPv,
+  onNewGroupDm,
 }: {
   friends: Friend[];
   incoming: FriendRequestIn[];
@@ -4278,20 +4396,33 @@ function FriendsCenter({
   confirmingRemoveFriend: string | null;
   onConfirmRemove: (friendUserId: string | null) => void;
   onOpenPv: (f: Friend) => void;
+  onNewGroupDm: () => void;
 }) {
-  const list = friendsTab === "online" ? friends.filter((f) => f.online) : friends;
+  const [centerSearch, setCenterSearch] = useState("");
+  const [moreFor, setMoreFor] = useState<string | null>(null);
+  const onlineCount = friends.filter((f) => f.online).length;
+  const list = (friendsTab === "online" ? friends.filter((f) => f.online) : friends).filter(
+    (f) => !centerSearch.trim() || f.displayName.toLowerCase().includes(centerSearch.trim().toLowerCase()) || f.username.toLowerCase().includes(centerSearch.trim().toLowerCase()),
+  );
   return (
-    <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0" aria-label="Amigos">
+    <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 flex-1 min-w-0" aria-label="Amigos">
       <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0">
-        <h2 className="font-bold text-base">👥 Amigos</h2>
-        <p className="text-xs text-[var(--dim)]">Adicione amigos pelo nome de usuário e converse no privado com um clique.</p>
+        <div className="flex items-center gap-2 flex-wrap">
+          <h2 className="font-bold text-base flex-1">👥 Amigos</h2>
+          <button type="button" onClick={() => onTab("add")} className={btnPrimary}>
+            Adicionar amigo
+          </button>
+          <button type="button" onClick={onNewGroupDm} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-semibold">
+            Novo grupo privado
+          </button>
+        </div>
+        <p className="text-xs text-[var(--dim)] mt-1">Adicione amigos pelo nome de usuário e converse no privado com um clique.</p>
         <div className="flex gap-1.5 mt-2.5 flex-wrap" role="tablist" aria-label="Listas de amigos">
           {(
             [
+              ["online", "Disponível"],
               ["all", "Todos"],
-              ["online", "Online"],
-              ["pending", `Pendentes${incoming.length > 0 ? ` (${incoming.length})` : ""}`],
-              ["add", "Adicionar amigo"],
+              ["pending", `Pendente${incoming.length > 0 ? ` (${incoming.length})` : ""}`],
             ] as const
           ).map(([tab, label]) => (
             <button
@@ -4308,6 +4439,19 @@ function FriendsCenter({
             </button>
           ))}
         </div>
+        <input
+          value={centerSearch}
+          onChange={(e) => setCenterSearch(e.target.value)}
+          type="text"
+          placeholder="Buscar"
+          aria-label="Buscar amigos"
+          className={`${inputCls} mt-2.5`}
+        />
+        {(friendsTab === "all" || friendsTab === "online") && (
+          <p className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mt-3">
+            {friendsTab === "online" ? `Online — ${onlineCount}` : `Todos — ${friends.length}`}
+          </p>
+        )}
       </div>
       <div className="flex-1 overflow-y-auto custom-scroll p-4 space-y-2 min-h-0">
         {friendsTab === "add" && (
@@ -4412,22 +4556,41 @@ function FriendsCenter({
                     </p>
                   </div>
                   <button type="button" onClick={() => onOpenPv(f)} className={`${btnPrimary} text-xs px-3 py-1.5`}>
-                    💬 Conversar
+                    💬 Mensagem
                   </button>
-                  {confirmingRemoveFriend === f.userId ? (
-                    <span className="flex items-center gap-1">
-                      <button type="button" onClick={() => onRemove(f.userId)} className="px-2.5 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
-                        Remover?
-                      </button>
-                      <button type="button" onClick={() => onConfirmRemove(null)} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
-                        Não
-                      </button>
-                    </span>
-                  ) : (
-                    <button type="button" onClick={() => onConfirmRemove(f.userId)} title="Remover amigo" aria-label={`Remover ${f.displayName} dos amigos`} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
-                      ✕
+                  <span className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setMoreFor(moreFor === f.userId ? null : f.userId)}
+                      title="Mais opções"
+                      aria-label={`Mais opções de ${f.displayName}`}
+                      aria-expanded={moreFor === f.userId}
+                      className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                    >
+                      ⋮
                     </button>
-                  )}
+                    {moreFor === f.userId && (
+                      <>
+                        <button type="button" aria-label="Fechar mais opções" className="fixed inset-0 z-40 cursor-default" onClick={() => setMoreFor(null)} />
+                        <div className="absolute right-0 top-full mt-1 z-50 w-44 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5">
+                          {confirmingRemoveFriend === f.userId ? (
+                            <span className="flex items-center gap-1 px-1 py-1">
+                              <button type="button" onClick={() => { onRemove(f.userId); setMoreFor(null); }} className="px-2.5 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
+                                Remover?
+                              </button>
+                              <button type="button" onClick={() => onConfirmRemove(null)} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
+                                Não
+                              </button>
+                            </span>
+                          ) : (
+                            <button type="button" onClick={() => onConfirmRemove(f.userId)} className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-rose-300 hover:bg-rose-500/15">
+                              Remover amigo
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </span>
                 </div>
               ))
             )}
@@ -5148,6 +5311,37 @@ export function App() {
     retry: false,
   });
 
+  // Formulário de solicitação de entrada (1.0.16 — Pacote 9, P1-11):
+  // diz o modo de entrada do grupo e as perguntas, quando o grupo
+  // exige solicitação. A tela do convite mostra o formulário no lugar
+  // do botão de entrar.
+  const joinFormQuery = useQuery({
+    queryKey: ["join-form", pendingInvite],
+    queryFn: () => api.getJoinForm({ code: pendingInvite ?? "" }),
+    enabled: Boolean(pendingInvite),
+    retry: false,
+  });
+  // Solicitação enviada (groupId): o formulário vira a confirmação.
+  const [joinRequestSent, setJoinRequestSent] = useState<string | null>(null);
+  const requestToJoinMut = useMutation({
+    mutationFn: (args: { groupId: string; answers: string[] }) => api.requestToJoin({ ...args, token: sessionToken ?? "" }),
+    onSuccess: (_res, args) => {
+      setJoinRequestSent(args.groupId);
+      // Correção (1.0.16 — Pacote 10): o convite pendente é limpo do
+      // localStorage assim que a solicitação é enviada — sem isso, ao
+      // trocar de conta o próximo login caía na tela do convite em vez
+      // do app. A tela de confirmação continua (joinRequestSent); só
+      // a chave some, então um reload já abre o app normal.
+      try {
+        localStorage.removeItem(PENDING_INVITE_KEY);
+      } catch {
+        /* storage unavailable */
+      }
+      notify("Solicitação enviada — aguarde a aprovação.");
+    },
+    onError: onErr,
+  });
+
   const handleAuthed = useCallback(
     (token: string) => {
       try {
@@ -5257,6 +5451,19 @@ export function App() {
     setView("sanctuary");
   }, []);
   const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags">(null);
+  // Configurações do canal (1.0.16 — Pacote 6): modal "Configurações do
+  // canal" com as abas Visão geral / Permissões / Convites / Integrações
+  // / Excluir canal. Aberto pelo "Editar sala" do menu da sala.
+  const [channelSettings, setChannelSettings] = useState<{ group: Group; room: Group["rooms"][number] } | null>(null);
+  // Troca rápida — Ctrl+K (1.0.16 — Pacote 6, P0-12).
+  const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  // Ver servidor como um cargo (1.0.16 — Pacote 6, P0-11): só
+  // visualização — a lista de canais é recalculada como se o usuário
+  // só tivesse os cargos escolhidos; nada muda no servidor.
+  const [preview, setPreview] = useState<null | { groupId: string; roleIds: string[]; roleNames: string[]; visibleRoomIds: Set<string> }>(null);
+  // Canal anterior (para o Enter com a busca vazia da troca rápida).
+  const lastChannelRef = useRef<{ groupId: string; roomId: string } | null>(null);
+  const currentChannelRef = useRef<{ groupId: string; roomId: string } | null>(null);
   // Configurações do sistema (estilo Discord): janela com categorias na
   // lateral esquerda (Minha Conta, Voz e Vídeo, Aparência) e o conteúdo à
   // direita. Aberta pela engrenagem ⚙️ do trilho esquerdo (e pelo nome
@@ -5411,6 +5618,7 @@ export function App() {
   );
   const [devOpen, setDevOpen] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [serverMenuCopyOpen, setServerMenuCopyOpen] = useState(false);
   // (o menu de temas do cabeçalho foi movido para Configurações → Aparência)
   const [invitePrefill, setInvitePrefill] = useState("");
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
@@ -5468,6 +5676,26 @@ export function App() {
     try { return localStorage.getItem("finfo_show_effects") !== "0"; } catch { return true; }
   });
   useEffect(() => { try { localStorage.setItem("finfo_show_effects", showEffects ? "1" : "0"); } catch { /* ignore */ } }, [showEffects]);
+  // Acessibilidade (1.0.16 — Pacote 7): tamanho do texto (reescala as
+  // vars --text-* do Tailwind no container raiz), movimento reduzido e
+  // alto contraste (classes no container raiz, ver theme.css). Tudo
+  // pessoal, salvo neste navegador.
+  type TextSizePref = "normal" | "grande" | "extra";
+  const [textSize, setTextSize] = useState<TextSizePref>(() => {
+    try {
+      const v = localStorage.getItem("finfo_text_size");
+      return v === "grande" || v === "extra" ? v : "normal";
+    } catch { return "normal"; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_text_size", textSize); } catch { /* ignore */ } }, [textSize]);
+  const [reduceMotion, setReduceMotion] = useState(() => {
+    try { return localStorage.getItem("finfo_reduce_motion") === "1"; } catch { return false; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_reduce_motion", reduceMotion ? "1" : "0"); } catch { /* ignore */ } }, [reduceMotion]);
+  const [highContrast, setHighContrast] = useState(() => {
+    try { return localStorage.getItem("finfo_high_contrast") === "1"; } catch { return false; }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_high_contrast", highContrast ? "1" : "0"); } catch { /* ignore */ } }, [highContrast]);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const pipBoxRef = useRef<HTMLDivElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -5498,9 +5726,6 @@ export function App() {
   const [emojiPickerTab, setEmojiPickerTab] = useState<"smilies" | "powers">("smilies");
   // Menu de contexto do chat (Parte 2): botão direito numa mensagem.
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; msgId: number } | null>(null);
-  // Excluir grupo (Parte 3): dois passos — primeiro clique arma a
-  // confirmação, o segundo exclui de verdade.
-  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   // Menus de botão direito estilo Discord (1.0.6).
   const [userMenu, setUserMenu] = useState<{ x: number; y: number; member: Member; groupId: string | null; voiceRoomId: string | null } | null>(null);
   const [groupMenu, setGroupMenu] = useState<{ x: number; y: number; group: Group } | null>(null);
@@ -5512,6 +5737,16 @@ export function App() {
   const [serverNickEditor, setServerNickEditor] = useState<{ member: Member; groupId: string } | null>(null);
   const [confirmUnfriend, setConfirmUnfriend] = useState<Member | null>(null);
   const [serverSettingsGroup, setServerSettingsGroup] = useState<Group | null>(null);
+  // Central do Servidor (1.0.16 — Pacote 10, P1-18): página do grupo.
+  const [serverHubGroup, setServerHubGroup] = useState<Group | null>(null);
+  // Regras do servidor (1.0.16 — P0-8): tela de aceite das regras.
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  // Onboarding (1.0.16 — Pacote 9, P1-1): id do grupo com o modal de
+  // entrada aberto (perguntas obrigatórias de antes de entrar). Abre
+  // sozinho ao entrar num grupo com perguntas pendentes; fechar sem
+  // responder deixa a barra "Complete seu onboarding" no chat e a aba
+  // "Canais e Cargos" nas Config. do servidor.
+  const [onboardingGroupId, setOnboardingGroupId] = useState<string | null>(null);
   // Aba ativa das Config. do servidor (estilo Discord, 1.0.14): a sidebar
   // troca a seção; sempre recomeça em "Visão geral" ao abrir o modal.
   const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab>("overview");
@@ -5528,7 +5763,6 @@ export function App() {
   const [confirmDeleteRoom, setConfirmDeleteRoom] = useState<{ room: Group["rooms"][number]; group: Group } | null>(null);
   const [confirmDeleteServer, setConfirmDeleteServer] = useState(false);
   // Central de notificações + chamada 1:1 (1.0.6).
-  const [notifOpen, setNotifOpen] = useState(false);
   const [incomingCall, setIncomingCall] = useState<{ callId: string; fromUserId: string; fromName: string; notificationId: string } | null>(null);
   const [callState, setCallState] = useState<{ callId: string; targetUserId: string; targetName: string; phase: "calling" | "active" } | null>(null);
   // Pastas no trilho e categorias na lista de salas: recolhíveis,
@@ -5541,6 +5775,10 @@ export function App() {
     }
   });
   const [categoriesOpen, setCategoriesOpen] = useState<Record<string, boolean>>({});
+  // Arrastar grupo no trilho (1.0.16 — Pacote 10, P1-16): soltar sobre
+  // uma pasta move o grupo para ela; soltar fora de qualquer pasta
+  // remove o grupo da pasta.
+  const [dragGroupId, setDragGroupId] = useState<string | null>(null);
   const [eventsOpen, setEventsOpen] = useState(true);
   // Mensagens de usuários ignorados reveladas (1.0.6).
   const [revealedIgnored, setRevealedIgnored] = useState<Set<number>>(new Set());
@@ -5549,7 +5787,77 @@ export function App() {
   const [serverSettingsIcon, setServerSettingsIcon] = useState("🛡️");
   const [serverSettingsIconUrl, setServerSettingsIconUrl] = useState("");
   const [serverSettingsIconError, setServerSettingsIconError] = useState("");
+  // Perfil do servidor (1.0.16 — P0-13, Pacote 4): descrição (máx.
+  // 1024), cor da faixa (hex ou "" = sem faixa) e características/tags
+  // (máx. 20, 30 chars cada). Inicializados em openServerSettings.
+  const [serverSettingsDescription, setServerSettingsDescription] = useState("");
+  const [serverSettingsBannerColor, setServerSettingsBannerColor] = useState("");
+  const [serverSettingsFeatures, setServerSettingsFeatures] = useState<string[]>([]);
+  const [serverSettingsNewFeature, setServerSettingsNewFeature] = useState("");
   const [transferTargetId, setTransferTargetId] = useState("");
+  // Moderação (1.0.16 — P0-3/P0-4): alvo + campos dos modais de
+  // castigo/expulsar/banir, abertos pelo menu do membro ou pela aba
+  // Membros das Config. do servidor.
+  const [timeoutTarget, setTimeoutTarget] = useState<ModTarget | null>(null);
+  const [timeoutDuration, setTimeoutDuration] = useState(600);
+  const [timeoutReason, setTimeoutReason] = useState("");
+  const [kickTarget, setKickTarget] = useState<ModTarget | null>(null);
+  const [kickReason, setKickReason] = useState("");
+  const [banTarget, setBanTarget] = useState<ModTarget | null>(null);
+  const [banReason, setBanReason] = useState("");
+  // Modo lento (1.0.16 — P0-10): até quando não posso enviar nesta sala
+  // (definido ao enviar com slowmode ou ao receber o erro do servidor).
+  const [slowmodeUntilMs, setSlowmodeUntilMs] = useState<number | null>(null);
+  const [slowmodeNow, setSlowmodeNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (slowmodeUntilMs === null) return;
+    const t = window.setInterval(() => setSlowmodeNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [slowmodeUntilMs]);
+  // Larguras das barras laterais (1.0.16 — Pacote 5, layout Discord):
+  // barra de canais ~290 px e lista de membros ~250 px, redimensionáveis
+  // pelo divisor arrastável; lembradas entre sessões (localStorage).
+  const readSidebarWidth = (key: string, fallback: number, min: number, max: number) => {
+    try {
+      const v = Number(localStorage.getItem(key) ?? "");
+      return Number.isFinite(v) && v >= min && v <= max ? v : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const [channelWidth, setChannelWidth] = useState(() => readSidebarWidth("finfo_channel_width", 290, 200, 420));
+  const [membersWidth, setMembersWidth] = useState(() => readSidebarWidth("finfo_members_width", 250, 180, 360));
+  const startSidebarResize = (which: "channels" | "members") => (e: ReactMouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = which === "channels" ? channelWidth : membersWidth;
+    const onMove = (ev: MouseEvent) => {
+      const delta = which === "channels" ? ev.clientX - startX : startX - ev.clientX;
+      const next = Math.min(which === "channels" ? 420 : 360, Math.max(which === "channels" ? 200 : 180, startW + delta));
+      if (which === "channels") setChannelWidth(next);
+      else setMembersWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      try {
+        localStorage.setItem(which === "channels" ? "finfo_channel_width" : "finfo_members_width", String(which === "channels" ? channelWidthRef.current : membersWidthRef.current));
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+  const channelWidthRef = useRef(channelWidth);
+  channelWidthRef.current = channelWidth;
+  const membersWidthRef = useRef(membersWidth);
+  membersWidthRef.current = membersWidth;
+  // Barra superior (1.0.16 — Pacote 5): Caixa de Entrada, Ajuda e o
+  // modal "Baixar apps" do trilho.
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [downloadAppsOpen, setDownloadAppsOpen] = useState(false);
   const [serverProfileNick, setServerProfileNick] = useState("");
   const [serverProfileAvatar, setServerProfileAvatar] = useState("");
   const [serverProfileAvatarUrl, setServerProfileAvatarUrl] = useState("");
@@ -5561,6 +5869,8 @@ export function App() {
   const [reportDetails, setReportDetails] = useState("");
   const [categoryName, setCategoryName] = useState("");
   const [folderName, setFolderName] = useState("");
+  // Cor da pasta nova (1.0.16 — Pacote 10, P1-16): null = sem cor.
+  const [folderColor, setFolderColor] = useState<string | null>(null);
   const [noteText, setNoteText] = useState("");
   const [friendNickText, setFriendNickText] = useState("");
   const [serverNickText, setServerNickText] = useState("");
@@ -5570,6 +5880,11 @@ export function App() {
   const [replyTo, setReplyTo] = useState<{ id: number; senderName: string; text: string } | null>(null);
   const [reactPickerFor, setReactPickerFor] = useState<number | null>(null);
   const [pinnedOpen, setPinnedOpen] = useState(false);
+  // Cabeçalho do chat (1.0.16 — Pacote 7, igual ao Discord): Tópicos,
+  // sino de notificação do canal, fixadas, membros e busca, nesta ordem.
+  // Só um painel do cabeçalho fica aberto por vez.
+  const [topicsOpen, setTopicsOpen] = useState(false);
+  const [channelNotifOpen, setChannelNotifOpen] = useState(false);
   // Cabeçalho enxuto (Task 3): busca e menu ficam atrás de botões — só o
   // nome da sala e o estado da voz aparecem de cara.
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
@@ -5588,10 +5903,45 @@ export function App() {
   // cabeçalho do chat mostra/esconde a coluna da direita.
   const [membersOpen, setMembersOpen] = useState(true);
   const [chatSearch, setChatSearch] = useState("");
-  const [searchResults, setSearchResults] = useState<{ id: number; senderName: string; text: string; image: string | null; time: string; createdAt: string }[] | null>(null);
+  const [searchResults, setSearchResults] = useState<{ id: number; roomId: string; roomName: string; senderName: string; text: string; image: string | null; time: string; createdAt: string }[] | null>(null);
+  // 1.0.16 — PACOTE 8: filtros da busca (de:/em:/tem:/menciona:,
+  // datas, tipo de autor), tópicos, Caixa de Entrada e eventos.
+  type SearchFilters = { fromUserId: string; inRoomId: string; has: "" | "link" | "attachment" | "file"; mentionsUserId: string; before: string; after: string; authorType: "" | "user" | "bot" };
+  const EMPTY_SEARCH_FILTERS: SearchFilters = { fromUserId: "", inRoomId: "", has: "", mentionsUserId: "", before: "", after: "", authorType: "" };
+  const [searchFilters, setSearchFilters] = useState<SearchFilters>(EMPTY_SEARCH_FILTERS);
+  const [searchFiltersOpen, setSearchFiltersOpen] = useState(false);
+  type ThreadItem = ApiResponse<typeof api, "listThreads">["threads"][number];
+  const [activeThread, setActiveThread] = useState<ThreadItem | null>(null);
+  const [threadCreateOpen, setThreadCreateOpen] = useState(false);
+  const [topicsSearch, setTopicsSearch] = useState("");
+  const [threadName, setThreadName] = useState("");
+  const [threadPrivate, setThreadPrivate] = useState(false);
+  const [threadFirstMsg, setThreadFirstMsg] = useState("");
+  const [threadText, setThreadText] = useState("");
+  const [inboxTab, setInboxTab] = useState<"unread" | "mentions" | "favorites" | "reminders" | "scheduled">("unread");
+  const [inboxSearch, setInboxSearch] = useState("");
+  const [eventsModalOpen, setEventsModalOpen] = useState(false);
+  const [eventStep, setEventStep] = useState(1);
+  const [eventKind, setEventKind] = useState<"voice" | "external">("voice");
+  const [eventLocation, setEventLocation] = useState("");
+  const [eventCover, setEventCover] = useState("");
+  const [friendsSearch, setFriendsSearch] = useState("");
+  const [dmCreateOpen, setDmCreateOpen] = useState(false);
+  const [newGroupDmOpen, setNewGroupDmOpen] = useState(false);
+  const [ctxSubmenu, setCtxSubmenu] = useState<"forward" | "reminder" | "apps" | null>(null);
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionCandidates, setMentionCandidates] = useState<string[]>([]);
+  // Composer (1.0.16 — Pacote 7, igual ao Discord): "+" abre o menu de
+  // mais opções (anexo); presente/GIF/figurinha NÃO têm sistema no
+  // FinFo — abrem um painel honesto (chegam na 1.1.0); "Apps" abre o
+  // diretório de apps do grupo (comandos instalados).
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [composerSoon, setComposerSoon] = useState<"gift" | "gif" | "sticker" | null>(null);
+  const [appsDirectoryOpen, setAppsDirectoryOpen] = useState(false);
+  // Config. de notificação do servidor (menu do servidor, Pacote 7):
+  // modal com silenciar grupo + nível + ocultar silenciados.
+  const [serverNotifGroup, setServerNotifGroup] = useState<Group | null>(null);
   // Slash commands (Fase 3): comandos dos bots instalados no grupo,
   // com seletor ao digitar "/" no chat. Cache por grupo (1 busca por
   // grupo; o cache morre com a sessão).
@@ -5665,8 +6015,37 @@ export function App() {
   const groups = state?.groups ?? [];
   const group: Group | undefined =
     groups.find((g) => g.id === activeGroupId && g.unlocked) ?? groups.find((g) => g.unlocked) ?? groups[0];
+  // Colapso de categorias sincronizado (1.0.16 — Pacote 10, P1-17): ao
+  // trocar de grupo, o colapso salvo no servidor (getState) vira o
+  // estado local — outro cliente mostra o mesmo colapso. O ref guarda
+  // para qual grupo já foi aplicado, para os refetches do estado não
+  // desfazerem um toggle local. O toggle grava no servidor sem
+  // invalidar o estado (o local já está certo; o servidor só guarda).
+  const collapsedSyncedGroupRef = useRef<string | null>(null);
+  const setCategoryCollapsedMut = useMutation({
+    mutationFn: (args: { groupId: string; categoryId: string; collapsed: boolean }) =>
+      api.setCategoryCollapsed({ ...args, token: sessionToken ?? "" }),
+    onError: onErr,
+  });
+  useEffect(() => {
+    if (!group?.id) return;
+    if (collapsedSyncedGroupRef.current === group.id) return;
+    collapsedSyncedGroupRef.current = group.id;
+    const collapsed = new Set(group.collapsedCategoryIds ?? []);
+    setCategoriesOpen((prev) => {
+      const next = { ...prev };
+      for (const c of group.categories ?? []) next[c.id] = !collapsed.has(c.id);
+      return next;
+    });
+  }, [group?.id, group?.collapsedCategoryIds]);
   const room: Group["rooms"][number] | undefined =
     group?.rooms.find((r) => r.id === activeRoomId) ?? group?.rooms[0];
+  // Modo lento (1.0.16 — P0-10): segundos restantes do cooldown nesta
+  // sala (0 = pode enviar). Quem tem bypassSlowmode no canal ignora.
+  const slowmodeRemaining =
+    room && room.slowmodeSeconds > 0 && slowmodeUntilMs !== null && !room.myPermissions.includes("bypassSlowmode")
+      ? Math.max(0, Math.ceil((slowmodeUntilMs - slowmodeNow) / 1000))
+      : 0;
   const self: Member | undefined = group?.members.find((m) => m.isSelf) ?? group?.members[0];
   const profile = state?.profile;
   const allowed = group && room ? canAccessRoom(group, room) : false;
@@ -5681,6 +6060,24 @@ export function App() {
   const adminTagId = group?.tags.find((t) => t.name === "Admin")?.id ?? null;
   const amAdmin = Boolean(state?.isAppAdmin) || Boolean(selfMember && adminTagId && selfMember.tagIds.includes(adminTagId));
   const canEditTags = amAdmin || Boolean(selfMember?.canEditTags);
+  // Regras do servidor (1.0.16 — P0-8): estou pendente quando o grupo
+  // tem regras e eu não aceitei nem fui verificado manualmente. Admin
+  // do app e admin do grupo são isentos (o servidor decide de verdade;
+  // aqui é só a UX da barra — o envio também é travado no servidor).
+  const rulesPending =
+    Boolean(group) &&
+    (group?.rules.length ?? 0) > 0 &&
+    selfMember !== null &&
+    !selfMember.rulesAccepted &&
+    !selfMember.verified &&
+    !state?.isAppAdmin &&
+    !group?.isAdmin;
+
+  // Canal com spoiler (1.0.16 — Pacote 9, P1-7): sem o opt-in salvo,
+  // a lista de mensagens some atrás da tela de aviso e o input trava.
+  // O opt-in vive em user_room_settings (spoiler_opt_in) e vem em
+  // room.spoilerOptIn pelo estado.
+  const spoilerBlocked = Boolean(room?.isSpoiler && !room?.spoilerOptIn);
 
   // Fecha o menu de contexto do chat com Esc (o clique fora fecha pelo
   // backdrop do próprio menu).
@@ -5693,10 +6090,30 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [contextMenu]);
 
-  // A confirmação de excluir o grupo desarma quando o menu fecha.
+  // Troca rápida — Ctrl+K (1.0.16 — Pacote 6, P0-12): abre/fecha o
+  // modal em qualquer lugar do app (inclusive com o foco no chat).
   useEffect(() => {
-    if (!groupMenuOpen) setConfirmDeleteGroup(false);
-  }, [groupMenuOpen]);
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setQuickSwitchOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // Canal anterior (troca rápida): guarda o canal de antes da última
+  // troca, para o Enter com a busca vazia voltar para ele.
+  useEffect(() => {
+    if (!group || !room) return;
+    const cur = { groupId: group.id, roomId: room.id };
+    const prev = currentChannelRef.current;
+    if (prev && (prev.groupId !== cur.groupId || prev.roomId !== cur.roomId)) {
+      lastChannelRef.current = prev;
+    }
+    currentChannelRef.current = cur;
+  }, [group, room]);
 
   const voiceRef = useRef<VoiceApi | null>(null);
   const callStateRef = useRef(callState);
@@ -5715,6 +6132,32 @@ export function App() {
   }, [notify]);
 
   const voice = useVoice(self?.name ?? "Você", self?.pawn ?? "👑", notify, sessionToken, handleCallEndSignal);
+  // Entrar na voz de uma sala (1.0.16 — Pacote 9, P1-3): palco entra
+  // como plateia (sem microfone) quando eu não sou orador — o estado
+  // do palco diz quem fala; sem estado (erro de rede), entra como
+  // plateia para não abrir o microfone à toa. Sala comum entra com
+  // microfone, como antes.
+  const joinVoiceRoom = (roomId: string) => {
+    void (async () => {
+      const target = state?.groups.flatMap((g) => g.rooms).find((x) => x.id === roomId);
+      let audience = false;
+      if (target?.type === "stage") {
+        try {
+          const st = await api.getStageState({ roomId, token: sessionToken ?? "" });
+          audience = !st.amSpeaker;
+        } catch {
+          audience = true;
+        }
+      }
+      void voice.join(roomId, audience ? { audience: true } : undefined);
+    })();
+  };
+  // Sala de palco atual (1.0.16 — Pacote 9, P1-3): desliga os sons de
+  // entrada/saída da voz enquanto a sala ativa for um palco.
+  useEffect(() => {
+    voice.setStageRoom(room?.type === "stage");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room?.type]);
   // Seleção do canal de voz segue a sala real (1.0.14): entrar por outro
   // caminho (barra de voz, etc.) também marca o canal como selecionado.
   useEffect(() => {
@@ -5906,7 +6349,43 @@ export function App() {
   const pinnedQuery = useQuery({
     queryKey: ["pinned", room?.id],
     queryFn: () => api.listPinned({ roomId: room?.id ?? "", token: sessionToken ?? "" }),
-    enabled: pinnedOpen && Boolean(room),
+    // Sem gate em pinnedOpen: o ponto azul do alfinete no cabeçalho
+    // precisa do total ANTES do painel abrir — com o gate, o ponto
+    // nunca aparecia (o dado só era buscado com o painel já aberto).
+    enabled: Boolean(room),
+  });
+  // 1.0.16 — PACOTE 8: tópicos do canal, Caixa de Entrada (não lidas,
+  // menções, favoritos, lembretes) e eventos do grupo.
+  const threadsQuery = useQuery({
+    queryKey: ["threads", room?.id],
+    queryFn: () => api.listThreads({ roomId: room?.id ?? "", includeArchived: false, token: sessionToken ?? "" }),
+    enabled: Boolean(room) && topicsOpen,
+  });
+  const threadMessagesQuery = useQuery({
+    queryKey: ["thread-messages", activeThread?.id],
+    queryFn: () => api.listThreadMessages({ threadId: activeThread?.id ?? "", limit: 200, token: sessionToken ?? "" }),
+    enabled: Boolean(activeThread),
+    refetchInterval: 3000,
+  });
+  const inboxQuery = useQuery({
+    queryKey: ["inbox"],
+    queryFn: () => api.listInbox({ token: sessionToken ?? "" }),
+    enabled: inboxOpen,
+  });
+  const favoritesQuery = useQuery({
+    queryKey: ["favorites"],
+    queryFn: () => api.listFavorites({ token: sessionToken ?? "" }),
+    enabled: inboxOpen && inboxTab === "favorites",
+  });
+  const remindersQuery = useQuery({
+    queryKey: ["reminders"],
+    queryFn: () => api.listReminders({ token: sessionToken ?? "" }),
+    enabled: inboxOpen && inboxTab === "reminders",
+  });
+  const eventsQuery = useQuery({
+    queryKey: ["events", group?.id],
+    queryFn: () => api.listEvents({ groupId: group?.id ?? "", token: sessionToken ?? "" }),
+    enabled: eventsModalOpen && Boolean(group),
   });
   // Conversas privadas recentes (Task 6) e amigos (Task 10).
   const pvThreadsQuery = useQuery({
@@ -6390,6 +6869,58 @@ export function App() {
   const updateGroupMut = makeMut("updateGroup", {
     toast: "Grupo atualizado.",
   });
+  // Tag do servidor + Engajamento (1.0.16 — Pacote 7): as actions
+  // devolvem o estado, então o makeMut já aplica o novo grupo.
+  const setServerTagMut = makeMut("setServerTag", { toast: "Tag do servidor salva." });
+  const setServerEngagementMut = makeMut("setServerEngagement", { toast: "Engajamento salvo." });
+  // PACOTE 9 da 1.0.16 — Onboarding, webhooks, palco, spoiler,
+  // solicitação de entrada, boas-vindas. As de leitura (listOnboarding,
+  // listWebhooks, getStageState, listJoinRequests) são queries nos
+  // componentes; aqui só as de escrita.
+  const setOnboardingMut = makeMut("setOnboarding", { toast: "Onboarding salvo." });
+  const submitOnboardingMut = makeMut("submitOnboarding", {
+    onOk: () => setOnboardingGroupId(null),
+  });
+  const createWebhookMut = makeMut("createWebhook", {
+    toast: "Webhook criado.",
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["webhooks", v.groupId] }),
+  });
+  const updateWebhookMut = makeMut("updateWebhook", {
+    toast: "Webhook atualizado.",
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["webhooks", v.groupId] }),
+  });
+  const deleteWebhookMut = makeMut("deleteWebhook", {
+    toast: "Webhook excluído.",
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["webhooks", v.groupId] }),
+  });
+  const setStageTopicMut = makeMut("setStageTopic", {
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["stage-state", v.roomId] }),
+  });
+  const setStageLiveMut = makeMut("setStageLive", {
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["stage-state", v.roomId] }),
+  });
+  const setStageRequestsMut = makeMut("setStageRequests", {
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["stage-state", v.roomId] }),
+  });
+  const raiseHandMut = makeMut("raiseHand", {
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["stage-state", v.roomId] }),
+  });
+  const lowerHandMut = makeMut("lowerHand", {
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["stage-state", v.roomId] }),
+  });
+  const inviteToSpeakMut = makeMut("inviteToSpeak", {
+    toast: "Convidado(a) para falar no palco.",
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["stage-state", v.roomId] }),
+  });
+  const moveToAudienceMut = makeMut("moveToAudience", {
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["stage-state", v.roomId] }),
+  });
+  const setSpoilerOptInMut = makeMut("setSpoilerOptIn");
+  const setJoinQuestionsMut = makeMut("setJoinQuestions", { toast: "Perguntas de entrada salvas." });
+  const reviewJoinRequestMut = makeMut("reviewJoinRequest", {
+    onOk: (_res, v) => void queryClient.invalidateQueries({ queryKey: ["join-requests", v.groupId] }),
+  });
+  const setWelcomeSettingsMut = makeMut("setWelcomeSettings", { toast: "Boas-vindas salvas." });
   const leaveGroupMut = makeMut("leaveGroup", {
     onOk: (_res, v) => {
       if (v.groupId === activeGroupId) {
@@ -6401,6 +6932,36 @@ export function App() {
   });
   const transferAdminMut = makeMut("transferAdmin", {
     toast: "Admin transferido.",
+  });
+  // --- Moderação (1.0.16 — P0-3/P0-4): expulsar, banir, castigar.
+  // O servidor reforça permissão + hierarquia; o motivo é obrigatório.
+  const acceptServerRulesMut = makeMut("acceptServerRules", {
+    toast: "Regras aceitas. Bem-vindo(a) ao grupo!",
+    onOk: () => setRulesModalOpen(false),
+  });
+  const kickMemberMut = makeMut("kickMember", {
+    toast: "Membro expulso.",
+    onOk: () => {
+      setKickTarget(null);
+      setKickReason("");
+    },
+  });
+  const banMemberMut = makeMut("banMember", {
+    toast: "Membro banido.",
+    onOk: () => {
+      setBanTarget(null);
+      setBanReason("");
+    },
+  });
+  const timeoutMemberMut = makeMut("timeoutMember", {
+    toast: "Castigo aplicado.",
+    onOk: () => {
+      setTimeoutTarget(null);
+      setTimeoutReason("");
+    },
+  });
+  const removeTimeoutMut = makeMut("removeTimeout", {
+    toast: "Castigo removido.",
   });
   const createCategoryMut = makeMut("createCategory", {
     toast: "Categoria criada.",
@@ -6438,6 +6999,13 @@ export function App() {
     toast: "Pasta excluída.",
   });
   const moveGroupToFolderMut = makeMut("moveGroupToFolder");
+  // Cor da pasta + marcar pasta como lida (1.0.16 — Pacote 10, P1-16).
+  const setGroupFolderColorMut = makeMut("setGroupFolderColor", {
+    toast: "Cor da pasta atualizada.",
+  });
+  const markFolderReadMut = makeMut("markFolderRead", {
+    toast: "Pasta marcada como lida.",
+  });
   const regenInviteForMut = makeMut("regenerateInvite", {
     onOk: (res) => {
       const url = `${window.location.origin}/invite/${res.inviteCode}`;
@@ -6559,9 +7127,21 @@ export function App() {
       setChatImageName("");
       setReplyTo(null);
       setMentionOpen(false);
+      // 1.0.16 (P0-10): com modo lento, o próximo envio só depois do
+      // cooldown — o indicador no input mostra a contagem.
+      if (room && room.slowmodeSeconds > 0) {
+        setSlowmodeUntilMs(Date.now() + room.slowmodeSeconds * 1000);
+      }
       void queryClient.invalidateQueries({ queryKey: ["messages", room?.id] });
     },
-    onError: onErr,
+    onError: (e) => {
+      // 1.0.16 (P0-10): o erro do servidor traz o tempo restante
+      // ("espere Ns") — alimenta o contador do input.
+      const msg = e instanceof Error ? e.message : "";
+      const m = /espere (\d+)s/.exec(msg);
+      if (m) setSlowmodeUntilMs(Date.now() + Number(m[1]) * 1000);
+      onErr(e);
+    },
   });
 
   // Apagar e editar valem só para as próprias mensagens (o servidor confere
@@ -6611,8 +7191,22 @@ export function App() {
       setActiveRoomId(g?.rooms[0]?.id ?? null);
       setModal(null);
       notify(`Acesso liberado ao grupo "${res.groupName}"!`);
+      // Onboarding (1.0.16 — Pacote 9, P1-1): perguntas obrigatórias
+      // pendentes abrem o fluxo de entrada na hora.
+      if (g?.myOnboardingPending) setOnboardingGroupId(res.groupId);
     },
-    onError: onErr,
+    onError: (err, code) => {
+      // Solicitação de entrada (1.0.16 — Pacote 9, P1-11): o convite
+      // não entra direto — abre a tela do convite com o formulário
+      // de solicitação em vez de só mostrar o erro.
+      if (err instanceof Error && err.message.includes("solicitação de entrada")) {
+        setModal(null);
+        setPendingInvite(code);
+        notify("Este grupo exige solicitação de entrada — responda as perguntas para pedir acesso.");
+        return;
+      }
+      onErr(err);
+    },
   });
 
   const regenInviteMut = useMutation({
@@ -6634,7 +7228,7 @@ export function App() {
   });
 
   const saveRoomMut = useMutation({
-    mutationFn: (args: { name: string; restricted: boolean; allowedTagIds: string[] }) =>
+    mutationFn: (args: { name: string; restricted: boolean; allowedTagIds: string[]; type?: "text" | "announcement" | "forum" | "voice" | "stage"; topic?: string; slowmodeSeconds?: number; isSpoiler?: boolean; isAgeRestricted?: boolean }) =>
       api.saveRoom({ groupId: group?.id ?? "", roomId: editingRoomId, ...args, token: sessionToken ?? "" }),
     onSuccess: (res) => {
       applyState(res.state);
@@ -6694,19 +7288,6 @@ export function App() {
     mutationFn: (args: { groupId: string; memberId: string; roleId: string; assign: boolean }) =>
       api.assignRole({ ...args, token: sessionToken ?? "" }),
     onSuccess: (res) => applyState(res.state),
-    onError: onErr,
-  });
-
-  const deleteGroupMut = useMutation({
-    mutationFn: () => api.deleteGroup({ groupId: group?.id ?? "", token: sessionToken ?? "" }),
-    onSuccess: (res) => {
-      applyState(res.state);
-      setActiveGroupId(null);
-      setActiveRoomId(null);
-      setGroupMenuOpen(false);
-      setConfirmDeleteGroup(false);
-      notify("Grupo excluído.");
-    },
     onError: onErr,
   });
 
@@ -6901,6 +7482,74 @@ export function App() {
     },
     onError: onErr,
   });
+  // 1.0.16 — PACOTE 8: tópicos, favoritos, lembretes, encaminhar e
+  // marcar como não lido.
+  const createThreadMut = useMutation({
+    mutationFn: (args: { name: string; private: boolean; firstMessage: string }) =>
+      api.createThread({ groupId: group?.id ?? "", roomId: room?.id ?? "", name: args.name, private: args.private, token: sessionToken ?? "" }),
+    onSuccess: async (res, vars) => {
+      if (vars.firstMessage.trim()) {
+        try {
+          await api.sendMessage({ groupId: group?.id ?? "", roomId: room?.id ?? "", threadId: res.thread.id, text: vars.firstMessage.trim(), token: sessionToken ?? "" });
+        } catch (e) { onErr(e); }
+      }
+      setThreadCreateOpen(false);
+      setThreadName("");
+      setThreadFirstMsg("");
+      setActiveThread(res.thread);
+      void queryClient.invalidateQueries({ queryKey: ["threads", room?.id] });
+      notify("Tópico criado.");
+    },
+    onError: onErr,
+  });
+  const archiveThreadMut = useMutation({
+    mutationFn: (args: { threadId: string; archived: boolean }) => api.archiveThread({ ...args, token: sessionToken ?? "" }),
+    onSuccess: (res, vars) => {
+      notify(res.archived ? "Tópico arquivado." : "Tópico reaberto.");
+      if (res.archived && activeThread?.id === vars.threadId) setActiveThread(null);
+      void queryClient.invalidateQueries({ queryKey: ["threads", room?.id] });
+    },
+    onError: onErr,
+  });
+  const toggleFavoriteMut = useMutation({
+    mutationFn: (args: { kind: "room" | "pv"; messageId: number }) => api.toggleFavorite({ ...args, token: sessionToken ?? "" }),
+    onSuccess: (res) => {
+      notify(res.favorited ? "Mensagem favoritada." : "Favorito removido.");
+      void queryClient.invalidateQueries({ queryKey: ["favorites"] });
+    },
+    onError: onErr,
+  });
+  const createReminderMut = useMutation({
+    mutationFn: (args: { kind: "room" | "pv"; messageId: number; remindAt: number }) => api.createReminder({ ...args, token: sessionToken ?? "" }),
+    onSuccess: () => {
+      notify("Lembrete criado — ele aparece na aba Lembretes da Caixa de Entrada.");
+      void queryClient.invalidateQueries({ queryKey: ["reminders"] });
+    },
+    onError: onErr,
+  });
+  const deleteReminderMut = useMutation({
+    mutationFn: (reminderId: string) => api.deleteReminder({ reminderId, token: sessionToken ?? "" }),
+    onSuccess: () => {
+      notify("Lembrete apagado.");
+      void queryClient.invalidateQueries({ queryKey: ["reminders"] });
+    },
+    onError: onErr,
+  });
+  const forwardMessageMut = useMutation({
+    mutationFn: (args: { kind: "room" | "pv"; messageId: number; targetType: "room" | "pv"; targetId: string }) => api.forwardMessage({ ...args, token: sessionToken ?? "" }),
+    onSuccess: () => notify("Mensagem encaminhada."),
+    onError: onErr,
+  });
+  const markUnreadMut = useMutation({
+    mutationFn: (args: { roomId: string; messageId: number }) => api.markMessageUnread({ ...args, token: sessionToken ?? "" }),
+    onSuccess: () => {
+      notify("Marcada como não lida.");
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    },
+    onError: onErr,
+  });
+  const updateEventMut = makeMut("updateEvent", { toast: "Evento atualizado." });
 
   // Alterar o nome de exibição (Task 3): invalida sessão, grupos e chat.
   const updateDisplayNameMut = useMutation({
@@ -7027,7 +7676,7 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: null, canEditTags: false, powersFree: false, bannerUrl: null, avatarUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: null, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName, rulesAccepted: false, verified: false };
     },
     [group],
   );
@@ -7076,6 +7725,58 @@ export function App() {
     if (!me) return false;
     return g.roles.some((r) => me.roleIds.includes(r.id) && (r.permissions["manageRoles"] === true || r.permissions["administrator"] === true));
   }, [state?.isAppAdmin]);
+  // Permissões de servidor que EU tenho no grupo (união dos meus cargos;
+  // admin do grupo/app tem todas). O cliente usa para MOSTRAR/ESCONDER
+  // ações — o servidor reforça tudo (nunca confie só no cliente).
+  const myServerPerms = useCallback((g: Group | undefined): Set<string> => {
+    const out = new Set<string>();
+    if (!g) return out;
+    if (state?.isAppAdmin || g.isAdmin) {
+      for (const p of ROLE_PERMISSION_LABELS) out.add(p.key);
+      return out;
+    }
+    const me = g.members.find((m) => m.isSelf);
+    if (!me) return out;
+    for (const r of g.roles) {
+      if (!me.roleIds.includes(r.id)) continue;
+      if (r.name === "Admin" || r.permissions["administrator"] === true) {
+        for (const p of ROLE_PERMISSION_LABELS) out.add(p.key);
+        continue;
+      }
+      for (const [k, v] of Object.entries(r.permissions ?? {})) if (v) out.add(k);
+    }
+    return out;
+  }, [state?.isAppAdmin]);
+  // Posição do cargo mais alto de um membro (menor = mais alto; null sem
+  // cargo com permissões — o VIP não conta, igual ao servidor).
+  const highestRolePositionOf = useCallback((g: Group | undefined, m: Member | undefined): number | null => {
+    if (!g || !m) return null;
+    const mine = g.roles.filter(
+      (r) => m.roleIds.includes(r.id) && (r.name === "Admin" || Object.keys(r.permissions ?? {}).length > 0),
+    );
+    return mine.length > 0 ? Math.min(...mine.map((r) => r.position)) : null;
+  }, []);
+  // Moderação de UM membro (1.0.16 — P0-3/P0-4): quais ações eu posso
+  // executar sobre ele — permissão no cargo + hierarquia (só abaixo do
+  // meu cargo mais alto), nunca a mim mesmo, nunca o dono do grupo.
+  const moderationFor = useCallback((g: Group | undefined, target: Member | undefined): { canKick: boolean; canBan: boolean; canTimeout: boolean } => {
+    const none = { canKick: false, canBan: false, canTimeout: false };
+    if (!g || !target || target.isSelf || !target.userId) return none;
+    if (g.createdBy && target.userId === g.createdBy) return none;
+    if (state?.isAppAdmin || g.isAdmin) return { canKick: true, canBan: true, canTimeout: true };
+    const me = g.members.find((m) => m.isSelf);
+    if (!me) return none;
+    const myHighest = highestRolePositionOf(g, me);
+    if (myHighest === null) return none;
+    const targetHighest = highestRolePositionOf(g, target);
+    if (targetHighest !== null && targetHighest <= myHighest) return none;
+    const perms = myServerPerms(g);
+    return {
+      canKick: perms.has("kick"),
+      canBan: perms.has("ban"),
+      canTimeout: perms.has("timeout"),
+    };
+  }, [state?.isAppAdmin, highestRolePositionOf, myServerPerms]);
   const groupHasUnread = useCallback((g: Group): boolean => g.rooms.some((r) => r.unread && !r.muted), []);
   const isGroupMuted = useCallback((g: Group): boolean => {
     const until = g.mySettings?.mutedUntil ?? null;
@@ -7181,6 +7882,11 @@ export function App() {
     setServerSettingsIcon(g.icon);
     setServerSettingsIconUrl(isImageIcon(g.icon) ? g.icon : "");
     setServerSettingsIconError("");
+    // Perfil do servidor (1.0.16 — P0-13): descrição, faixa e tags.
+    setServerSettingsDescription(g.description ?? "");
+    setServerSettingsBannerColor(g.bannerColor ?? "");
+    setServerSettingsFeatures([...(g.features ?? [])]);
+    setServerSettingsNewFeature("");
     setTransferTargetId("");
   }, []);
   // Ícone do grupo com GIF (1.0.9): foto/GIF enviado vira data URL (GIF
@@ -7219,8 +7925,12 @@ export function App() {
     setEventModalGroup(g);
     setEventName("");
     setEventDesc("");
-    setEventRoomId(room?.id ?? g.rooms[0]?.id ?? "");
+    setEventRoomId(g.rooms.find((r) => r.type === "voice" || r.type === "stage")?.id ?? "");
     setEventWhen("");
+    setEventStep(1);
+    setEventKind("voice");
+    setEventLocation("");
+    setEventCover("");
   }, [room?.id]);
 
   // --- Chamada 1:1 e pedidos de transmissão (1.0.6) ---
@@ -7373,6 +8083,100 @@ export function App() {
     setActiveRoomId(g.rooms[0]?.id ?? null);
   };
 
+  // Ver servidor como um cargo (1.0.16 — Pacote 6, P0-11): busca as
+  // sobrescritas de cada sala (getRoomOverrides, que já existe) e
+  // recalcula a lista de canais no cliente com simulateVisibleRoomIds
+  // (mesma ordem do Discord, sem a linha de membro — a simulação é "um
+  // membro com só estes cargos"). Nada vai ao servidor.
+  const startPreview = useCallback(
+    async (g: Group, roleIds: string[]) => {
+      const token = sessionToken ?? "";
+      const byRoom: Record<string, ChannelOverrideDraft[]> = {};
+      await Promise.all(
+        g.rooms.map(async (r) => {
+          try {
+            const res = await api.getRoomOverrides({ groupId: g.id, roomId: r.id, token });
+            byRoom[r.id] = res.overrides.map((o) => ({
+              targetType: o.targetType as "role" | "member",
+              targetId: o.targetId,
+              allow: [...o.allow],
+              deny: [...o.deny],
+            }));
+          } catch {
+            byRoom[r.id] = [];
+          }
+        }),
+      );
+      const visibleRoomIds = simulateVisibleRoomIds(g, roleIds, byRoom);
+      const roleNames = g.roles.filter((r) => roleIds.includes(r.id)).map((r) => r.name);
+      setPreview({ groupId: g.id, roleIds, roleNames, visibleRoomIds });
+      notify(
+        roleIds.length > 0
+          ? `Vendo o servidor como: ${roleNames.join(", ")}`
+          : "Vendo o servidor como @everyone (sem cargos).",
+      );
+    },
+    [sessionToken, notify],
+  );
+
+  // Sai da visualização ao trocar de grupo; se a sala atual some da
+  // lista simulada, vai para a primeira sala visível.
+  useEffect(() => {
+    if (!preview) return;
+    if (!group || preview.groupId !== group.id) {
+      setPreview(null);
+      return;
+    }
+    if (room && !preview.visibleRoomIds.has(room.id)) {
+      const first = group.rooms.find((r) => preview.visibleRoomIds.has(r.id));
+      setActiveRoomId(first?.id ?? null);
+    }
+  }, [preview, group, room]);
+
+  // Troca rápida — Ctrl+K (1.0.16 — Pacote 6, P0-12): navegação a
+  // partir do item escolhido. Canal de voz só seleciona (não entra —
+  // a convenção do FinFo é duplo clique para entrar na voz, 1.0.14).
+  const quickSwitchPick = useCallback(
+    (item: QuickSwitchItem) => {
+      if (item.kind === "group") {
+        const g = groups.find((x) => x.id === item.groupId);
+        if (g) {
+          selectGroup(g);
+          setNavMode("group");
+          setView("arena");
+        }
+      } else if (item.kind === "dm") {
+        if (item.peerId && item.peerName) {
+          setNavMode("friends");
+          openPv(memberForPeer(item.peerId, item.peerName));
+        }
+      } else if (item.roomId && item.groupId) {
+        const g = groups.find((x) => x.id === item.groupId);
+        if (!g) return;
+        if (g.id !== group?.id) selectGroup(g);
+        setNavMode("group");
+        if (item.kind === "voice") {
+          setSelectedVoiceRoomId(item.roomId);
+          setView("voice");
+        } else {
+          setActiveRoomId(item.roomId);
+          setView("arena");
+        }
+      }
+    },
+    [groups, group?.id, selectGroup, openPv, memberForPeer],
+  );
+  const quickSwitchPickPrevious = useCallback(() => {
+    const prev = lastChannelRef.current;
+    if (!prev) return;
+    const g = groups.find((x) => x.id === prev.groupId);
+    if (!g) return;
+    if (g.id !== group?.id) selectGroup(g);
+    setNavMode("group");
+    setActiveRoomId(prev.roomId);
+    setView("arena");
+  }, [groups, group?.id, selectGroup]);
+
   const copyInvite = () => {
     if (!group) return;
     void navigator.clipboard?.writeText(group.inviteCode).catch(() => undefined);
@@ -7423,14 +8227,36 @@ export function App() {
   // o app com o erro #310 ("Rendered more hooks than during the previous
   // render") assim que o usuário logado chegava à tela principal.
   const doChatSearch = useCallback(async () => {
-    if (!room || !chatSearch.trim()) return;
+    if (!room) return;
+    const hasFilter = Object.values(searchFilters).some((v) => v !== "");
+    if (!chatSearch.trim() && !hasFilter) return;
     try {
-      const res = await api.searchMessages({ roomId: room.id, query: chatSearch.trim(), token: sessionToken ?? "" });
+      const res = await api.searchMessages({
+        roomId: room.id,
+        query: chatSearch.trim() || undefined,
+        fromUserId: searchFilters.fromUserId || undefined,
+        inRoomId: searchFilters.inRoomId || undefined,
+        has: searchFilters.has || undefined,
+        mentionsUserId: searchFilters.mentionsUserId || undefined,
+        before: searchFilters.before ? new Date(searchFilters.before).getTime() : undefined,
+        after: searchFilters.after ? new Date(searchFilters.after).getTime() : undefined,
+        authorType: searchFilters.authorType || undefined,
+        token: sessionToken ?? "",
+      });
       setSearchResults(res.messages);
     } catch (e) {
       onErr(e);
     }
-  }, [room, chatSearch]);
+  }, [room, chatSearch, searchFilters]);
+
+  // Cabeçalho do chat (1.0.16 — Pacote 7): só um painel do cabeçalho
+  // (tópicos, sino, fixadas, busca) fica aberto por vez, como no Discord.
+  const closeHeaderPanels = useCallback(() => {
+    setTopicsOpen(false);
+    setPinnedOpen(false);
+    setChannelNotifOpen(false);
+    setChatSearchOpen(false);
+  }, []);
 
   // Menções @ (Task 7): insere "@Nome " no lugar do "@..." digitado.
   const insertMention = useCallback((name: string) => {
@@ -7464,7 +8290,7 @@ export function App() {
       .catch(() => undefined);
   };
   const openPendingInviteGroup = () => {
-    const g = state?.groups.find((x) => x.inviteCode.toUpperCase() === (pendingInvite ?? "").toUpperCase());
+    const g = state?.groups.find((x) => groupMatchesInviteCode(x, pendingInvite ?? ""));
     if (!g) return;
     setActiveGroupId(g.id);
     setActiveRoomId(g.rooms[0]?.id ?? null);
@@ -7585,7 +8411,7 @@ export function App() {
   // sozinho não dá acesso: sem aceitar, o grupo não aparece na lista.
   if (pendingInvite) {
     const invited = inviteQuery.data?.group ?? null;
-    const alreadyMember = state?.groups.find((g) => g.inviteCode.toUpperCase() === pendingInvite.toUpperCase());
+    const alreadyMember = state?.groups.find((g) => groupMatchesInviteCode(g, pendingInvite));
     return (
       <div data-theme={profile?.theme ?? "dark"} className="h-screen min-w-[1180px] bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6 overflow-y-auto">
         <div className="text-center max-w-md w-full">
@@ -7624,6 +8450,19 @@ export function App() {
                 <button type="button" onClick={openPendingInviteGroup} className={`${btnPrimary} w-full`}>
                   Abrir grupo
                 </button>
+              ) : joinFormQuery.data?.joinMode === "request" ? (
+                // Solicitação de entrada (1.0.16 — Pacote 9, P1-11): o
+                // grupo exige solicitação — o formulário substitui o
+                // botão de entrar (sem loop: enviar não chama join).
+                <div className="text-left">
+                  <JoinRequestForm
+                    groupName={joinFormQuery.data.groupName}
+                    questions={joinFormQuery.data.questions}
+                    onSubmit={(answers) => requestToJoinMut.mutate({ groupId: joinFormQuery.data!.groupId, answers })}
+                    submitting={requestToJoinMut.isPending}
+                    submitted={joinRequestSent === joinFormQuery.data.groupId}
+                  />
+                </div>
               ) : (
                 <button type="button" onClick={acceptPendingInvite} disabled={joinInviteMut.isPending} className={`${btnPrimary} w-full disabled:opacity-50`}>
                   {joinInviteMut.isPending ? "Entrando…" : "Continuar no navegador"}
@@ -7760,33 +8599,39 @@ export function App() {
   // coluna do grupo — última mensagem + indicador de mensagem nova.
   const dmThreads = pvThreadsQuery.data?.threads ?? [];
 
-  // Lista de membros agrupada (Task 3): quem está na voz no topo, offline
-  // atrás de um toggle, agrupado pela primeira tag de cada membro.
+  // Caixa de Entrada da barra superior (1.0.16 — Pacote 5): salas com
+  // algo não lido em todos os grupos (sem as silenciadas).
+  const unreadInboxItems = (state?.groups ?? []).flatMap((g) =>
+    g.rooms.filter((r) => r.unread && !r.muted).map((r) => ({ group: g, room: r })),
+  );
+
+  // Lista de membros agrupada (1.0.16 — Pacote 5, igual ao Discord):
+  // "Atividade" no topo (quem tem Rich Presence — jogo/música, dado
+  // real, nunca inventado), depois os grupos de cargo com hoist na
+  // ordem da hierarquia com contagens ao vivo, depois "Disponível" e
+  // "Offline" no fim. Quem está na voz aparece no seu grupo de cargo
+  // (ou em Disponível), com o ponto verde da linha — como no Discord.
   const memberInVoice = (m: (typeof group.members)[number]) =>
     roomParticipants.some((p) => p.displayName === m.name) || (m.isSelf && inThisRoomVoice);
   const byName = (a: (typeof group.members)[number], b: (typeof group.members)[number]) => a.name.localeCompare(b.name);
-  const onlineMembers = [...group.members].sort(byName).filter((m) => memberInVoice(m));
+  const activityMembers = [...group.members].sort(byName).filter((m) => Boolean(m.presence));
   // 1.0.12 (12b): o próprio usuário está sempre online enquanto usa o
-  // app — ele nunca aparece como Offline na própria lista. Quem tem
-  // Rich Presence (jogando) também está online, mesmo fora da voz.
-  const availableMembers = [...group.members].sort(byName).filter((m) => !memberInVoice(m) && (m.isSelf || Boolean(m.presence)));
-  const offlineMembers = [...group.members].sort(byName).filter((m) => !memberInVoice(m) && !m.isSelf && !m.presence);
-  // Lista de membros por cargo (1.0.9, estilo Discord): quem está na voz no
-  // topo; o resto atrás de um toggle, agrupado pelo cargo mais alto, com
-  // cabeçalho de cargo + contagem. Cargo mais alto = primeiro cargo do
-  // membro na ordem de group.roles (position menor = mais alto, já
-  // ordenado pelo servidor). `hoist` separa por cargo: cargos com hoist
+  // app — ele nunca aparece como Offline na própria lista.
+  const onlineMembers = [...group.members].sort(byName).filter((m) => !m.presence && (memberInVoice(m) || m.isSelf));
+  const offlineMembers = [...group.members].sort(byName).filter((m) => !m.presence && !memberInVoice(m) && !m.isSelf);
+  // Agrupamento por cargo com hoist (1.0.9, estilo Discord): cargo mais
+  // alto = primeiro cargo do membro na ordem de group.roles (position
+  // menor = mais alto, já ordenado pelo servidor). Cargos com hoist
   // ganham seção própria; sem hoist, o membro cai na seção geral. Sem
   // cargos no estado (compat), agrupa pela primeira tag, como antes.
-  const offlineShown = offlineOpen ?? onlineMembers.length === 0;
-  const offlineGroups = (() => {
-    type OfflineMember = (typeof offlineMembers)[number];
-    type Section = { key: string; title: string; colorHex: string | null; members: OfflineMember[] };
+  type MemberSection = { key: string; title: string; colorHex: string | null; members: (typeof group.members)[number][] };
+  const groupMembersByRole = (list: (typeof group.members)[number][]): MemberSection[] => {
+    type Section = MemberSection;
     const roles = group.roles ?? [];
     const useRoles = roles.length > 0;
     const sections: Section[] = [];
     const byKey = new Map<string, Section>();
-    const push = (key: string, title: string, colorHex: string | null, m: OfflineMember) => {
+    const push = (key: string, title: string, colorHex: string | null, m: (typeof group.members)[number]) => {
       let sec = byKey.get(key);
       if (!sec) {
         sec = { key, title, colorHex, members: [] };
@@ -7796,7 +8641,7 @@ export function App() {
       sec.members.push(m);
     };
     let generalHasRole = false;
-    for (const m of offlineMembers) {
+    for (const m of list) {
       if (useRoles) {
         const role = roles.find((r) => m.roleIds.includes(r.id)) ?? null;
         if (role && role.hoist) {
@@ -7823,7 +8668,76 @@ export function App() {
     const general = sections.find((s) => s.key === "general");
     if (general) general.title = generalHasRole ? "Geral" : "Sem cargo";
     return sections;
-  })();
+  };
+  const onlineGroups = groupMembersByRole(onlineMembers);
+  const onlineRoleSections = onlineGroups.filter((s) => s.key !== "general");
+  // "Disponível": online sem cargo com hoist (a seção geral do
+  // agrupamento). Quem tem presença está na seção Atividade, não aqui.
+  const availableMembers = onlineGroups.find((s) => s.key === "general")?.members ?? [];
+  const offlineGroups = groupMembersByRole(offlineMembers);
+  const offlineShown = offlineOpen ?? (activityMembers.length + onlineMembers.length === 0);
+  // Cartão de atividade (1.0.16 — Pacote 5, igual ao Discord): fundo de
+  // cartão escuro arredondado, avatar + nome + atividade (Rich Presence
+  // real). A arte como miniatura à direita só aparece quando há dado —
+  // a Rich Presence v1 não tem arte, então não há miniatura (nunca
+  // inventar imagem).
+  const renderActivityCard = (m: (typeof group.members)[number]) => {
+    const mDisplay = displayNameOf(m);
+    // Botão aninhado não vale: o Responder fica fora do botão do cartão,
+    // como irmão dentro do mesmo wrapper.
+    return (
+      <div key={m.id} className="mb-1">
+        <button
+          type="button"
+          onClick={() => {
+            clearHoverCard();
+            setProfileMember(m);
+          }}
+          title={`Ver perfil de ${mDisplay}`}
+          className="w-full text-left rounded-xl bg-black/30 border border-[var(--border)] p-2.5 hover:bg-black/40 transition"
+        >
+          <div className="flex items-center gap-2">
+            <span className="relative shrink-0">
+              {m.isSelf ? (
+                <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} userId={m.userId} round />
+              ) : (
+                <PawnBadge pawn={m.pawn} nickCode={(m as { nickCode?: string | null }).nickCode ?? null} pawnFx={(m as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={m.avatarUrl} userId={m.userId} round />
+              )}
+              <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--surface)] bg-[var(--accent)]" title="Online" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-xs font-bold truncate" style={m.highestRoleColor ? { color: m.highestRoleColor } : undefined}>
+                {mDisplay}
+              </span>
+              {/* Presença rica (1.0.16 — Pacote 10, P1-19): jogo e música em
+                  campo livre, que o usuário escolhe compartilhar. O `name`
+                  legado (atividade de app/bot) continua como "Jogando X". */}
+              {m.presence && (
+                <>
+                  <span className="block text-[11px] text-[#BFE97A]/90 truncate" title={m.presence.game ? `Jogando ${m.presence.game}` : m.presence.music ? `Ouvindo ${m.presence.music}` : `Jogando ${m.presence.name}`}>
+                    {m.presence.game
+                      ? `🎮 Jogando ${m.presence.game}`
+                      : m.presence.music
+                        ? `🎵 Ouvindo ${m.presence.music}`
+                        : `🎮 Jogando ${m.presence.name}`}
+                  </span>
+                  {!m.presence.game && !m.presence.music && m.presence.details && <span className="block text-[11px] text-[var(--dim)] truncate">{m.presence.details}</span>}
+                  {!m.presence.game && !m.presence.music && m.presence.state && <span className="block text-[11px] text-[var(--dim)] truncate">{m.presence.state}</span>}
+                </>
+              )}
+            </span>
+          </div>
+        </button>
+        {/* Responder à atividade (1.0.16 — Pacote 10, P1-19): abre a
+            DM com o membro, como no Discord. */}
+        {m.presence && (m.presence.game || m.presence.music) && !m.isSelf && (
+          <button type="button" onClick={() => openPv(m)} className="text-[11px] text-[var(--accent)] hover:underline px-2.5 pt-0.5" title={`Responder a ${baseMemberName(m.name)} na DM`}>
+            💬 Responder
+          </button>
+        )}
+      </div>
+    );
+  };
   // Linha de membro enxuta: peão + nome + tags pequenas; ações (editar,
   // tags, PV) aparecem no hover/foco, não o tempo todo.
   const renderMemberRow = (m: (typeof group.members)[number], inVoice: boolean) => {
@@ -7892,6 +8806,17 @@ export function App() {
                 frameClassName="w-full"
               />
             </button>
+            {/* Tag do servidor (1.0.16 — Pacote 7): ao lado do nome, como
+                no Discord. Grátis no FinFo — sem boosts. */}
+            {group.tag && (
+              <span
+                className="text-[9px] px-1.5 py-px rounded-full border shrink-0 font-bold"
+                style={{ color: group.tag.color, borderColor: group.tag.color }}
+                title={`Tag do servidor ${group.name}`}
+              >
+                {group.tag.badge} {group.tag.name}
+              </span>
+            )}
             {/* Selos inline (1.0.15, igual ao Discord): Admin/VIP ao lado
                 do nome, não numa linha separada embaixo. */}
             {m.tagIds.length > 0 && (
@@ -7905,6 +8830,18 @@ export function App() {
                     </span>
                   );
                 })}
+              </span>
+            )}
+            {/* Castigo (1.0.16 — P0-4): selo visível só para mods (admin
+                ou quem tem kick/ban/timeout/manageRoles) — o membro
+                comum não vê o ⏱️ dos outros. */}
+            {m.timeoutUntil && m.timeoutUntil > Date.now() &&
+              (isAdminOf(group) || ["kick", "ban", "timeout", "manageRoles"].some((p) => myServerPerms(group).has(p))) && (
+              <span
+                className="shrink-0 text-[11px]"
+                title={`Em castigo até ${new Date(m.timeoutUntil).toLocaleString("pt-BR")}`}
+              >
+                ⏱️
               </span>
             )}
             {inVoice && (
@@ -7922,21 +8859,42 @@ export function App() {
             <p className="text-[11px] text-[#BFE97A]/90 truncate">Online</p>
           )}
           {m.isSelf && profile.statusText && <p className="text-[11px] text-[var(--dim)] italic truncate"><StyledStatus raw={profile.statusText} /></p>}
+          {/* Presença rica (1.0.16 — Pacote 10, P1-19): jogo e música em
+              campo livre, que o usuário escolhe compartilhar. O `name`
+              legado (atividade de app/bot) continua como "Jogando X". */}
           {m.presence && (
-            <p className="text-[11px] text-[#BFE97A]/90 truncate" title={`Jogando ${m.presence.name}`}>
-              🎮 Jogando {m.presence.name}
-              {m.presence.details ? ` — ${m.presence.details}` : ""}
-              {m.presence.state ? ` (${m.presence.state})` : ""}
+            <p className="text-[11px] text-[#BFE97A]/90 truncate" title={m.presence.game ? `Jogando ${m.presence.game}` : m.presence.music ? `Ouvindo ${m.presence.music}` : `Jogando ${m.presence.name}`}>
+              {m.presence.game
+                ? `🎮 Jogando ${m.presence.game}`
+                : m.presence.music
+                  ? `🎵 Ouvindo ${m.presence.music}`
+                  : `🎮 Jogando ${m.presence.name}`}
+              {!m.presence.game && !m.presence.music && m.presence.details ? ` — ${m.presence.details}` : ""}
+              {!m.presence.game && !m.presence.music && m.presence.state ? ` (${m.presence.state})` : ""}
             </p>
           )}
+          {/* Responder à atividade (1.0.16 — Pacote 10, P1-19): abre a
+              DM com o membro, como no Discord. */}
+          {m.presence && (m.presence.game || m.presence.music) && !m.isSelf && (
+            <button type="button" onClick={() => openPv(m)} className="text-[11px] text-[var(--accent)] hover:underline" title={`Responder a ${baseMemberName(m.name)} na DM`}>
+              💬 Responder
+            </button>
+          )}
         </div>
-        <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+        {/* Ações no hover (1.0.16, correção do print): ABSOLUTAS, fora
+            do fluxo — antes ocupavam ~70 px da linha mesmo invisíveis
+            (opacity-0) e, somadas aos selos Admin+VIP, espremiam o
+            botão do nome até ~25 px: o nameplate colapsava numa tirinha
+            de banner e o nome sumia. Agora o nome tem a linha inteira
+            (menos avatar e selos) e os botões flutuam por cima no hover,
+            como no Discord. */}
+        <div className="absolute right-1 top-1/2 -translate-y-1/2 z-20 flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           {m.isSelf && (
             <button type="button" onClick={() => openSettings("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
               ✏️
             </button>
           )}
-          <button type="button" onClick={() => setModal("tags")} title="Gerenciar Tags" aria-label={`Gerenciar tags de ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
+          <button type="button" onClick={() => setModal("tags")} title="Gerenciar Tags" aria-label={`Gerenciar tags de ${baseMemberName(m.name)}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
             🏷️
           </button>
           {!m.isSelf && (
@@ -7948,14 +8906,14 @@ export function App() {
                     if (m.userId) sendFriendRequestByIdMut.mutate(m.userId);
                   }}
                   disabled={sendFriendRequestByIdMut.isPending}
-                  title={`Adicionar ${m.name} como amigo`}
-                  aria-label={`Adicionar ${m.name} como amigo`}
+                  title={`Adicionar ${baseMemberName(m.name)} como amigo`}
+                  aria-label={`Adicionar ${baseMemberName(m.name)} como amigo`}
                   className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10 disabled:opacity-50"
                 >
                   ➕
                 </button>
               )}
-              <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${m.name}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
+              <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${baseMemberName(m.name)}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
                 💬
               </button>
             </>
@@ -8003,6 +8961,13 @@ export function App() {
       <button
         key={g.id}
         type="button"
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.setData("text/plain", g.id);
+          e.dataTransfer.effectAllowed = "move";
+          setDragGroupId(g.id);
+        }}
+        onDragEnd={() => setDragGroupId(null)}
         onClick={() => {
           setNavMode("group");
           selectGroup(g);
@@ -8042,6 +9007,8 @@ export function App() {
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          // Na visualização "ver como cargo" não há gestão de sala.
+          if (preview) return;
           setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
         }}
         className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
@@ -8185,7 +9152,7 @@ export function App() {
                       <>
                         <button
                           type="button"
-                          onClick={() => void voice.join(vRoomId)}
+                          onClick={() => joinVoiceRoom(vRoomId)}
                           disabled={voice.joining}
                           title="Entrar na voz desta sala — o navegador vai pedir permissão para usar o microfone"
                           className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
@@ -8497,8 +9464,12 @@ export function App() {
                           <p className="text-[11px] text-[var(--dim)] mt-0.5">
                             📅 {formatEventTime(ev.startsAt)}
                             {evRoom ? ` · #${evRoom.name}` : ""}
+                            {ev.location ? ` · 📍 ${ev.location}` : ""}
                             {ev.createdByName ? ` · por ${ev.createdByName}` : ""}
                           </p>
+                          {ev.startsAt <= Date.now() && ev.myRsvp !== "none" && (
+                            <p className="text-[11px] font-bold text-rose-300 mt-0.5">🔴 Começou agora — o evento que te interessa está no ar!</p>
+                          )}
                           {ev.description && <p className="text-[11px] text-[var(--dim)] mt-0.5 break-words">{ev.description}</p>}
                           <p className="text-[11px] text-[var(--dim)] mt-1">👥 {ev.rsvpCount} {ev.rsvpCount === 1 ? "confirmou" : "confirmaram"}</p>
                           <div className="flex gap-1 mt-1.5 flex-wrap">
@@ -8545,6 +9516,13 @@ export function App() {
                   >
                     ＋ Criar evento
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setEventsModalOpen(true)}
+                    className="w-full px-3 py-1.5 rounded-lg text-[11px] text-[var(--dim)] hover:text-white hover:bg-white/5"
+                  >
+                    Ver todos os eventos
+                  </button>
                 </div>
               )}
             </section>
@@ -8553,13 +9531,24 @@ export function App() {
 
   return (
     <ZoomContext.Provider value={group.isSupreme || ownedPowerSet.has("zoom")}>
-    <div data-theme={profile.theme} className={`h-screen min-w-[1180px] flex bg-[var(--bg)] text-[var(--text)] overflow-x-auto overflow-y-hidden${showEffects ? "" : " effects-off"}`}>
+    <div data-theme={profile.theme} className={`h-screen min-w-[1180px] flex bg-[var(--bg)] text-[var(--text)] overflow-x-auto overflow-y-hidden${showEffects ? "" : " effects-off"}${textSize === "grande" ? " a11y-text-lg" : textSize === "extra" ? " a11y-text-xl" : ""}${reduceMotion ? " reduce-motion" : ""}${highContrast ? " high-contrast" : ""}`}>
       <div ref={voice.registerAudioHost} className="hidden" aria-hidden="true" />
 
       {/* ===== Coluna de servidores (estilo Discord) ===== */}
       <nav
-        className="w-[72px] shrink-0 bg-black/40 border-r border-[var(--border)] flex flex-col items-center gap-2 py-3 overflow-y-auto custom-scroll"
+        className="w-[85px] shrink-0 bg-black/40 border-r border-[var(--border)] flex flex-col items-center gap-2 py-3 overflow-y-auto custom-scroll"
         aria-label="Servidores (grupos)"
+        onDragOver={(e) => {
+          // Soltar fora de qualquer pasta remove o grupo da pasta.
+          if (dragGroupId) e.preventDefault();
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          const id = e.dataTransfer.getData("text/plain") || dragGroupId;
+          setDragGroupId(null);
+          if (!id) return;
+          moveGroupToFolderMut.mutate({ groupId: id, folderId: null });
+        }}
       >
         <button
           type="button"
@@ -8589,13 +9578,34 @@ export function App() {
         </button>
         <div className="w-8 h-px bg-[var(--border-strong)]" aria-hidden="true" />
         {/* Pastas de grupos (1.0.6): blocos recolhíveis com os ícones
-            dentro; grupos sem pasta ficam fora dos blocos. */}
+            dentro; grupos sem pasta ficam fora dos blocos. Cor da pasta,
+            selo de não lidos e arrastar para fora (1.0.16 — Pacote 10,
+            P1-16): soltar um grupo sobre a pasta move para ela; soltar
+            fora remove da pasta. */}
         {(state?.folders ?? []).map((folder) => {
           const folderGroups = groups.filter((g) => folder.groupIds.includes(g.id));
           if (folderGroups.length === 0) return null;
           const open = foldersOpen[folder.id] ?? true;
+          const folderUnread = folderGroups.some((g) => groupHasUnread(g));
           return (
-            <div key={folder.id} className="flex flex-col items-center gap-1 w-full">
+            <div
+              key={folder.id}
+              className="flex flex-col items-center gap-1 w-full"
+              onDragOver={(e) => {
+                if (dragGroupId) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const id = e.dataTransfer.getData("text/plain") || dragGroupId;
+                setDragGroupId(null);
+                if (!id) return;
+                moveGroupToFolderMut.mutate({ groupId: id, folderId: folder.id });
+              }}
+            >
               <button
                 type="button"
                 onClick={() => {
@@ -8614,12 +9624,16 @@ export function App() {
                   e.preventDefault();
                   setFolderMenu({ x: e.clientX, y: e.clientY, folderId: folder.id, folderName: folder.name });
                 }}
-                title={`${folder.name} — ${open ? "recolher" : "expandir"} (botão direito: renomear/excluir)`}
+                title={`${folder.name} — ${open ? "recolher" : "expandir"} (botão direito: renomear, cor, marcar como lida, excluir)`}
                 aria-label={`Pasta ${folder.name}`}
                 aria-expanded={open}
-                className="w-12 h-12 rounded-2xl bg-[var(--surface-2)] hover:bg-white/10 flex items-center justify-center text-xl transition-all"
+                style={folder.color ? { backgroundColor: folder.color } : undefined}
+                className={`relative w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
+                  folder.color ? "text-white" : "bg-[var(--surface-2)] hover:bg-white/10"
+                }`}
               >
                 {open ? "📂" : "📁"}
+                {folderUnread && <span className="absolute -left-1 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-black/60" title="Mensagens não lidas na pasta" />}
               </button>
               <span className="text-[9px] text-[var(--dim)] max-w-[60px] truncate leading-none">{folder.name}</span>
               {open && folderGroups.map((g) => renderRailGroupButton(g))}
@@ -8648,6 +9662,31 @@ export function App() {
         >
           🔑
         </button>
+        {/* Descubra (1.0.16 — Pacote 5, layout Discord): o FinFo não tem
+            diretório público — grupos são privados e só se entra por
+            convite. A bússola abre a entrada por convite, sem inventar
+            descoberta. */}
+        <button
+          type="button"
+          onClick={() => {
+            setInvitePrefill("");
+            setModal("invite");
+          }}
+          title="Descubra — entrar num grupo com convite"
+          aria-label="Descubra — entrar com convite"
+          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-xl hover:bg-white/10 transition"
+        >
+          🧭
+        </button>
+        <button
+          type="button"
+          onClick={() => setDownloadAppsOpen(true)}
+          title="Baixar apps"
+          aria-label="Baixar apps"
+          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-xl hover:bg-white/10 transition"
+        >
+          ⬇️
+        </button>
         {/* Engrenagem das Configurações do sistema no trilho, embaixo dos
             ícones — o painel inferior do usuário foi removido; a engrenagem
             é o único controle que fica (abre as Configurações). */}
@@ -8665,14 +9704,272 @@ export function App() {
 
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
 
-      {/* ===== Main (4 colunas, sem topbar — 1.0.12, mockup Clean) ===== */}
+      {/* ===== Barra superior fina (1.0.16 — Pacote 5, layout Discord,
+          ~40 px): nome do servidor centralizado (com ícone) e, à direita,
+          "Caixa de Entrada" e "Ajuda". ===== */}
+      <header className="h-10 shrink-0 border-b border-[var(--border)] bg-white/[0.02] flex items-center px-3 relative z-30" aria-label="Barra superior">
+        <div className="flex-1 min-w-0" aria-hidden="true" />
+        <div className="absolute left-1/2 -translate-x-1/2 flex items-center gap-2 min-w-0 max-w-[55%]">
+          {navMode === "friends" ? (
+            <span className="text-base shrink-0" aria-hidden="true">
+              👥
+            </span>
+          ) : (
+            <GroupIcon icon={group.icon} className="text-base shrink-0" imgClassName="w-5 h-5 rounded object-cover" />
+          )}
+          <h1 className="font-bold text-sm truncate">{navMode === "friends" ? "Mensagens diretas" : group.name}</h1>
+        </div>
+        <div className="flex-1 flex items-center justify-end gap-1 min-w-0">
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setInboxOpen((v) => !v);
+                setHelpOpen(false);
+              }}
+              aria-expanded={inboxOpen}
+              aria-label="Caixa de Entrada"
+              title="Caixa de Entrada"
+              className="relative h-8 px-2.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center gap-1.5 text-xs hover:bg-white/10 transition"
+            >
+              📥 <span className="hidden sm:inline">Caixa de Entrada</span>
+              {unreadInboxItems.length > 0 && (
+                <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold flex items-center justify-center">
+                  {unreadInboxItems.length}
+                </span>
+              )}
+            </button>
+            {inboxOpen && (
+              <>
+                <button type="button" aria-label="Fechar caixa de entrada" className="fixed inset-0 z-40 cursor-default" onClick={() => setInboxOpen(false)} />
+                <div className="absolute right-0 top-full mt-2 z-50 w-96 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-2">
+                  <div className="flex items-center gap-2 px-1 py-1">
+                    <input
+                      value={inboxSearch}
+                      onChange={(e) => setInboxSearch(e.target.value)}
+                      type="text"
+                      placeholder="Buscar"
+                      aria-label="Buscar na Caixa de Entrada"
+                      className={`${inputCls} flex-1`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        for (const gid of [...new Set((inboxQuery.data?.unread ?? []).map((i) => i.groupId))]) markGroupReadMut.mutate({ groupId: gid });
+                        void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+                      }}
+                      className="text-[11px] text-[var(--accent)] hover:underline shrink-0"
+                    >
+                      Marcar tudo como lido
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInboxOpen(false);
+                        setNavMode("friends");
+                        setView("arena");
+                        setFriendsTab("pending");
+                      }}
+                      className="text-[11px] text-[var(--accent)] hover:underline shrink-0"
+                    >
+                      Ver pedidos de amizade, {friendRequestsQuery.data?.incoming.length ?? 0}
+                    </button>
+                  </div>
+                  <div className="flex gap-1 px-1 py-1 border-b border-[var(--border)] overflow-x-auto custom-scroll" role="tablist" aria-label="Abas da Caixa de Entrada">
+                    {([
+                      ["unread", "Não lidas"],
+                      ["mentions", "Menções"],
+                      ["favorites", "Favoritos"],
+                      ["reminders", "Lembretes"],
+                      ["scheduled", "Agendado"],
+                    ] as const).map(([tab, label]) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        role="tab"
+                        aria-selected={inboxTab === tab}
+                        onClick={() => setInboxTab(tab)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${inboxTab === tab ? "bg-[var(--accent)]/20 text-[#BFE97A]" : "text-[var(--dim)] hover:text-white hover:bg-white/5"}`}
+                      >
+                        {label}
+                        {tab === "unread" && (inboxQuery.data?.unread.length ?? 0) > 0 && ` (${inboxQuery.data?.unread.length})`}
+                        {tab === "mentions" && (inboxQuery.data?.mentions.length ?? 0) > 0 && ` (${inboxQuery.data?.mentions.length})`}
+                        {tab === "reminders" && (remindersQuery.data?.reminders.filter((r) => r.due).length ?? 0) > 0 && ` (${remindersQuery.data?.reminders.filter((r) => r.due).length})`}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="space-y-1 max-h-80 overflow-y-auto custom-scroll pt-1">
+                    {inboxTab === "unread" && (
+                      <>
+                        {(inboxQuery.data?.unread ?? []).length === 0 ? (
+                          <p className="px-2 py-2 text-xs text-[var(--dim)]">Nada não lido. Quando chegar mensagem nova numa sala, ela aparece aqui.</p>
+                        ) : (
+                          (inboxQuery.data?.unread ?? [])
+                            .filter((i) => !inboxSearch.trim() || i.roomName.toLowerCase().includes(inboxSearch.trim().toLowerCase()) || i.groupName.toLowerCase().includes(inboxSearch.trim().toLowerCase()))
+                            .map((i) => (
+                              <button
+                                key={`${i.groupId}:${i.roomId}`}
+                                type="button"
+                                onClick={() => {
+                                  setInboxOpen(false);
+                                  const g = groups.find((x) => x.id === i.groupId);
+                                  if (g && g.id !== group.id) selectGroup(g);
+                                  setNavMode("group");
+                                  setView("arena");
+                                  setActiveRoomId(i.roomId);
+                                  markRoomReadMut.mutate({ roomId: i.roomId });
+                                }}
+                                className="w-full text-left px-2 py-2 rounded-lg bg-white/5 border border-[var(--border)] hover:bg-white/10"
+                              >
+                                <span className="flex items-center gap-1.5 text-xs font-semibold truncate"># {i.roomName} <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold">{i.unreadCount}</span></span>
+                                <span className="block text-[11px] text-[var(--dim)] truncate">{i.groupName} · {formatMessageTime(i.lastAt, "")}</span>
+                              </button>
+                            ))
+                        )}
+                      </>
+                    )}
+                    {inboxTab === "mentions" && (
+                      <>
+                        {(inboxQuery.data?.mentions ?? []).length === 0 ? (
+                          <p className="px-2 py-2 text-xs text-[var(--dim)]">Ninguém te mencionou por aqui ainda.</p>
+                        ) : (
+                          (inboxQuery.data?.mentions ?? [])
+                            .filter((m) => !inboxSearch.trim() || m.text.toLowerCase().includes(inboxSearch.trim().toLowerCase()) || m.senderName.toLowerCase().includes(inboxSearch.trim().toLowerCase()))
+                            .map((m) => (
+                              <button
+                                key={m.messageId}
+                                type="button"
+                                onClick={() => {
+                                  setInboxOpen(false);
+                                  const g = groups.find((x) => x.id === m.groupId);
+                                  if (g && g.id !== group.id) selectGroup(g);
+                                  setNavMode("group");
+                                  setView("arena");
+                                  setActiveRoomId(m.roomId);
+                                  jumpToMessage(m.messageId);
+                                }}
+                                className="w-full text-left px-2 py-2 rounded-lg bg-white/5 border border-[var(--border)] hover:bg-white/10"
+                              >
+                                <span className="block text-xs font-semibold truncate">{baseMemberName(m.senderName)} <span className="font-normal text-[var(--dim)]">em #{m.roomName} · {m.groupName}</span></span>
+                                <span className="block text-[11px] text-zinc-300 truncate">{m.text}</span>
+                              </button>
+                            ))
+                        )}
+                      </>
+                    )}
+                    {inboxTab === "favorites" && (
+                      <>
+                        {(favoritesQuery.data?.favorites ?? []).length === 0 ? (
+                          <p className="px-2 py-2 text-xs text-[var(--dim)]">Nenhuma mensagem favoritada. Use “Favoritar mensagem” no menu de botão direito de uma mensagem.</p>
+                        ) : (
+                          (favoritesQuery.data?.favorites ?? [])
+                            .filter((f) => !inboxSearch.trim() || f.text.toLowerCase().includes(inboxSearch.trim().toLowerCase()))
+                            .map((f) => (
+                              <div key={`${f.kind}:${f.messageId}`} className="px-2 py-2 rounded-lg bg-white/5 border border-[var(--border)]">
+                                <p className="text-xs font-semibold truncate">{f.senderName ? baseMemberName(f.senderName) : "Conversa privada"}{f.roomName ? ` · #${f.roomName}` : ""}</p>
+                                <p className="text-[11px] text-zinc-300 truncate">{f.text || "📷 Print"}</p>
+                                <p className="text-[10px] text-[var(--dim)] mt-0.5">{formatMessageTime(f.createdAt, "")}</p>
+                              </div>
+                            ))
+                        )}
+                      </>
+                    )}
+                    {inboxTab === "reminders" && (
+                      <>
+                        {(remindersQuery.data?.reminders ?? []).length === 0 ? (
+                          <p className="px-2 py-2 text-xs text-[var(--dim)]">Nenhum lembrete. Use “Criar lembrete” no menu de botão direito de uma mensagem.</p>
+                        ) : (
+                          (remindersQuery.data?.reminders ?? [])
+                            .filter((r) => !inboxSearch.trim() || r.text.toLowerCase().includes(inboxSearch.trim().toLowerCase()))
+                            .map((r) => (
+                              <div key={r.id} className="px-2 py-2 rounded-lg bg-white/5 border border-[var(--border)] flex items-start gap-2">
+                                <span className="text-sm" aria-hidden="true">{r.due ? "⏰" : "🔔"}</span>
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[11px] text-zinc-300 truncate">{r.text || "📷 Print"}</p>
+                                  <p className={`text-[10px] mt-0.5 ${r.due ? "text-amber-300 font-semibold" : "text-[var(--dim)]"}`}>
+                                    {r.due ? "Venceu — hora de rever esta mensagem" : `Lembrar em ${formatMessageTime(new Date(r.remindAt).toISOString(), "")}`}
+                                  </p>
+                                </div>
+                                <button type="button" onClick={() => deleteReminderMut.mutate(r.id)} aria-label="Apagar lembrete" className="text-[var(--dim)] hover:text-white text-xs px-1 shrink-0">✕</button>
+                              </div>
+                            ))
+                        )}
+                      </>
+                    )}
+                    {inboxTab === "scheduled" && (
+                      <p className="px-2 py-2 text-xs text-[var(--dim)]">Nenhuma mensagem agendada. O FinFo ainda não tem mensagens agendadas — esta aba fica vazia até o recurso existir.</p>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setHelpOpen((v) => !v);
+                setInboxOpen(false);
+              }}
+              aria-expanded={helpOpen}
+              aria-label="Ajuda"
+              title="Ajuda"
+              className="h-8 px-2.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center gap-1.5 text-xs hover:bg-white/10 transition"
+            >
+              ❓ <span className="hidden sm:inline">Ajuda</span>
+            </button>
+            {helpOpen && (
+              <>
+                <button type="button" aria-label="Fechar ajuda" className="fixed inset-0 z-40 cursor-default" onClick={() => setHelpOpen(false)} />
+                <div className="absolute right-0 top-full mt-2 z-50 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-3 space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Ajuda rápida</p>
+                  <ul className="text-xs text-zinc-300 space-y-1 leading-relaxed">
+                    <li>• 1 clique num canal de voz seleciona; duplo clique entra na voz.</li>
+                    <li>• Botão direito numa mensagem, sala ou membro abre o menu.</li>
+                    <li>• Clique no seu avatar (canto inferior esquerdo) para gerenciar perfil e status.</li>
+                    <li>• Ctrl+K — troca rápida entre grupos, DMs e canais.</li>
+                    <li>• Grupos são privados: só se entra por convite.</li>
+                  </ul>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHelpOpen(false);
+                      openSettings("general");
+                    }}
+                    className={btnPrimary}
+                  >
+                    ⚙️ Abrir Configurações
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Barra "Vendo como" (1.0.16 — Pacote 6, P0-11): só visualização —
+          a lista de canais já foi recalculada; "Desativar" volta ao normal. */}
+      {preview && group && preview.groupId === group.id && (
+        <div className="shrink-0 bg-[#5865F2] text-white px-3 py-1.5 flex items-center gap-2 text-xs" role="status" aria-label="Visualização como cargo ativa">
+          <span aria-hidden="true">👁</span>
+          <span className="truncate">
+            Vendo como: <strong>{preview.roleNames.length > 0 ? preview.roleNames.join(", ") : "@everyone (sem cargos)"}</strong>
+            {preview.visibleRoomIds.size === 0 && " — nenhum canal visível com estes cargos"}
+          </span>
+          <span className="flex-1" />
+          <button type="button" onClick={() => setPreview(null)} className="shrink-0 px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 font-semibold">
+            Desativar
+          </button>
+        </div>
+      )}
+
+      {/* ===== Main (1.0.16 — Pacote 5, layout Discord): barra de canais
+          ~290 px + chat flexível + lista de membros ~250 px; as duas
+          laterais são redimensionáveis pelo divisor arrastável. ===== */}
       {view === "arena" || view === "voice" ? (
-        <main
-          className="flex-1 grid min-h-0"
-          style={{ gridTemplateColumns: navMode === "friends" || stageExpanded || !membersOpen ? "248px 1fr" : "248px 1fr 236px" }}
-        >
+        <main className="flex-1 flex min-h-0">
           {/* --- Left rail: rooms + group --- */}
-          <div className="flex flex-col min-h-0 bg-[var(--surface-2)] border-r border-[var(--border)] overflow-visible">
+          <div className="flex flex-col min-h-0 bg-[var(--surface-2)] border-r border-[var(--border)] overflow-visible shrink-0" style={{ width: channelWidth }}>
             {navMode === "friends" ? (
               <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center gap-2 shrink-0">
                 <span className="text-base" aria-hidden="true">
@@ -8705,63 +10002,181 @@ export function App() {
                   <>
                     <button type="button" aria-label="Fechar menu de grupos" className="fixed inset-0 z-10 cursor-default" onClick={() => setGroupMenuOpen(false)} />
                     <div className="absolute left-0 mt-2 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] shadow-2xl p-2 z-20">
-                      <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] flex items-center justify-between">
-                        <span>Grupos Privados</span>
-                        <span>Convite Obrigatório</span>
-                      </div>
-                      <div className="space-y-1 max-h-72 overflow-y-auto custom-scroll my-1">
-                        {groups.map((g) => (
-                          <button
-                            key={g.id}
-                            type="button"
-                            onClick={() => selectGroup(g)}
-                            className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center justify-between transition ${g.id === group.id ? "bg-white/10 font-semibold" : "hover:bg-white/5 text-[var(--dim)] hover:text-white"}`}
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <GroupIcon icon={g.icon} imgClassName="w-5 h-5 rounded object-cover" />
-                              <span className="truncate">{g.name}</span>
-                            </span>
-                            <span className="flex items-center gap-1 shrink-0">
-                              {g.isSupreme && <span>👑</span>}
-                              <span>{g.unlocked ? "🔓" : "🔒"}</span>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                      <div className="pt-1.5 mt-1.5 border-t border-[var(--border)] grid grid-cols-2 gap-1.5">
-                        <button type="button" onClick={() => { setGroupMenuOpen(false); setModal("createGroup"); }} className={btnPrimary}>
-                          + Criar Grupo
-                        </button>
-                        <button type="button" onClick={() => { setGroupMenuOpen(false); setInvitePrefill(""); setModal("invite"); }} className={btnGhost}>
-                          🔑 Usar Convite
-                        </button>
-                      </div>
-                      {amAdmin && (
-                        <div className="pt-1.5 mt-1.5 border-t border-[var(--border)]">
-                          {confirmDeleteGroup ? (
-                            <div className="space-y-1.5">
-                              <p className="px-2.5 text-xs text-rose-300 font-semibold">Excluir “{group.name}” para todo mundo? Não dá para desfazer.</p>
-                              <div className="grid grid-cols-2 gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => deleteGroupMut.mutate()}
-                                  disabled={deleteGroupMut.isPending}
-                                  className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
-                                >
-                                  {deleteGroupMut.isPending ? "Excluindo…" : "Sim, excluir"}
-                                </button>
-                                <button type="button" onClick={() => setConfirmDeleteGroup(false)} className={btnGhost}>
-                                  Cancelar
-                                </button>
+                      {/* Perfil do servidor (1.0.16 — P0-13, Pacote 4):
+                          cartão do grupo ao clicar no nome dele — faixa,
+                          descrição e tags. Só aparece quando o grupo tem
+                          pelo menos um dos três preenchidos. */}
+                      {(group.description || group.bannerColor || (group.features ?? []).length > 0) && (
+                        <div className="rounded-xl overflow-hidden border border-[var(--border)] mb-2">
+                          {group.bannerColor && <div className="h-2" style={{ backgroundColor: group.bannerColor }} />}
+                          <div className="p-2.5 bg-black/25 space-y-1">
+                            <p className="text-sm font-bold flex items-center gap-1.5">
+                              <GroupIcon icon={group.icon} className="text-base" imgClassName="w-6 h-6 rounded-md object-cover" /> {group.name}
+                            </p>
+                            {group.description && <p className="text-xs text-[var(--dim)] whitespace-pre-wrap break-words">{group.description}</p>}
+                            {(group.features ?? []).length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {group.features.map((f) => (
+                                  <span key={f} className="px-2 py-0.5 rounded-full bg-white/5 border border-[var(--border)] text-[11px]">{f}</span>
+                                ))}
                               </div>
-                            </div>
-                          ) : (
-                            <button type="button" onClick={() => setConfirmDeleteGroup(true)} className="w-full text-left px-2.5 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/15">
-                              🗑️ Excluir grupo
-                            </button>
-                          )}
+                            )}
+                          </div>
                         </div>
                       )}
+                      {/* Menu do servidor (1.0.16 — Pacote 7, igual ao
+                          Discord, seções 4–5 da inspeção): itens nesta
+                          ordem exata. SEM "Impulso de servidor" — fora do
+                          escopo por decisão do Allef (não há boosts no
+                          FinFo). A troca de grupo continua no trilho
+                          (85 px); "Criar grupo" e "Usar convite" continuam
+                          no "+" e no "Descubra" do trilho. */}
+                      <div className="space-y-0.5" role="menu" aria-label={`Menu do servidor ${group.name}`}>
+                        {(isAdminOf(group) || myServerPerms(group).has("createInvite")) && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => { setGroupMenuOpen(false); setInvitePrefill(""); setModal("invite"); }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                          >
+                            👤➕ Convidar para o servidor
+                          </button>
+                        )}
+                        {(isAdminOf(group) || canEditTagsOf(group)) && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => { setGroupMenuOpen(false); openServerSettings(group); }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                          >
+                            ⚙️ Config. do servidor
+                          </button>
+                        )}
+                        {(isAdminOf(group) || myServerPerms(group).has("manageChannels")) && (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => { setGroupMenuOpen(false); setEditingRoomId(null); setModal("room"); }}
+                              className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                            >
+                              ＋ Criar canal
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => { setGroupMenuOpen(false); setCategoryModalGroup(group); setCategoryName(""); }}
+                              className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                            >
+                              📁 Criar categoria
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setGroupMenuOpen(false); openEventModal(group); }}
+                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                        >
+                          📅 Criar evento
+                        </button>
+                        {/* Central do Servidor (1.0.16 — Pacote 10, P1-18). */}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setGroupMenuOpen(false); setServerHubGroup(group); }}
+                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                        >
+                          🏠 Central do Servidor
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setGroupMenuOpen(false); setAppsDirectoryOpen(true); }}
+                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                        >
+                          ▦ Diretório de Apps
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setGroupMenuOpen(false); setServerNotifGroup(group); }}
+                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                        >
+                          🔔 Config. de notificação
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setGroupMenuOpen(false); openSettings("privacy"); }}
+                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                        >
+                          🔒 Config. de privacidade
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setGroupMenuOpen(false); openServerProfile(group); }}
+                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                        >
+                          ✏️ Editar perfil por servidor
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={group.mySettings?.hideMutedChannels ?? false}
+                          onClick={() => setHideMutedChannelsMut.mutate({ groupId: group.id, hide: !(group.mySettings?.hideMutedChannels ?? false) })}
+                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5 flex items-center gap-2"
+                        >
+                          <span className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] shrink-0 ${(group.mySettings?.hideMutedChannels ?? false) ? "bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-ink)]" : "border-[var(--border-strong)]"}`}>
+                            {(group.mySettings?.hideMutedChannels ?? false) ? "✓" : ""}
+                          </span>
+                          🙈 Ocultar canais silenciados
+                        </button>
+                        <div>
+                          <button
+                            type="button"
+                            aria-expanded={serverMenuCopyOpen}
+                            onClick={() => setServerMenuCopyOpen((v) => !v)}
+                            className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5 flex items-center justify-between"
+                          >
+                            <span>📋 Copiar informações do servidor</span>
+                            <span className="text-[var(--dim)]">{serverMenuCopyOpen ? "▾" : "▸"}</span>
+                          </button>
+                          {serverMenuCopyOpen && (
+                            <div className="ml-4 space-y-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(group.id).catch(() => undefined);
+                                  notify("ID do servidor copiado.");
+                                  setGroupMenuOpen(false);
+                                }}
+                                className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                              >
+                                Copiar ID do servidor
+                              </button>
+                              {isImageIcon(group.icon) ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(group.icon).catch(() => undefined);
+                                    notify("Link da imagem do ícone copiado.");
+                                    setGroupMenuOpen(false);
+                                  }}
+                                  className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                                >
+                                  Copiar link da imagem do ícone do servidor
+                                </button>
+                              ) : (
+                                <p className="px-2.5 py-2 text-[11px] text-[var(--dim)] leading-relaxed">
+                                  O ícone deste grupo é um emoji — não há link de imagem para copiar.
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   </>
                 )}
@@ -8828,71 +10243,16 @@ export function App() {
             )}
             {navMode === "group" && (
             <section className="p-2 flex flex-col min-h-0 flex-1 overflow-y-auto custom-scroll" aria-label="Canais do grupo">
-              {/* Canais de texto (modelo Discord): cada sala é um canal de
-                  texto — clicar abre o chat da sala, como antes. */}
-              <button
-                type="button"
-                onClick={() => setRoomsOpen((v) => !v)}
-                aria-expanded={roomsOpen}
-                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
-              >
-                <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Canais de texto</span>
-              </button>
-              {roomsOpen && (
-              <div className="space-y-0.5">
-                {(() => {
-                  // Categorias (1.0.6): salas sem categoria ficam no topo,
-                  // sem cabeçalho; cada categoria tem cabeçalho recolhível.
-                  // Salas silenciadas somem quando "Ocultar canais
-                  // silenciados" está ligado no grupo.
-                  const hideMuted = group.mySettings?.hideMutedChannels ?? false;
-                  const visible = group.rooms.filter((r) => !(hideMuted && r.muted) && (roomSearch.trim() === "" || r.name.toLowerCase().includes(roomSearch.trim().toLowerCase())));
-                  const catIds = new Set((group.categories ?? []).map((c) => c.id));
-                  const uncat = visible.filter((r) => !r.categoryId || !catIds.has(r.categoryId));
-                  const cats = (group.categories ?? []).map((c) => ({ ...c, rooms: visible.filter((r) => r.categoryId === c.id) }));
-                  // Categorias vazias TAMBÉM renderizam (cabeçalho com
-                  // contador 0): sem isso, criar uma categoria não mostra
-                  // nada até mover uma sala para ela — o usuário acha que
-                  // a criação falhou (achado no smoke Electron 1.0.6).
-                  return (
-                    <>
-                      {uncat.map((r) => renderTextRoomButton(r))}
-                      {cats.map((c) => {
-                        const open = categoriesOpen[c.id] ?? true;
-                        return (
-                          <div key={c.id}>
-                            <button
-                              type="button"
-                              onClick={() => setCategoriesOpen((prev) => ({ ...prev, [c.id]: !open }))}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                if (canEditTagsOf(group)) setCategoryMenu({ x: e.clientX, y: e.clientY, groupId: group.id, categoryId: c.id, categoryName: c.name });
-                              }}
-                              aria-expanded={open}
-                              className="w-full px-2 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
-                            >
-                              <span><span className="text-[9px] mr-1">{open ? "▾" : "▸"}</span>{c.name}</span>
-                            </button>
-                            {open && c.rooms.map((r) => renderTextRoomButton(r))}
-                          </div>
-                        );
-                      })}
-                    </>
-                  );
-                })()}
-              </div>
-              )}
-              <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-1.5 mb-1 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)] shrink-0">
-                ＋ Nova sala
-              </button>
-              {/* Canais de voz (modelo Discord): a mesma sala aparece como
-                  canal de voz — clicar entra SÓ na voz, sem trocar o chat
-                  de texto. Texto e voz são independentes: o chat continua
-                  na sala de texto atual, e a voz vai para a sala clicada.
-                  Embaixo de cada canal, quem está conectado nele (avatar,
-                  falando, mutado, transmitindo), como no Discord. A sala
-                  atual usa os participantes ao vivo; as outras usam o
-                  retrato do servidor (state.rooms[].voice). */}
+              {/* Canais de voz NO TOPO da sidebar (1.0.16 — Pacote 5,
+                  layout Discord): voz em destaque no topo, texto abaixo.
+                  A mesma sala aparece como canal de voz — clicar entra
+                  SÓ na voz, sem trocar o chat de texto. Texto e voz são
+                  independentes: o chat continua na sala de texto atual, e
+                  a voz vai para a sala clicada. Embaixo de cada canal,
+                  quem está conectado nele (avatar, falando, mutado,
+                  transmitindo), como no Discord. A sala atual usa os
+                  participantes ao vivo; as outras usam o retrato do
+                  servidor (state.rooms[].voice). */}
               <button
                 type="button"
                 onClick={() => setVoiceRoomsOpen((v) => !v)}
@@ -8903,10 +10263,15 @@ export function App() {
               </button>
               {voiceRoomsOpen && (
               <div className="space-y-0.5">
-                {group.rooms.map((r) => {
+                {group.rooms.filter((r) => !preview || preview.groupId !== group.id || preview.visibleRoomIds.has(r.id)).map((r) => {
                   const rAllowed = canAccessRoom(group, r);
                   const isCurrentVoice = voice.voiceRoomId === r.id;
                   const occupants = isCurrentVoice ? roomParticipants : r.voice;
+                  // Cronômetro da chamada (1.0.16 — Pacote 5): da sala
+                  // atual, o início ao vivo do useVoice (heartbeat);
+                  // das outras, o início do estado (getState, 8 s).
+                  // Sem início real, sem cronômetro — nunca inventado.
+                  const callStartedAt = isCurrentVoice ? voice.voiceStartedAt : (r.voiceStartedAt ?? null);
                   return (
                     <div key={r.id}>
                       <button
@@ -8921,25 +10286,34 @@ export function App() {
                         }}
                         onDoubleClick={() => {
                           setSelectedVoiceRoomId(r.id);
-                          if (!isCurrentVoice) void voice.join(r.id);
+                          if (!isCurrentVoice) joinVoiceRoom(r.id);
                         }}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" && !isCurrentVoice) {
                             e.preventDefault();
                             setSelectedVoiceRoomId(r.id);
-                            void voice.join(r.id);
+                            joinVoiceRoom(r.id);
                           }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
+                          // Na visualização "ver como cargo" não há gestão de sala.
+                          if (preview) return;
                           setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
                         }}
                         title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Clique para selecionar • Duplo clique (ou Enter) para entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
                         className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-[var(--border)] text-white font-semibold" : selectedVoiceRoomId === r.id ? "bg-white/5 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""}`}
                       >
-                        <span>{r.restricted && !rAllowed ? "🔒" : "🔊"}</span>
+                        {/* Alto-falante verde (1.0.16 — Pacote 5, igual ao
+                            Discord): verde com chamada ativa, cinza sem. */}
+                        {r.restricted && !rAllowed ? (
+                          <span>🔒</span>
+                        ) : (
+                          <SpeakerIcon className={`w-4 h-4 shrink-0 ${occupants.length > 0 ? "text-[#3BA55D]" : "text-[var(--dim)]"}`} />
+                        )}
                         <span className="truncate flex-1">{r.name}</span>
                         {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" title="Você está aqui" />}
+                        {callStartedAt !== null && occupants.length > 0 && <VoiceCallTimer startedAt={callStartedAt} />}
                         {occupants.length > 0 && (
                           <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentVoice ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-[var(--accent)]/15 text-[#BFE97A]"}`}>
                             {occupants.length}
@@ -8953,6 +10327,11 @@ export function App() {
                             const occMember = memberForParticipant(p);
                             const occName = occMember ? displayNameOf(occMember).split(" ")[0] : p.displayName.split(" ")[0];
                             const connState = isCurrentVoice ? voice.peerConnStates[p.peerId] : undefined;
+                            // Ensurdecido é local (1.0.16 — Pacote 5): só a
+                            // minha linha mostra "Áudio desativado" — o
+                            // servidor não guarda deafen dos outros.
+                            const isSelfPeer = isCurrentVoice && p.peerId === voice.peerId;
+                            const audioOff = isSelfPeer && voice.deafened;
                             return (
                               <div
                                 key={p.peerId}
@@ -8977,11 +10356,11 @@ export function App() {
                                       <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
                                     );
                                   })()}
-                                  {p.muted && (
-                                    <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#3A2326] border border-[var(--surface)] flex items-center justify-center text-rose-400" title="Microfone silenciado">
+                                  {p.muted || audioOff ? (
+                                    <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#3A2326] border border-[var(--surface)] flex items-center justify-center text-rose-400" title={audioOff ? "Áudio desativado" : "Microfone silenciado"}>
                                       <MicOffIcon className="w-2.5 h-2.5" />
                                     </span>
-                                  )}
+                                  ) : null}
                                 </span>
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-1.5">
@@ -8997,11 +10376,15 @@ export function App() {
                                     <span className="truncate">{occName}</span>
                                     {p.sharing && <span title="Transmitindo tela" className="shrink-0 leading-none">🖥️</span>}
                                   </div>
-                                  {/* Texto de estado embaixo do nome (1.0.15,
-                                      validado no Discord): "Silenciado(a)"
-                                      quando mutado. "Conectado em outro
-                                      cliente" não existe no FinFo. */}
+                                  {/* Texto de estado embaixo do nome
+                                      (1.0.15/1.0.16, validado no Discord):
+                                      "Silenciado(a)" quando mutado,
+                                      "Áudio desativado" quando ensurdecido
+                                      (só a minha linha — deafen é local).
+                                      "Conectado em outro cliente" não
+                                      existe no FinFo. */}
                                   {p.muted && <p className="text-[11px] text-rose-300/90 truncate">Silenciado(a)</p>}
+                                  {audioOff && <p className="text-[11px] text-rose-300/90 truncate">🔇 Áudio desativado</p>}
                                 </div>
                               </div>
                             );
@@ -9013,18 +10396,97 @@ export function App() {
                 })}
               </div>
               )}
+              {/* Canais de texto (modelo Discord): cada sala é um canal de
+                  texto — clicar abre o chat da sala, como antes. */}
+              <button
+                type="button"
+                onClick={() => setRoomsOpen((v) => !v)}
+                aria-expanded={roomsOpen}
+                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
+              >
+                <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Canais de texto</span>
+              </button>
+              {roomsOpen && (
+              <div className="space-y-0.5">
+                {(() => {
+                  // Categorias (1.0.6): salas sem categoria ficam no topo,
+                  // sem cabeçalho; cada categoria tem cabeçalho recolhível.
+                  // Salas silenciadas somem quando "Ocultar canais
+                  // silenciados" está ligado no grupo.
+                  const hideMuted = group.mySettings?.hideMutedChannels ?? false;
+                  const visible = group.rooms.filter((r) => (!preview || preview.groupId !== group.id || preview.visibleRoomIds.has(r.id)) && !(hideMuted && r.muted) && (roomSearch.trim() === "" || r.name.toLowerCase().includes(roomSearch.trim().toLowerCase())));
+                  const catIds = new Set((group.categories ?? []).map((c) => c.id));
+                  const uncat = visible.filter((r) => !r.categoryId || !catIds.has(r.categoryId));
+                  const cats = (group.categories ?? []).map((c) => ({ ...c, rooms: visible.filter((r) => r.categoryId === c.id) }));
+                  // Categorias vazias TAMBÉM renderizam (cabeçalho com
+                  // contador 0): sem isso, criar uma categoria não mostra
+                  // nada até mover uma sala para ela — o usuário acha que
+                  // a criação falhou (achado no smoke Electron 1.0.6).
+                  return (
+                    <>
+                      {uncat.map((r) => renderTextRoomButton(r))}
+                      {cats.map((c) => {
+                        const open = categoriesOpen[c.id] ?? true;
+                        return (
+                          <div key={c.id}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = !open;
+                                setCategoriesOpen((prev) => ({ ...prev, [c.id]: next }));
+                                // Colapso sincronizado (1.0.16 — Pacote 10,
+                                // P1-17): grava no servidor para os outros
+                                // clientes verem o mesmo colapso.
+                                setCategoryCollapsedMut.mutate({ groupId: group.id, categoryId: c.id, collapsed: !next });
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                if (canEditTagsOf(group)) setCategoryMenu({ x: e.clientX, y: e.clientY, groupId: group.id, categoryId: c.id, categoryName: c.name });
+                              }}
+                              aria-expanded={open}
+                              className="w-full px-2 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
+                            >
+                              <span><span className="text-[9px] mr-1">{open ? "▾" : "▸"}</span>{c.name}</span>
+                            </button>
+                            {open && c.rooms.map((r) => renderTextRoomButton(r))}
+                          </div>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
+              </div>
+              )}
+              {(!preview || preview.groupId !== group.id) && (
+                <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-1.5 mb-1 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)] shrink-0">
+                  ＋ Nova sala
+                </button>
+              )}
             </section>
             )}
 
+            {/* Botão "Eventos" na sidebar (1.0.16 — Pacote 5, layout
+                Discord): a seção de eventos volta para a barra de canais
+                (estava só na view "Voz & Tela" desde o mockup Clean). */}
+            {navMode === "group" && renderEventsSection()}
 
 
             {navMode === "friends" && (
-              <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Amigos e conversas">
+              <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Canais privados">
+                <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Canais privados</p>
+                <input
+                  value={friendsSearch}
+                  onChange={(e) => setFriendsSearch(e.target.value)}
+                  type="text"
+                  placeholder="Encontre ou comece uma conversa"
+                  aria-label="Encontre ou comece uma conversa"
+                  className={`${inputCls} mb-1.5`}
+                />
                 <div className="space-y-1">
                   {(
                     [
-                      ["all", "👥 Todos os amigos"],
-                      ["online", "🟢 Online"],
+                      ["all", "👥 Amigos"],
+                      ["online", "🟢 Disponível"],
                       ["pending", "📩 Pedidos"],
                       ["add", "➕ Adicionar amigo"],
                     ] as const
@@ -9032,7 +10494,7 @@ export function App() {
                     <button
                       key={tab}
                       type="button"
-                      onClick={() => setFriendsTab(tab)}
+                      onClick={() => { setFriendsTab(tab); setView("arena"); }}
                       className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${
                         friendsTab === tab ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
                       }`}
@@ -9046,21 +10508,67 @@ export function App() {
                     </button>
                   ))}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setFriendsDmOpen((v) => !v)}
-                  aria-expanded={friendsDmOpen}
-                  className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between mt-2"
-                >
-                  <span><span className="text-[9px] mr-1">{friendsDmOpen ? "▾" : "▸"}</span>Conversas</span>
-                  <span>{dmThreads.length}</span>
-                </button>
+                <div className="flex items-center justify-between mt-2">
+                  <button
+                    type="button"
+                    onClick={() => setFriendsDmOpen((v) => !v)}
+                    aria-expanded={friendsDmOpen}
+                    className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center gap-1"
+                  >
+                    <span><span className="text-[9px] mr-1">{friendsDmOpen ? "▾" : "▸"}</span>Mensagens diretas</span>
+                    <span>{dmThreads.length}</span>
+                  </button>
+                  <span className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setNewGroupDmOpen(true)}
+                      title="Mais opções"
+                      aria-label="Mais opções de mensagens diretas"
+                      className="w-6 h-6 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/10"
+                    >
+                      …
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDmCreateOpen((v) => !v)}
+                      title="Criar mensagem"
+                      aria-label="Criar mensagem"
+                      aria-expanded={dmCreateOpen}
+                      className="w-6 h-6 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/10"
+                    >
+                      ＋
+                    </button>
+                  </span>
+                </div>
+                {dmCreateOpen && (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2 space-y-1 mb-1" aria-label="Criar mensagem">
+                    <p className="text-[11px] font-semibold text-[var(--dim)] px-1">Escolha um amigo para conversar:</p>
+                    {(friendsQuery.data?.friends ?? []).length === 0 && (
+                      <p className="text-[11px] text-[var(--dim)] px-1 py-1">Você ainda não tem amigos. Adicione um amigo primeiro.</p>
+                    )}
+                    {(friendsQuery.data?.friends ?? []).map((f) => (
+                      <button
+                        key={f.userId}
+                        type="button"
+                        onClick={() => {
+                          setDmCreateOpen(false);
+                          openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, rulesAccepted: false, verified: false });
+                        }}
+                        className="w-full text-left px-2 py-1.5 rounded-lg text-xs hover:bg-white/10 truncate"
+                      >
+                        💬 {f.displayName}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {friendsDmOpen && (
                 <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
                   {dmThreads.length === 0 && (
                     <p className="text-[11px] text-[var(--muted)] px-2 py-1">Nenhuma conversa ainda. Adicione um amigo e toque em 💬 Conversar.</p>
                   )}
-                  {dmThreads.map(renderDmThread)}
+                  {dmThreads
+                    .filter((t) => !friendsSearch.trim() || t.peerName.toLowerCase().includes(friendsSearch.trim().toLowerCase()) || t.lastText.toLowerCase().includes(friendsSearch.trim().toLowerCase()))
+                    .map(renderDmThread)}
                 </div>
                 )}
               </section>
@@ -9209,8 +10717,20 @@ export function App() {
             </div>
           </div>
 
+          {/* Divisor arrastável (1.0.16 — Pacote 5): barra de canais
+              redimensionável, como no Discord. */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Redimensionar barra de canais"
+            title="Arraste para redimensionar a barra de canais"
+            onMouseDown={startSidebarResize("channels")}
+            className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--accent)]/50 active:bg-[var(--accent)] transition-colors"
+          />
+
           {/* --- Center: Amigos ou sala ativa --- */}
           {navMode === "friends" ? (
+            <div className="flex flex-1 min-w-0 gap-3 pr-3 py-3">
             <FriendsCenter
               friends={friendsQuery.data?.friends ?? []}
               incoming={friendRequestsQuery.data?.incoming ?? []}
@@ -9228,10 +10748,65 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, rulesAccepted: false, verified: false })}
+              onNewGroupDm={() => setNewGroupDmOpen(true)}
             />
+            {/* Painel direito "Ativo agora" (1.0.16 — PACOTE 8, igual ao
+                do Discord): cartões de quem está em voz, com avatares —
+                dados reais da presença de voz dos grupos. */}
+            <aside className="w-[250px] shrink-0 bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0" aria-label="Ativo agora">
+              <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0">
+                <h2 className="font-bold text-base">Ativo agora</h2>
+              </div>
+              <div className="flex-1 overflow-y-auto custom-scroll p-3 space-y-2 min-h-0">
+                {(() => {
+                  const inVoiceFriends = (friendsQuery.data?.friends ?? []).filter((f) => f.inVoice);
+                  if (inVoiceFriends.length === 0) {
+                    return <p className="text-xs text-[var(--dim)]">Nenhum amigo em voz agora.</p>;
+                  }
+                  return inVoiceFriends.map((f) => {
+                    let where: string | null = null;
+                    for (const g of state?.groups ?? []) {
+                      for (const r of g.rooms) {
+                        if (r.voice.some((v) => v.displayName === f.displayName)) {
+                          where = `${g.name}, ${r.name}`;
+                          break;
+                        }
+                      }
+                      if (where) break;
+                    }
+                    const fSrc = resolveAvatarUrl(f.avatarUrl) ?? defaultAvatarUrlForUser(f.userId);
+                    return (
+                      <div key={f.userId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+                        <div className="flex items-center gap-2">
+                          <span className="relative w-9 h-9 rounded-full shrink-0">
+                            {fSrc ? (
+                              <img src={fSrc} alt="" className="w-9 h-9 rounded-full object-cover" />
+                            ) : (
+                              <span className="w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center font-bold">
+                                {f.displayName.charAt(0).toUpperCase()}
+                              </span>
+                            )}
+                            <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] bg-[var(--accent)]" title="Online" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-bold truncate">{f.displayName}</p>
+                            <p className="text-[11px] text-[var(--dim)] truncate">Em um canal de voz</p>
+                          </div>
+                        </div>
+                        {where && <p className="text-[11px] text-[var(--dim)] mt-1.5 truncate">{where}</p>}
+                        <button type="button" onClick={() => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, rulesAccepted: false, verified: false })} className={`${btnPrimary} text-xs px-3 py-1.5 mt-2 w-full`}>
+                          💬 Mensagem
+                        </button>
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+            </aside>
+            </div>
           ) : (
-          <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative" aria-label="Sala ativa">
+          <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative flex-1 min-w-0" aria-label="Sala ativa">
             {view === "voice" ? (
               <>
                 <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0 flex items-center gap-2">
@@ -9403,7 +10978,7 @@ export function App() {
                 e o resto vivem em botões de ícone / menu "···". */}
             <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] space-y-2.5 shrink-0 relative">
               <div className="flex items-center gap-2">
-                <span className="text-base shrink-0">{room.restricted ? (allowed ? "🔓" : "🔒") : "💬"}</span>
+                <span className="text-base font-bold text-[var(--dim)] shrink-0" aria-hidden="true">#</span>
                 <h2 className="font-bold text-[15px] truncate min-w-0">{room.name}</h2>
                 {inThisRoomVoice ? (
                   <span className="flex items-center gap-1 text-[11px] text-[#76B900] font-semibold shrink-0">
@@ -9413,6 +10988,171 @@ export function App() {
                   <span className="text-[11px] text-[var(--dim)] shrink-0">🎙️ {room?.voice.length} na voz</span>
                 ) : null}
                 <div className="ml-auto flex items-center gap-1 shrink-0">
+                  {/* Tópicos (1.0.16 — Pacote 7, igual ao Discord): abre o
+                      painel de tópicos — o CONTEÚDO é o Pacote 8; aqui o
+                      botão abre o painel com o estado honesto atual. */}
+                  <button
+                    type="button"
+                    onClick={() => { const next = !topicsOpen; closeHeaderPanels(); setTopicsOpen(next); }}
+                    aria-expanded={topicsOpen}
+                    title="Tópicos"
+                    aria-label="Tópicos"
+                    className={`px-2 py-1.5 rounded-lg border text-xs ${topicsOpen ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                  >
+                    📑
+                  </button>
+                  {/* Config. de notificação do canal (Pacote 7): silenciar
+                      o canal + nível do grupo; embaixo, a central de
+                      notificações pendentes (1.0.6 — chamadas e pedidos
+                      de transmissão), que morava neste mesmo sino. */}
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => { const next = !channelNotifOpen; closeHeaderPanels(); setChannelNotifOpen(next); }}
+                      aria-expanded={channelNotifOpen}
+                      aria-label="Config. de notificação"
+                      title="Config. de notificação"
+                      className="relative w-9 h-9 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center justify-center text-base hover:bg-white/10 transition"
+                    >
+                      🔔
+                      {pendingNotifications.length > 0 && (
+                        <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold flex items-center justify-center">
+                          {pendingNotifications.length}
+                        </span>
+                      )}
+                    </button>
+                    {channelNotifOpen && (
+                      <>
+                        <button type="button" aria-label="Fechar notificações" className="fixed inset-0 z-40 cursor-default" onClick={() => setChannelNotifOpen(false)} />
+                        <div className="absolute right-0 top-full mt-2 z-50 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-2">
+                          <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Notificações de #{room.name}</p>
+                          <button
+                            type="button"
+                            onClick={() => setRoomMutedMut.mutate({ roomId: room.id, muted: !(room.muted ?? false) })}
+                            disabled={setRoomMutedMut.isPending}
+                            className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5 disabled:opacity-50"
+                          >
+                            {room.muted ? "🔔 Ativar notificações deste canal" : "🔕 Silenciar este canal"}
+                          </button>
+                          <p className="px-2 pt-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Nível do grupo ({group.name})</p>
+                          <div role="group" aria-label="Nível de notificação do grupo" className="px-1 py-1 space-y-0.5">
+                            {([
+                              ["all", "Todas as mensagens"],
+                              ["mentions", "Somente menções"],
+                              ["none", "Nada"],
+                            ] as const).map(([level, label]) => (
+                              <button
+                                key={level}
+                                type="button"
+                                onClick={() => setGroupNotificationsMut.mutate({ groupId: group.id, level })}
+                                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/5"
+                              >
+                                {label}
+                                {(group.mySettings?.notifications ?? "all") === level ? " ✓" : ""}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="px-2 py-1 text-[11px] text-[var(--dim)]">O FinFo ainda não tem nível por canal — o nível acima vale para o grupo todo.</p>
+                          <div className="border-t border-[var(--border)] my-1" />
+                          <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Pendentes</p>
+{pendingNotifications.length === 0 ? (
+                              <p className="px-2 py-2 text-xs text-[var(--dim)]">Nenhuma notificação pendente.</p>
+                            ) : (
+                              <div className="space-y-1 max-h-80 overflow-y-auto custom-scroll">
+                                {pendingNotifications.map((n) => {
+                                  const p = parseNotificationPayload(n.payload);
+                                  const label =
+                                    n.kind === "call"
+                                      ? `📞 Chamada de ${p.fromName ?? "alguém"}`
+                                      : n.kind === "stream-request"
+                                        ? `🖥️ ${p.fromName ?? "Alguém"} pediu para você transmitir`
+                                        : `🔔 ${n.kind}`;
+                                  return (
+                                    <div key={n.id} className="px-2 py-2 rounded-lg bg-white/5 border border-[var(--border)]">
+                                      <p className="text-xs font-semibold">{label}</p>
+                                      <p className="text-[11px] text-[var(--dim)] mt-0.5">{formatMessageTime(typeof n.createdAt === "number" ? new Date(n.createdAt).toISOString() : (n.createdAt as string | null | undefined), "")}</p>
+                                      <div className="flex gap-1.5 mt-2 flex-wrap">
+                                        {n.kind === "call" && p.callId && p.fromUserId ? (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setChannelNotifOpen(false);
+                                                void acceptCall(p.callId as string, p.fromUserId as string, p.fromName ?? "Alguém", n.id);
+                                              }}
+                                              className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold"
+                                            >
+                                              Aceitar
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setChannelNotifOpen(false);
+                                                void declineCall(p.callId as string, n.id);
+                                              }}
+                                              className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                                            >
+                                              Recusar
+                                            </button>
+                                          </>
+                                        ) : n.kind === "stream-request" ? (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setChannelNotifOpen(false);
+                                                void acceptStreamRequest(n.id);
+                                              }}
+                                              className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold"
+                                            >
+                                              Aceitar e transmitir
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setChannelNotifOpen(false);
+                                                void declineStreamRequest(n.id);
+                                              }}
+                                              className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                                            >
+                                              Recusar
+                                            </button>
+                                          </>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => dismissNotificationMut.mutate({ notificationId: n.id })}
+                                            className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                                          >
+                                            Dispensar
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  {/* Mensagens fixadas (Pacote 7): ponto azul de novidade
+                      quando há fixadas; abre o painel (listPinned). */}
+                  <button
+                    type="button"
+                    onClick={() => { const next = !pinnedOpen; closeHeaderPanels(); setPinnedOpen(next); }}
+                    aria-expanded={pinnedOpen}
+                    title="Ver mensagens fixadas da sala"
+                    aria-label="Ver mensagens fixadas da sala"
+                    className={`relative px-2 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-[var(--accent)]/20 text-[var(--text)] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                  >
+                    📌
+                    {(pinnedQuery.data?.messages.length ?? 0) > 0 && (
+                      <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-[#5865F2] border border-[var(--surface-2)]" title="Há mensagens fixadas" />
+                    )}
+                  </button>
+                  {/* Ocultar lista de membros (Pacote 7). */}
                   <button
                     type="button"
                     onClick={() => setMembersOpen((v) => !v)}
@@ -9423,129 +11163,19 @@ export function App() {
                   >
                     👥
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setChatSearchOpen((v) => !v)}
-                    aria-expanded={chatSearchOpen}
-                    title="Buscar no chat"
-                    aria-label="Buscar no chat"
-                    className={`px-2 py-1.5 rounded-lg border text-xs ${chatSearchOpen ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
-                  >
-                    🔍
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPinnedOpen((v) => !v)}
-                    aria-expanded={pinnedOpen}
-                    title="Ver mensagens fixadas da sala"
-                    aria-label="Ver mensagens fixadas da sala"
-                    className={`px-2 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-[var(--accent)]/20 text-[var(--text)] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
-                  >
-                    📌{(pinnedQuery.data?.messages.length ?? 0) > 0 ? <span className="ml-0.5 font-bold">{pinnedQuery.data?.messages.length}</span> : ""}
-                  </button>
-                  {/* Central de notificações (1.0.6): sino com selo de pendentes. */}
+                  {/* Buscar <servidor> (Pacote 7): caixa no cabeçalho, como
+                      no Discord. Os FILTROS são o Pacote 8 — aqui a busca
+                      é textual (searchMessages). */}
                   <div className="relative">
-                    <button
-                      type="button"
-                      onClick={() => setNotifOpen((v) => !v)}
-                      aria-expanded={notifOpen}
-                      aria-label="Notificações"
-                      title="Notificações"
-                      className="relative w-9 h-9 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center justify-center text-base hover:bg-white/10 transition"
-                    >
-                      🔔
-                      {pendingNotifications.length > 0 && (
-                        <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold flex items-center justify-center">
-                          {pendingNotifications.length}
-                        </span>
-                      )}
-                    </button>
-                    {notifOpen && (
-                      <>
-                        <button type="button" aria-label="Fechar notificações" className="fixed inset-0 z-40 cursor-default" onClick={() => setNotifOpen(false)} />
-                        <div className="absolute right-0 top-full mt-2 z-50 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-2">
-                          <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Notificações</p>
-                          {pendingNotifications.length === 0 ? (
-                            <p className="px-2 py-2 text-xs text-[var(--dim)]">Nenhuma notificação pendente.</p>
-                          ) : (
-                            <div className="space-y-1 max-h-80 overflow-y-auto custom-scroll">
-                              {pendingNotifications.map((n) => {
-                                const p = parseNotificationPayload(n.payload);
-                                const label =
-                                  n.kind === "call"
-                                    ? `📞 Chamada de ${p.fromName ?? "alguém"}`
-                                    : n.kind === "stream-request"
-                                      ? `🖥️ ${p.fromName ?? "Alguém"} pediu para você transmitir`
-                                      : `🔔 ${n.kind}`;
-                                return (
-                                  <div key={n.id} className="px-2 py-2 rounded-lg bg-white/5 border border-[var(--border)]">
-                                    <p className="text-xs font-semibold">{label}</p>
-                                    <p className="text-[11px] text-[var(--dim)] mt-0.5">{formatMessageTime(typeof n.createdAt === "number" ? new Date(n.createdAt).toISOString() : (n.createdAt as string | null | undefined), "")}</p>
-                                    <div className="flex gap-1.5 mt-2 flex-wrap">
-                                      {n.kind === "call" && p.callId && p.fromUserId ? (
-                                        <>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setNotifOpen(false);
-                                              void acceptCall(p.callId as string, p.fromUserId as string, p.fromName ?? "Alguém", n.id);
-                                            }}
-                                            className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold"
-                                          >
-                                            Aceitar
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setNotifOpen(false);
-                                              void declineCall(p.callId as string, n.id);
-                                            }}
-                                            className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
-                                          >
-                                            Recusar
-                                          </button>
-                                        </>
-                                      ) : n.kind === "stream-request" ? (
-                                        <>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setNotifOpen(false);
-                                              void acceptStreamRequest(n.id);
-                                            }}
-                                            className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold"
-                                          >
-                                            Aceitar e transmitir
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setNotifOpen(false);
-                                              void declineStreamRequest(n.id);
-                                            }}
-                                            className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
-                                          >
-                                            Recusar
-                                          </button>
-                                        </>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          onClick={() => dismissNotificationMut.mutate({ notificationId: n.id })}
-                                          className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
-                                        >
-                                          Dispensar
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      </>
-                    )}
+                    <span aria-hidden="true" className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-[var(--dim)] pointer-events-none">🔍</span>
+                    <input
+                      value={chatSearch}
+                      onChange={(e) => { setChatSearch(e.target.value); setSearchResults(null); setChatSearchOpen(true); setTopicsOpen(false); setPinnedOpen(false); setChannelNotifOpen(false); }}
+                      onKeyDown={(e) => { if (e.key === "Enter") void doChatSearch(); }}
+                      placeholder={`Buscar ${group.name}`}
+                      aria-label={`Buscar em ${group.name}`}
+                      className="w-44 bg-white/5 hover:bg-white/10 border border-[var(--border)] rounded-lg pl-7 pr-2 py-1.5 text-xs outline-none focus:border-[var(--accent)]/50 placeholder:text-[var(--dim)]"
+                    />
                   </div>
                   <button
                     type="button"
@@ -9587,33 +11217,97 @@ export function App() {
                 </>
               )}
               {chatSearchOpen && (
-              <div className="flex items-center gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
-                  <span aria-hidden="true">🔍</span>
-                  <input
-                    value={chatSearch}
-                    autoFocus
-                    onChange={(e) => {
-                      setChatSearch(e.target.value);
-                      setSearchResults(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void doChatSearch();
-                    }}
-                    placeholder="Buscar no chat…"
-                    aria-label="Buscar no chat"
-                    className="flex-1 bg-black/40 border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                  />
-                  <button type="button" onClick={() => void doChatSearch()} className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
-                    Buscar
-                  </button>
-                  {searchResults && (
-                    <button type="button" onClick={() => { setSearchResults(null); setChatSearch(""); }} aria-label="Limpar busca" className="px-2 py-1.5 rounded-lg text-xs text-[var(--dim)] hover:text-white">
-                      ✕
+                <div className="rounded-lg border border-[var(--border)] bg-black/40 px-3 py-2" aria-label="Busca no chat">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs text-[var(--dim)] truncate">
+                      {chatSearch.trim()
+                        ? <>Buscando por “{chatSearch}” em #{room.name}…</>
+                        : "Digite na caixa “Buscar” do cabeçalho para procurar mensagens neste grupo."}
+                    </p>
+                    <span className="flex gap-1.5 shrink-0">
+                      {chatSearch.trim() && (
+                        <button type="button" onClick={() => void doChatSearch()} className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
+                          Buscar
+                        </button>
+                      )}
+                      <button type="button" onClick={() => { setSearchResults(null); setChatSearch(""); setChatSearchOpen(false); }} aria-label="Fechar busca" className="px-2 py-1 rounded-lg text-xs text-[var(--dim)] hover:text-white">
+                        ✕
+                      </button>
+                    </span>
+                  </div>
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() => setSearchFiltersOpen((v) => !v)}
+                      aria-expanded={searchFiltersOpen}
+                      className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-semibold"
+                    >
+                      {searchFiltersOpen ? "▾ Filtros" : "▸ Filtros"}
                     </button>
-                  )}
+                    {searchFiltersOpen && (
+                      <div className="mt-2 grid grid-cols-2 gap-2 text-xs" aria-label="Filtros da busca">
+                        <label className="block">
+                          <span className="block text-[11px] text-[var(--dim)] mb-0.5">De um usuário específico — de:</span>
+                          <select value={searchFilters.fromUserId} onChange={(e) => setSearchFilters((f) => ({ ...f, fromUserId: e.target.value }))} className={inputCls} aria-label="Filtrar por autor">
+                            <option value="">Qualquer autor</option>
+                            {group.members.map((m) => (
+                              <option key={m.userId ?? m.id} value={m.userId ?? ""}>{baseMemberName(m.name)}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="block text-[11px] text-[var(--dim)] mb-0.5">Enviado em um canal específico — em:</span>
+                          <select value={searchFilters.inRoomId} onChange={(e) => setSearchFilters((f) => ({ ...f, inRoomId: e.target.value }))} className={inputCls} aria-label="Filtrar por canal">
+                            <option value="">Este canal</option>
+                            {group.rooms.filter((r) => r.type !== "voice").map((r) => (
+                              <option key={r.id} value={r.id}>#{r.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="block text-[11px] text-[var(--dim)] mb-0.5">Inclui um tipo específico de dados — tem:</span>
+                          <select value={searchFilters.has} onChange={(e) => setSearchFilters((f) => ({ ...f, has: e.target.value as SearchFilters["has"] }))} className={inputCls} aria-label="Filtrar por tipo de conteúdo">
+                            <option value="">Qualquer conteúdo</option>
+                            <option value="link">Link</option>
+                            <option value="attachment">Anexo</option>
+                            <option value="file">Arquivo</option>
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="block text-[11px] text-[var(--dim)] mb-0.5">Menciona um usuário específico — menciona:</span>
+                          <select value={searchFilters.mentionsUserId} onChange={(e) => setSearchFilters((f) => ({ ...f, mentionsUserId: e.target.value }))} className={inputCls} aria-label="Filtrar por menção">
+                            <option value="">Ninguém em especial</option>
+                            {group.members.map((m) => (
+                              <option key={m.userId ?? m.id} value={m.userId ?? ""}>{baseMemberName(m.name)}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="block text-[11px] text-[var(--dim)] mb-0.5">Depois de (data):</span>
+                          <input type="date" value={searchFilters.after} onChange={(e) => setSearchFilters((f) => ({ ...f, after: e.target.value }))} className={inputCls} aria-label="Mensagens depois de" />
+                        </label>
+                        <label className="block">
+                          <span className="block text-[11px] text-[var(--dim)] mb-0.5">Antes de (data):</span>
+                          <input type="date" value={searchFilters.before} onChange={(e) => setSearchFilters((f) => ({ ...f, before: e.target.value }))} className={inputCls} aria-label="Mensagens antes de" />
+                        </label>
+                        <label className="block">
+                          <span className="block text-[11px] text-[var(--dim)] mb-0.5">Tipo de autor:</span>
+                          <select value={searchFilters.authorType} onChange={(e) => setSearchFilters((f) => ({ ...f, authorType: e.target.value as SearchFilters["authorType"] }))} className={inputCls} aria-label="Filtrar por tipo de autor">
+                            <option value="">Todos</option>
+                            <option value="user">Usuário</option>
+                            <option value="bot">Bot / sistema</option>
+                          </select>
+                        </label>
+                        <div className="flex items-end gap-1.5">
+                          <button type="button" onClick={() => { setSearchFilters(EMPTY_SEARCH_FILTERS); }} className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
+                            Limpar filtros
+                          </button>
+                          <button type="button" onClick={() => void doChatSearch()} className={btnPrimary}>Buscar</button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
               )}
               {searchResults && (
                 <div className="rounded-lg border border-[var(--border)] bg-black/40 max-h-48 overflow-y-auto custom-scroll" aria-label="Resultados da busca">
@@ -9630,8 +11324,8 @@ export function App() {
                         }}
                         className="w-full text-left px-3 py-2 text-xs hover:bg-white/5 border-b border-[var(--border)] last:border-0"
                       >
-                        <span className="font-semibold">{r.senderName}</span>
-                        <span className="text-[var(--dim)]"> · {formatMessageTime(r.createdAt, r.time)}</span>
+                        <span className="font-semibold">{baseMemberName(r.senderName)}</span>
+                        <span className="text-[var(--dim)]"> · {r.roomName ? `#${r.roomName} · ` : ""}{formatMessageTime(r.createdAt, r.time)}</span>
                         <span className="block text-zinc-300 truncate">{r.text || "📷 Print"}</span>
                       </button>
                     ))
@@ -9684,7 +11378,7 @@ export function App() {
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => void voice.join(room.id)}
+                      onClick={() => joinVoiceRoom(room.id)}
                       disabled={voice.joining}
                       className="px-2.5 py-1.5 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] font-semibold disabled:opacity-50"
                     >
@@ -9727,6 +11421,17 @@ export function App() {
               )}
             </div>
 
+            {/* Banner de segurança (art. 30 — Pacote 3): atividade
+                incomum ou pausa ativa, só para quem pode moderar. */}
+            <SecurityBanner
+              group={group}
+              token={sessionToken ?? ""}
+              onOpenSecurity={() => {
+                setServerSettingsGroup(group);
+                setServerSettingsTab("security");
+              }}
+            />
+
             {renderStage()}
 
             {/* Locked by tag */}
@@ -9754,6 +11459,111 @@ export function App() {
               </div>
             ) : (
               <>
+                {topicsOpen && (
+                  <div className="shrink-0 border-b border-[var(--border)] bg-black/25 px-4 py-2 max-h-80 overflow-y-auto custom-scroll" aria-label="Tópicos">
+                    <div className="flex items-center gap-2">
+                      <p className="text-xs font-bold flex-1">📑 Tópicos</p>
+                      <button
+                        type="button"
+                        onClick={() => setThreadCreateOpen((v) => !v)}
+                        aria-expanded={threadCreateOpen}
+                        className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold"
+                      >
+                        Criar
+                      </button>
+                      <button type="button" onClick={() => setTopicsOpen(false)} aria-label="Fechar tópicos" className="text-[var(--dim)] hover:text-white text-xs px-1">
+                        ✕
+                      </button>
+                    </div>
+                    {threadCreateOpen ? (
+                      <div className="mt-2 space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-2.5" aria-label="Novo tópico">
+                        <p className="text-xs font-bold">Novo tópico</p>
+                        <input
+                          value={threadName}
+                          onChange={(e) => setThreadName(e.target.value)}
+                          type="text"
+                          placeholder="Nome do tópico"
+                          aria-label="Nome do tópico"
+                          maxLength={100}
+                          autoFocus
+                          className={inputCls}
+                        />
+                        <label className="flex items-start gap-2 text-xs text-[var(--dim)]">
+                          <input type="checkbox" checked={threadPrivate} onChange={(e) => setThreadPrivate(e.target.checked)} className="mt-0.5" />
+                          <span><strong className="text-white">Tópico particular</strong> — apenas moderadores e usuários convidados podem ver.</span>
+                        </label>
+                        <textarea
+                          value={threadFirstMsg}
+                          onChange={(e) => setThreadFirstMsg(e.target.value)}
+                          rows={2}
+                          placeholder="Digite uma mensagem para começar a conversa!"
+                          aria-label="Mensagem para começar a conversa"
+                          className={inputCls}
+                        />
+                        <div className="flex items-center gap-1">
+                          <span className="text-[11px] text-[var(--dim)] mr-1">Adicionar emoji:</span>
+                          {["😀", "🎉", "❤️", "🔥", "👀"].map((em) => (
+                            <button key={em} type="button" aria-label={`Adicionar emoji ${em}`} onClick={() => setThreadFirstMsg((v) => `${v}${em}`)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 text-sm">
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex gap-2 justify-end">
+                          <button type="button" onClick={() => setThreadCreateOpen(false)} className={btnGhost}>Cancelar</button>
+                          <button
+                            type="button"
+                            disabled={createThreadMut.isPending || !threadName.trim()}
+                            onClick={() => createThreadMut.mutate({ name: threadName.trim(), private: threadPrivate, firstMessage: threadFirstMsg })}
+                            className={btnPrimary}
+                          >
+                            Criar tópico
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <input
+                          value={topicsSearch}
+                          onChange={(e) => setTopicsSearch(e.target.value)}
+                          type="text"
+                          placeholder="Procurar nome do tópico"
+                          aria-label="Procurar nome do tópico"
+                          className={`${inputCls} mt-2`}
+                        />
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] mt-2 mb-1">Tópicos antigos</p>
+                        {threadsQuery.isPending && <p className="text-xs text-[var(--dim)] py-1.5">Carregando tópicos…</p>}
+                        {threadsQuery.data && threadsQuery.data.threads.filter((t) => !topicsSearch.trim() || t.name.toLowerCase().includes(topicsSearch.trim().toLowerCase())).length === 0 && (
+                          <p className="text-xs text-[var(--dim)] py-1.5">Nenhum tópico neste canal ainda. Toque em “Criar” para abrir o primeiro.</p>
+                        )}
+                        {(threadsQuery.data?.threads ?? [])
+                          .filter((t) => !topicsSearch.trim() || t.name.toLowerCase().includes(topicsSearch.trim().toLowerCase()))
+                          .map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => { setActiveThread(t); setTopicsOpen(false); }}
+                              className="w-full text-left px-2.5 py-2 rounded-lg bg-white/5 border border-[var(--border)] hover:bg-white/10 mt-1"
+                            >
+                              <span className="flex items-center gap-1.5 text-xs font-bold truncate">
+                                {t.private ? "🔒 " : "🧵 "}{t.name}
+                              </span>
+                              <span className="block text-[11px] text-[var(--dim)] mt-0.5">Iniciada por {baseMemberName(t.createdByName)}</span>
+                              <span className="block text-[11px] text-[var(--dim)]">Ativo pela última vez em {formatMessageTime(new Date(t.lastActivityAt).toISOString(), "")}</span>
+                              <span className="flex items-center gap-1 mt-1">
+                                {t.participantNames.slice(0, 5).map((n) => (
+                                  <span key={n} title={n} className="w-5 h-5 rounded-full bg-[var(--accent)]/25 border border-[var(--border)] flex items-center justify-center text-[9px] font-bold">
+                                    {n.charAt(0).toUpperCase()}
+                                  </span>
+                                ))}
+                                {t.participantCount > 5 && <span className="text-[10px] text-[var(--dim)]">+{t.participantCount - 5}</span>}
+                                {t.participantCount === 0 && <span className="text-[10px] text-[var(--dim)]">Sem participantes</span>}
+                              </span>
+                            </button>
+                          ))}
+                      </>
+                    )}
+                  </div>
+                )}
                 {pinnedOpen && (
                   <div className="shrink-0 border-b border-[var(--border)] bg-black/25 px-4 py-2 max-h-56 overflow-y-auto custom-scroll" aria-label="Mensagens fixadas">
                     <div className="flex items-center justify-between">
@@ -9763,7 +11573,7 @@ export function App() {
                       </button>
                     </div>
                     {(pinnedQuery.data?.messages ?? []).length === 0 && (
-                      <p className="text-xs text-[var(--dim)] py-1.5">Nenhuma mensagem fixada nesta sala. Passe o mouse sobre uma mensagem e toque em 📌.</p>
+                      <p className="text-xs text-[var(--dim)] py-1.5">Este canal não tem mensagens fixadas... por enquanto. Só quem tem a permissão “Fixar mensagens” fixa pelo menu de botão direito da mensagem.</p>
                     )}
                     {(pinnedQuery.data?.messages ?? []).map((pm) => (
                       <button
@@ -9775,13 +11585,170 @@ export function App() {
                         }}
                         className="w-full text-left px-2 py-1.5 text-xs hover:bg-white/5 rounded-lg"
                       >
-                        <span className="font-semibold">{pm.senderName}</span>
+                        <span className="font-semibold">{baseMemberName(pm.senderName)}</span>
                         <span className="text-[var(--dim)]"> · {formatMessageTime(pm.createdAt, pm.time)}</span>
                         <span className="block text-zinc-300 truncate">{pm.text || "📷 Print"}</span>
                       </button>
                     ))}
                   </div>
                 )}
+                {/* Tópico aberto (1.0.16 — PACOTE 8): painel sobre a
+                    direita do chat, como o do Discord — mensagens do
+                    tópico + envio dentro dele. */}
+                {activeThread && (
+                  <div className="absolute inset-y-0 right-0 z-30 w-[420px] max-w-full bg-[var(--surface)] border-l border-[var(--border-strong)] shadow-2xl flex flex-col" aria-label={`Tópico ${activeThread.name}`}>
+                    <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center gap-2 shrink-0">
+                      <button type="button" onClick={() => setActiveThread(null)} aria-label="Voltar ao chat" className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs">← Voltar</button>
+                      <span className="text-base" aria-hidden="true">🧵</span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold truncate">{activeThread.name}</p>
+                        <p className="text-[11px] text-[var(--dim)] truncate">Iniciada por {baseMemberName(activeThread.createdByName)}{activeThread.private ? " · 🔒 Tópico particular" : ""}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => archiveThreadMut.mutate({ threadId: activeThread.id, archived: !activeThread.archived })}
+                        disabled={archiveThreadMut.isPending}
+                        className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs shrink-0"
+                      >
+                        {activeThread.archived ? "Reabrir" : "📥 Arquivar"}
+                      </button>
+                      <button type="button" onClick={() => setActiveThread(null)} aria-label="Fechar tópico" className="text-[var(--dim)] hover:text-white text-xs px-1 shrink-0">✕</button>
+                    </div>
+                    <div className="flex-1 overflow-y-auto custom-scroll px-3 py-2 space-y-3 min-h-0">
+                      {threadMessagesQuery.isPending && <p className="text-xs text-[var(--dim)] py-2">Carregando mensagens do tópico…</p>}
+                      {(threadMessagesQuery.data?.messages ?? []).length === 0 && !threadMessagesQuery.isPending && (
+                        <p className="text-xs text-[var(--dim)] py-2">Nenhuma mensagem neste tópico ainda. Seja a primeira pessoa a falar!</p>
+                      )}
+                      {(threadMessagesQuery.data?.messages ?? []).map((tm) => (
+                        <div key={tm.id} className="flex items-start gap-2">
+                          <span className="w-7 h-7 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-xs font-bold shrink-0">{baseMemberName(tm.senderName).charAt(0).toUpperCase()}</span>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs">
+                              <span className="font-bold">{baseMemberName(tm.senderName)}</span>
+                              <span className="text-[var(--muted)] ml-1.5">{formatMessageTime(tm.createdAt, tm.time)}</span>
+                            </p>
+                            {tm.text && <p className="text-[13px] leading-snug text-zinc-200 break-words mt-0.5">{tm.text}</p>}
+                            {tm.image && (
+                              <button type="button" onClick={() => setLightboxImage(tm.image)} className="block mt-1" aria-label="Abrir print em tamanho grande">
+                                <img src={tm.image} alt="Print enviado no tópico" className="max-h-48 rounded-lg border border-[var(--border)] object-contain" />
+                              </button>
+                            )}
+                            {tm.reactions.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1">
+                                {tm.reactions.map((r) => (
+                                  <button
+                                    key={r.emoji}
+                                    type="button"
+                                    title={`${r.users.join(", ")} — clique para ${r.reactedByMe ? "remover sua reação" : "reagir também"}`}
+                                    onClick={() => toggleReactionMut.mutate({ kind: "room", messageId: tm.id, emoji: r.emoji })}
+                                    className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)]/50 text-[#BFE97A]" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                                  >
+                                    {r.emoji} {r.count}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {activeThread.archived ? (
+                      <p className="px-3 py-3 text-xs text-[var(--dim)] border-t border-[var(--border)] shrink-0">📥 Este tópico está arquivado — desarquive para continuar a conversa.</p>
+                    ) : (
+                      <form
+                        className="px-3 py-2.5 border-t border-[var(--border)] flex gap-2 shrink-0"
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          const text = threadText.trim();
+                          if (!text || !room) return;
+                          setThreadText("");
+                          try {
+                            await api.sendMessage({ groupId: group.id, roomId: room.id, threadId: activeThread.id, text, token: sessionToken ?? "" });
+                            void queryClient.invalidateQueries({ queryKey: ["thread-messages", activeThread.id] });
+                            void queryClient.invalidateQueries({ queryKey: ["threads", room.id] });
+                          } catch (err) { onErr(err); }
+                        }}
+                      >
+                        <input
+                          value={threadText}
+                          onChange={(e) => setThreadText(e.target.value)}
+                          type="text"
+                          placeholder={`Enviar mensagem em #${activeThread.name}`}
+                          aria-label={`Enviar mensagem no tópico ${activeThread.name}`}
+                          className={inputCls}
+                        />
+                        <button type="submit" disabled={!threadText.trim()} className={btnPrimary}>Enviar</button>
+                      </form>
+                    )}
+                  </div>
+                )}
+                {/* Faixa de mensagens não lidas (1.0.16 — Pacote 5, igual
+                    ao Discord): "N mensagens novas desde HH:MM" + botão
+                    "Marcar como lida" (liga no markRoomRead existente).
+                    Aparece quando chegam mensagens enquanto estou na
+                    sala — entrar na sala já marca como lida. */}
+                {allowed && (room.unreadCount ?? 0) > 0 && (
+                  <div className="shrink-0 px-4 py-2 bg-[var(--accent)]/10 border-b border-[var(--accent)]/30 flex items-center justify-between gap-3" role="status" aria-label="Mensagens não lidas">
+                    <p className="text-xs font-semibold text-[#BFE97A] truncate">
+                      {(room.unreadCount ?? 0) >= 101 ? "99+" : room.unreadCount} {(room.unreadCount ?? 0) === 1 ? "mensagem nova" : "mensagens novas"}
+                      {room.lastReadAt ? ` desde ${formatMessageTime(new Date(room.lastReadAt).toISOString(), "")}` : ""}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => markRoomReadMut.mutate({ roomId: room.id })}
+                      disabled={markRoomReadMut.isPending}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 text-[#BFE97A] text-xs font-bold shrink-0 disabled:opacity-50"
+                    >
+                      Marcar como lida
+                    </button>
+                  </div>
+                )}
+                {/* Onboarding pendente (1.0.16 — Pacote 9, P1-1): barra
+                    no topo do chat quando ainda faltam perguntas
+                    obrigatórias de antes de entrar. O botão abre o
+                    modal de entrada; fechar o modal não bloqueia o
+                    chat — a barra fica até completar. */}
+                {group?.myOnboardingPending && (
+                  <div className="shrink-0 px-4 py-2 bg-[var(--accent)]/10 border-b border-[var(--accent)]/30 flex items-center justify-between gap-3" role="status" aria-label="Onboarding pendente">
+                    <p className="text-xs font-semibold text-[#BFE97A] truncate">
+                      🎯 Complete seu onboarding — escolha seus canais e cargos em {group.name}.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setOnboardingGroupId(group.id)}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 text-[#BFE97A] text-xs font-bold shrink-0"
+                    >
+                      Responder
+                    </button>
+                  </div>
+                )}
+                {/* Palco (1.0.16 — Pacote 9, P1-3): painel no topo do
+                    chat da sala de palco — tópico, oradores, plateia,
+                    "Levantar a mão" e controles do moderador. */}
+                {room?.type === "stage" && group && (
+                  <StagePanel group={group} room={room} token={sessionToken ?? ""} notify={notify} voice={voice} />
+                )}
+                {/* Canal com spoiler (1.0.16 — Pacote 9, P1-7): sem o
+                    opt-in, a tela de aviso cobre a lista de mensagens
+                    (o conteúdo fica borrado/oculto até entrar). */}
+                {spoilerBlocked ? (
+                  <div className="flex-1 px-5 pt-5 pb-2 overflow-y-auto custom-scroll min-h-0 flex flex-col items-center justify-center text-center space-y-3" aria-label="Canal com spoilers">
+                    <p className="text-3xl" aria-hidden>⚠️</p>
+                    <p className="text-base font-bold">Este canal pode conter spoilers</p>
+                    <p className="text-xs text-[var(--dim)] max-w-sm leading-relaxed">
+                      O conteúdo de #{room?.name} pode revelar a história, o final ou detalhes que você ainda não viu. Só entre se quiser ver — depois de entrar, o aviso não aparece mais.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => room && setSpoilerOptInMut.mutate({ roomId: room.id, optIn: true })}
+                      disabled={setSpoilerOptInMut.isPending}
+                      className={btnPrimary}
+                    >
+                      {setSpoilerOptInMut.isPending ? "Entrando…" : "Entrar no canal"}
+                    </button>
+                    <p className="text-[11px] text-[var(--dim)]">Diferente de restrição de idade: não há verificação de idade — só este aviso.</p>
+                  </div>
+                ) : (
                 <div className="flex-1 px-5 pt-5 pb-2 space-y-0 overflow-y-auto custom-scroll min-h-0" aria-label="Mensagens da sala">
                   {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
                   {/* Bloqueados (1.0.6): as mensagens deles não renderizam. */}
@@ -9862,15 +11829,18 @@ export function App() {
                               <div className="flex items-center gap-2 flex-wrap">
                                 {(() => {
                                   const author = group.members.find((m) => m.id === msg.senderId);
-                                  // Nameplate (1.0.15): o banner equipado do autor
-                                  // envolve o nome; sem banner, o nome aparece normal.
-                                  const authorBanner = isOwn ? profile.bannerUrl : (authorMember?.bannerUrl ?? null);
+                                  // 1.0.16 (correção do print do Allef): o
+                                  // nome do autor NO CHAT sai LIMPO — sem
+                                  // nameplate (a barra vive na lista de
+                                  // membros) e sem o sufixo "(Fundador)":
+                                  // mensagens legadas ainda o guardam no
+                                  // banco. O clique/hover card continuam.
+                                  const authorName = baseMemberName(msg.senderName);
                                   const nameEl = isOwn ? (
-                                    <StyledName name={msg.senderName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-[15px] font-bold" />
+                                    <StyledName name={authorName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-[15px] font-bold" />
                                   ) : (
-                                    <span className={`text-[15px] font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{msg.senderName}</span>
+                                    <span className={`text-[15px] font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{authorName}</span>
                                   );
-                                  const framedNameEl = <NameplateFrame banner={authorBanner}>{nameEl}</NameplateFrame>;
                                   return author ? (
                                     <button
                                       type="button"
@@ -9882,13 +11852,13 @@ export function App() {
                                         e.stopPropagation();
                                         openUserMenu(author, e.clientX, e.clientY, group.id);
                                       }}
-                                      title={`Ver perfil de ${msg.senderName}`}
+                                      title={`Ver perfil de ${authorName}`}
                                       className="hover:underline underline-offset-2"
                                     >
-                                      {framedNameEl}
+                                      {nameEl}
                                     </button>
                                   ) : (
-                                    framedNameEl
+                                    nameEl
                                   );
                                 })()}
                                 <span className="text-[10px] text-[var(--muted)] mono">{formatMessageTime(msg.createdAt, msg.time)}</span>
@@ -9905,7 +11875,7 @@ export function App() {
                                 onClick={() => jumpToMessage(reply.id)}
                                 className="block text-left text-[11px] text-[var(--dim)] border-l-2 border-[var(--border-strong)] pl-2 mb-0.5 hover:text-white truncate max-w-full"
                               >
-                                ↩️ {reply.senderName}: {reply.text || "📷 Print"}
+                                ↩️ {baseMemberName(reply.senderName)}: {reply.text || "📷 Print"}
                               </button>
                             )}
                             {editingMessageId === msg.id ? (
@@ -9964,6 +11934,15 @@ export function App() {
                                         {r.emoji} {r.count}
                                       </button>
                                     ))}
+                                    <button
+                                      type="button"
+                                      title="Adicionar reação"
+                                      aria-label="Adicionar reação"
+                                      onClick={() => setReactPickerFor(reactPickerFor === msg.id ? null : msg.id)}
+                                      className="px-1.5 py-0.5 rounded-full border border-[var(--border)] bg-white/5 hover:bg-white/10 text-[11px]"
+                                    >
+                                      😀 +
+                                    </button>
                                   </div>
                                 )}
                               </>
@@ -9980,62 +11959,81 @@ export function App() {
                               </div>
                             )}
                           </div>
-                          <div className="flex items-start gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+                          <div className="flex items-start gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100" aria-label="Ações rápidas da mensagem">
+                            {(["✅", "❤️", "🚀"] as const).map((emoji) => (
+                              <button
+                                key={emoji}
+                                type="button"
+                                title={`Reagir com ${emoji}`}
+                                aria-label={`Reagir com ${emoji}`}
+                                onClick={() => toggleReactionMut.mutate({ kind: "room", messageId: msg.id, emoji })}
+                                className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                              >
+                                {emoji}
+                              </button>
+                            ))}
                             <button
                               type="button"
-                              title="Responder"
-                              aria-label="Responder mensagem"
-                              onClick={() => {
-                                setReplyTo({ id: msg.id, senderName: msg.senderName, text: msg.text });
-                                chatInputRef.current?.focus();
-                              }}
-                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
-                            >
-                              ↩️
-                            </button>
-                            <button
-                              type="button"
-                              title="Reagir com emoji"
-                              aria-label="Reagir com emoji"
+                              title="Adicionar reação"
+                              aria-label="Adicionar reação"
                               onClick={() => setReactPickerFor(reactPickerFor === msg.id ? null : msg.id)}
                               className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
                             >
                               😀
                             </button>
+                            {isOwn ? (
+                              <button
+                                type="button"
+                                title="Editar mensagem"
+                                aria-label="Editar mensagem"
+                                onClick={() => {
+                                  setEditingMessageId(msg.id);
+                                  setEditText(msg.text);
+                                }}
+                                className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                              >
+                                ✏️
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                title="Responder"
+                                aria-label="Responder mensagem"
+                                onClick={() => {
+                                  setReplyTo({ id: msg.id, senderName: baseMemberName(msg.senderName), text: msg.text });
+                                  chatInputRef.current?.focus();
+                                }}
+                                className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                              >
+                                ↩️
+                              </button>
+                            )}
                             <button
                               type="button"
-                              title={msg.pinned ? "Desafixar mensagem" : "Fixar mensagem"}
-                              aria-label={msg.pinned ? "Desafixar mensagem" : "Fixar mensagem"}
-                              onClick={() => togglePinMut.mutate(msg.id)}
+                              title="Encaminhar"
+                              aria-label="Encaminhar mensagem"
+                              onClick={(e) => {
+                                const r = e.currentTarget.getBoundingClientRect();
+                                setCtxSubmenu("forward");
+                                setContextMenu({ x: r.left, y: r.bottom + 4, msgId: msg.id });
+                              }}
                               className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
                             >
-                              📌
+                              ➡️
                             </button>
-                            {isOwn && (
-                              <>
-                                <button
-                                  type="button"
-                                  title="Editar mensagem"
-                                  aria-label="Editar mensagem"
-                                  onClick={() => {
-                                    setEditingMessageId(msg.id);
-                                    setEditText(msg.text);
-                                  }}
-                                  className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
-                                >
-                                  ✏️
-                                </button>
-                                <button
-                                  type="button"
-                                  title="Apagar mensagem"
-                                  aria-label="Apagar mensagem"
-                                  onClick={() => setConfirmingDeleteId(confirmingDeleteId === msg.id ? null : msg.id)}
-                                  className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
-                                >
-                                  🗑️
-                                </button>
-                              </>
-                            )}
+                            <button
+                              type="button"
+                              title="Mais ações"
+                              aria-label="Mais ações da mensagem"
+                              onClick={(e) => {
+                                const r = e.currentTarget.getBoundingClientRect();
+                                setCtxSubmenu(null);
+                                setContextMenu({ x: r.left, y: r.bottom + 4, msgId: msg.id });
+                              }}
+                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                            >
+                              …
+                            </button>
                           </div>
                         </div>
                         {reactPickerFor === msg.id && (
@@ -10061,6 +12059,7 @@ export function App() {
                   })}
                   <div ref={messagesEndRef} />
                 </div>
+                )}
                 {(typingQuery.data?.typing.length ?? 0) > 0 && (
                   <div className="px-4 py-1 text-[11px] text-[var(--dim)] italic shrink-0" aria-live="polite">
                     {typingQuery.data?.typing.map((t) => t.displayName).join(", ")} está digitando…
@@ -10252,7 +12251,7 @@ export function App() {
                   {replyTo && (
                     <div className="flex items-center gap-2 mb-2 px-1 text-xs text-[var(--dim)]">
                       <span className="truncate">
-                        ↩️ Respondendo a <strong className="text-zinc-200">{replyTo.senderName}</strong>: {replyTo.text || "📷 Print"}
+                        ↩️ Respondendo a <strong className="text-zinc-200">{baseMemberName(replyTo.senderName)}</strong>: {replyTo.text || "📷 Print"}
                       </span>
                       <button
                         type="button"
@@ -10318,9 +12317,42 @@ export function App() {
                       </button>
                     </div>
                   )}
+                  {/* Regras do servidor (1.0.16 — P0-8): barra inferior
+                      para quem ainda não aceitou as regras do grupo —
+                      "conclua mais algumas etapas antes de poder falar".
+                      O botão abre a tela de aceite; o servidor também
+                      trava o envio, a reação e o PV até o aceite. */}
+                  {rulesPending && (
+                    <div className="rounded-lg px-3 py-2.5 mb-1.5 bg-amber-500/10 border border-amber-500/40 text-xs text-amber-100 flex items-center justify-between gap-3">
+                      <span>📜 Conclua mais algumas etapas antes de poder falar neste grupo — leia e aceite as regras.</span>
+                      <button
+                        type="button"
+                        onClick={() => setRulesModalOpen(true)}
+                        className="px-2.5 py-1 rounded bg-amber-400 text-zinc-950 font-semibold hover:bg-amber-300 shrink-0"
+                      >
+                        Ver regras
+                      </button>
+                    </div>
+                  )}
+                  {/* Modo lento (1.0.16 — P0-10): indicador no input com o
+                      tempo restante. Quem tem bypassSlowmode não vê o
+                      bloqueio; o servidor impõe de qualquer jeito. */}
+                  {room && room.slowmodeSeconds > 0 && !room.myPermissions.includes("bypassSlowmode") && (
+                    <p className="text-xs text-amber-200/90 mb-1.5">
+                      🐢 Modo lento ativo — {slowmodeRemaining > 0 ? `espere ${slowmodeRemaining}s para enviar outra mensagem.` : `1 mensagem a cada ${room.slowmodeSeconds}s.`}
+                    </p>
+                  )}
                   <form
                     onSubmit={(e: FormEvent) => {
                       e.preventDefault();
+                      if (spoilerBlocked) {
+                        setChatError("Entre no canal para poder falar — ele pode conter spoilers.");
+                        return;
+                      }
+                      if (rulesPending) {
+                        setChatError("Aceite as regras do servidor antes de enviar mensagens.");
+                        return;
+                      }
                       if (!chatText.trim() && !chatImage) {
                         setChatError("Escreva uma mensagem ou anexe um print.");
                         return;
@@ -10348,15 +12380,37 @@ export function App() {
                         if (f) void handleChatImageFile(f);
                       }}
                     />
-                    <button
-                      type="button"
-                      onClick={() => chatImageInputRef.current?.click()}
-                      title="Anexar print (imagem)"
-                      aria-label="Anexar print"
-                      className="px-2 py-2 rounded-lg bg-transparent hover:bg-white/10 text-sm shrink-0"
-                    >
-                      📎
-                    </button>
+                    {/* "+" — mais opções de mensagem (1.0.16 — Pacote 7,
+                        igual ao Discord): o anexo vive aqui. */}
+                    <span className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => { setPlusMenuOpen((v) => !v); setComposerSoon(null); }}
+                        title="Mais opções de mensagem"
+                        aria-label="Mais opções de mensagem"
+                        aria-expanded={plusMenuOpen}
+                        className={`px-2 py-2 rounded-lg bg-transparent hover:bg-white/10 text-sm shrink-0 ${plusMenuOpen ? "bg-white/10" : ""}`}
+                      >
+                        ＋
+                      </button>
+                      {plusMenuOpen && (
+                        <>
+                          <button type="button" aria-label="Fechar mais opções" className="fixed inset-0 z-40 cursor-default" onClick={() => setPlusMenuOpen(false)} />
+                          <div className="absolute left-0 bottom-full mb-2 z-50 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] shadow-2xl p-1.5">
+                            <button
+                              type="button"
+                              onClick={() => { setPlusMenuOpen(false); chatImageInputRef.current?.click(); }}
+                              className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5"
+                            >
+                              📎 Anexar print (imagem)
+                            </button>
+                            <p className="px-2.5 py-1.5 text-[11px] text-[var(--dim)] leading-relaxed">
+                              Enquetes e outros tipos de anexo chegam na 1.1.0.
+                            </p>
+                          </div>
+                        </>
+                      )}
+                    </span>
                     <input
                       ref={chatInputRef}
                       {...FIELDS.sendMessage.text}
@@ -10407,13 +12461,47 @@ export function App() {
                       }}
                       type="text"
                       autoComplete="off"
-                      placeholder={`Enviar mensagem em ${room.name}… (digite @ para mencionar)`}
+                      placeholder={spoilerBlocked ? "Entre no canal para poder falar…" : rulesPending ? "Aceite as regras do servidor para poder falar…" : `Enviar mensagem em ${room.name}… (digite @ para mencionar)`}
+                      disabled={spoilerBlocked}
                       aria-label="Mensagem da sala"
                       className="flex-1 bg-transparent border-0 px-2 py-2 text-[15px] outline-none min-w-0"
                     />
+                    {/* Presente, GIF e figurinha (Pacote 7): NÃO têm sistema
+                        no FinFo — nenhum provedor inventado, nenhum botão
+                        morto: abrem um painel honesto (chegam na 1.1.0). */}
                     <button
                       type="button"
-                      onClick={() => setEmojiPickerOpen((v) => !v)}
+                      onClick={() => { setComposerSoon(composerSoon === "gift" ? null : "gift"); setEmojiPickerOpen(false); setPlusMenuOpen(false); }}
+                      title="Enviar um presente"
+                      aria-label="Enviar um presente"
+                      aria-expanded={composerSoon === "gift"}
+                      className={`px-2 py-2 rounded-lg text-sm shrink-0 ${composerSoon === "gift" ? "bg-[var(--accent)]/20" : "hover:bg-white/10"}`}
+                    >
+                      🎁
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setComposerSoon(composerSoon === "gif" ? null : "gif"); setEmojiPickerOpen(false); setPlusMenuOpen(false); }}
+                      title="Abrir o selecionador de GIFs"
+                      aria-label="Abrir o selecionador de GIFs"
+                      aria-expanded={composerSoon === "gif"}
+                      className={`px-1.5 py-1 rounded-md border text-[10px] font-extrabold shrink-0 ${composerSoon === "gif" ? "bg-[var(--accent)]/20 border-[var(--accent)]/40" : "border-[var(--border)] hover:bg-white/10"}`}
+                    >
+                      GIF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setComposerSoon(composerSoon === "sticker" ? null : "sticker"); setEmojiPickerOpen(false); setPlusMenuOpen(false); }}
+                      title="Abrir selecionador de figurinhas"
+                      aria-label="Abrir selecionador de figurinhas"
+                      aria-expanded={composerSoon === "sticker"}
+                      className={`px-2 py-2 rounded-lg text-sm shrink-0 ${composerSoon === "sticker" ? "bg-[var(--accent)]/20" : "hover:bg-white/10"}`}
+                    >
+                      🖼️
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setEmojiPickerOpen((v) => !v); setComposerSoon(null); setPlusMenuOpen(false); }}
                       title="Smilies e Powers"
                       aria-label="Abrir seletor de smilies e powers"
                       aria-expanded={emojiPickerOpen}
@@ -10421,10 +12509,55 @@ export function App() {
                     >
                       😀
                     </button>
-                    <button type="submit" className="w-9 h-9 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-extrabold flex items-center justify-center shrink-0 disabled:opacity-40" aria-label="Enviar mensagem" disabled={sendMessageMut.isPending || runAppCommandMut.isPending}>
-                      ↑
+                    {/* Apps (Pacote 7): diretório de apps do grupo
+                        (comandos dos bots instalados). */}
+                    <button
+                      type="button"
+                      onClick={() => setAppsDirectoryOpen(true)}
+                      title="Apps"
+                      aria-label="Apps"
+                      className="px-2 py-2 rounded-lg text-sm shrink-0 hover:bg-white/10"
+                    >
+                      ▦
                     </button>
+                    {(chatText.trim() || chatImage) && (
+                      <button type="submit" className="w-9 h-9 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-extrabold flex items-center justify-center shrink-0 disabled:opacity-40" aria-label="Enviar mensagem" disabled={sendMessageMut.isPending || runAppCommandMut.isPending || slowmodeRemaining > 0 || rulesPending || spoilerBlocked}>
+                        ↑
+                      </button>
+                    )}
                   </form>
+                  {/* Presente/GIF/figurinha (Pacote 7): painel honesto —
+                      chegam na 1.1.0 com os emojis/figurinhas
+                      personalizados; nada aqui é botão morto. */}
+                  {composerSoon && (
+                    <div className="mt-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2.5 text-xs flex items-start justify-between gap-3" role="status">
+                      <p className="leading-relaxed text-[var(--dim)]">
+                        {composerSoon === "gift" && (
+                          <>🎁 <strong className="text-[var(--text)]">Enviar um presente</strong> — os presentes chegam na 1.1.0, junto com os emojis e figurinhas personalizados. Por enquanto, você pode presentear powers na Loja de Powers.</>
+                        )}
+                        {composerSoon === "gif" && (
+                          <>🎬 <strong className="text-[var(--text)]">GIFs</strong> — chegam na 1.1.0, junto com os emojis e figurinhas personalizados do servidor. O FinFo não usa provedor externo de GIFs.</>
+                        )}
+                        {composerSoon === "sticker" && (
+                          <>🖼️ <strong className="text-[var(--text)]">Figurinhas</strong> — chegam na 1.1.0, junto com os emojis personalizados do servidor (a gestão de emojis já está em Config. do servidor → Emoji).</>
+                        )}
+                      </p>
+                      <span className="flex gap-1.5 shrink-0">
+                        {composerSoon === "gift" && (
+                          <button
+                            type="button"
+                            onClick={() => { setComposerSoon(null); setView("sanctuary"); }}
+                            className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[#BFE97A] font-semibold"
+                          >
+                            Abrir Loja de Powers
+                          </button>
+                        )}
+                        <button type="button" onClick={() => setComposerSoon(null)} aria-label="Fechar" className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[var(--dim)] hover:text-white">
+                          ✕
+                        </button>
+                      </span>
+                    </div>
+                  )}
                   {chatError && <p className="text-xs text-rose-300 mt-1.5">{chatError}</p>}
                 </div>
               </>
@@ -10434,35 +12567,61 @@ export function App() {
           </section>
           )}
 
-          {/* --- Right rail: members (enxuta: na voz no topo, offline atrás
-              de toggle e agrupado por tag; ações só no hover/foco) --- */}
+          {/* Divisor arrastável (1.0.16 — Pacote 5): lista de membros
+              redimensionável, como no Discord. */}
           {!stageExpanded && navMode === "group" && membersOpen && (
-            <aside className="bg-[var(--surface-2)] border-l border-[var(--border)] p-3 flex flex-col min-h-0" aria-label="Membros do grupo">
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Redimensionar lista de membros"
+              title="Arraste para redimensionar a lista de membros"
+              onMouseDown={startSidebarResize("members")}
+              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--accent)]/50 active:bg-[var(--accent)] transition-colors"
+            />
+          )}
+
+          {/* --- Right rail: members (1.0.16 — Pacote 5, igual ao Discord:
+              Atividade no topo, grupos de cargo com contagens ao vivo,
+              Disponível e Offline no fim; offline com nome apagado e
+              avatar dessaturado, como na 1.0.15) --- */}
+          {!stageExpanded && navMode === "group" && membersOpen && (
+            <aside className="bg-[var(--surface-2)] border-l border-[var(--border)] p-3 flex flex-col min-h-0 shrink-0" style={{ width: membersWidth }} aria-label="Membros do grupo">
               <div className="flex items-center justify-between shrink-0 px-1">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros ({group.members.length})</h3>
               </div>
               <div className="space-y-0.5 overflow-y-auto custom-scroll pr-1 mt-2 min-h-0">
-                {onlineMembers.length > 0 && (
+                {activityMembers.length > 0 && (
                   <>
-                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">Na voz · {onlineMembers.length}</p>
-                    {onlineMembers.map((m) => renderMemberRow(m, true))}
+                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)]">Atividade — {activityMembers.length}</p>
+                    <div className="px-1 pt-1">{activityMembers.map((m) => renderActivityCard(m))}</div>
                   </>
                 )}
+                {onlineRoleSections.map((sec) => (
+                  <div key={sec.key}>
+                    <p
+                      className="px-2 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]"
+                      style={sec.colorHex ? { color: sec.colorHex } : undefined}
+                    >
+                      {sec.title} — {sec.members.length}
+                    </p>
+                    {sec.members.map((m) => renderMemberRow(m, memberInVoice(m)))}
+                  </div>
+                ))}
                 {availableMembers.length > 0 && (
                   <>
-                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[#BFE97A]">Online · {availableMembers.length}</p>
-                    {availableMembers.map((m) => renderMemberRow(m, false))}
+                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[#BFE97A]">Disponível — {availableMembers.length}</p>
+                    {availableMembers.map((m) => renderMemberRow(m, memberInVoice(m)))}
                   </>
                 )}
                 {offlineMembers.length > 0 && (
                   <>
                     <button
                       type="button"
-                      onClick={() => setOfflineOpen((v) => !(v ?? onlineMembers.length === 0))}
+                      onClick={() => setOfflineOpen((v) => !(v ?? activityMembers.length + onlineMembers.length === 0))}
                       aria-expanded={offlineShown}
                       className="w-full flex items-center justify-between px-2 pt-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white"
                     >
-                      <span>Offline · {offlineMembers.length}</span>
+                      <span>Offline — {offlineMembers.length}</span>
                       <span>{offlineShown ? "▾" : "▸"}</span>
                     </button>
                     {offlineShown &&
@@ -10472,7 +12631,7 @@ export function App() {
                             className="px-2 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]"
                             style={sec.colorHex ? { color: sec.colorHex } : undefined}
                           >
-                            {sec.title} · {sec.members.length}
+                            {sec.title} — {sec.members.length}
                           </p>
                           {sec.members.map((m) => renderMemberRow(m, false))}
                         </div>
@@ -10531,7 +12690,7 @@ export function App() {
           <div className="px-3.5 py-2.5 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" />
-              <span className="text-xs font-bold truncate">PV: <NameplateFrame banner={pvBannerOf(pvTarget)}>{pvTarget.name}</NameplateFrame></span>
+              <span className="text-xs font-bold truncate">PV: <NameplateFrame banner={pvBannerOf(pvTarget)}>{baseMemberName(pvTarget.name)}</NameplateFrame></span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <button type="button" onClick={() => setPvTarget(null)} aria-label="Fechar chat privado" className="text-[var(--dim)] hover:text-white text-sm px-1">
@@ -10570,11 +12729,11 @@ export function App() {
                     {m.fromSelf ? (
                       <NameplateFrame banner={profile.bannerUrl}><StyledName name="Você" nickCode={profile.nickCode} fallbackClass="text-zinc-300 font-bold" /></NameplateFrame>
                     ) : (
-                      <NameplateFrame banner={pvBannerOf(pvTarget)}><strong className="text-zinc-300 truncate min-w-0">{pvTarget.name}</strong></NameplateFrame>
+                      <NameplateFrame banner={pvBannerOf(pvTarget)}><strong className="text-zinc-300 truncate min-w-0">{baseMemberName(pvTarget.name)}</strong></NameplateFrame>
                     )}
                     <span className="text-[10px] text-[var(--muted)] mono shrink-0">{formatMessageTime(m.createdAt, m.time)}</span>
                     <span className="ml-auto flex gap-0.5 shrink-0 opacity-0 group-hover:opacity-100">
-                      <button type="button" title="Responder" aria-label="Responder mensagem privada" onClick={() => setPvReplyTo({ id: m.id, senderName: m.fromSelf ? "Você" : (pvTarget?.name ?? "PV"), text: m.text })} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
+                      <button type="button" title="Responder" aria-label="Responder mensagem privada" onClick={() => setPvReplyTo({ id: m.id, senderName: m.fromSelf ? "Você" : baseMemberName(pvTarget?.name ?? "PV"), text: m.text })} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
                         ↩️
                       </button>
                       <button type="button" title="Reagir com emoji" aria-label="Reagir com emoji" onClick={() => setPvReactPickerFor(pvReactPickerFor === m.id ? null : m.id)} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
@@ -10609,7 +12768,7 @@ export function App() {
                   </div>
                   {reply && (
                     <p className="text-[11px] text-[var(--dim)] border-l-2 border-[var(--border-strong)] pl-2 mt-0.5 truncate">
-                      ↩️ {reply.senderName}: {reply.text || "📷 Print"}
+                      ↩️ {baseMemberName(reply.senderName)}: {reply.text || "📷 Print"}
                     </p>
                   )}
                   {pvEditingId === m.id ? (
@@ -10708,7 +12867,7 @@ export function App() {
           {pvReplyTo && (
             <div className="px-3 pt-2 flex items-center gap-2 text-[11px] text-[var(--dim)] bg-[var(--surface)]">
               <span className="truncate">
-                ↩️ Respondendo a <strong className="text-zinc-200">{pvReplyTo.senderName}</strong>: {pvReplyTo.text || "📷 Print"}
+                ↩️ Respondendo a <strong className="text-zinc-200">{baseMemberName(pvReplyTo.senderName)}</strong>: {pvReplyTo.text || "📷 Print"}
               </span>
               <button type="button" onClick={() => setPvReplyTo(null)} aria-label="Cancelar resposta" className="shrink-0 px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
                 ✕
@@ -10829,6 +12988,69 @@ export function App() {
             onSubmit={(code) => joinInviteMut.mutate(code)}
           />
         </Modal>
+      )}
+
+      {/* Baixar apps (1.0.16 — Pacote 5, trilho do Discord): o app de
+          desktop (Windows) e a versão web — sem inventar loja de apps. */}
+      {downloadAppsOpen && (
+        <Modal title="⬇️ Baixar o FinFo" onClose={() => setDownloadAppsOpen(false)}>
+          <div className="space-y-3 text-sm">
+            <p className="text-[var(--dim)] leading-relaxed">
+              Use o FinFo no navegador ou baixe o aplicativo para Windows (com voz e captura de tela nativas).
+            </p>
+            <a href="https://finfo.rtsystems.app" target="_blank" rel="noreferrer" className={`${btnPrimary} block text-center`}>
+              🌐 Abrir o FinFo na web
+            </a>
+            <a
+              href="https://github.com/AllefOliveiraLuby/finfo/releases"
+              target="_blank"
+              rel="noreferrer"
+              className={`${btnGhost} block text-center`}
+            >
+              💻 Baixar o instalador para Windows (.exe)
+            </a>
+            <p className="text-[11px] text-[var(--dim)] leading-relaxed">
+              O instalador ainda não é assinado — o Windows (SmartScreen) pode avisar na primeira instalação.
+            </p>
+          </div>
+        </Modal>
+      )}
+
+      {channelSettings && (
+        <ChannelSettingsModal
+          group={channelSettings.group}
+          room={channelSettings.room}
+          token={sessionToken ?? ""}
+          notify={notify}
+          onClose={() => setChannelSettings(null)}
+          onSaveOverview={(args) => {
+            saveRoomMut.mutate({
+              name: args.name,
+              restricted: channelSettings.room.restricted,
+              allowedTagIds: channelSettings.room.allowedTagIds,
+              type: channelSettings.room.type,
+              topic: args.topic,
+              slowmodeSeconds: args.slowmodeSeconds,
+              isSpoiler: args.isSpoiler,
+              isAgeRestricted: args.isAgeRestricted,
+            });
+            setChannelSettings(null);
+          }}
+          onDelete={() => {
+            deleteRoomMut.mutate();
+            setChannelSettings(null);
+          }}
+        />
+      )}
+
+      {quickSwitchOpen && (
+        <QuickSwitchModal
+          groups={groups}
+          dmThreads={(pvThreadsQuery.data?.threads ?? []).map((t) => ({ peerId: t.peerId, peerName: t.peerName }))}
+          onClose={() => setQuickSwitchOpen(false)}
+          onPick={quickSwitchPick}
+          onPickPrevious={quickSwitchPickPrevious}
+        />
       )}
 
       {modal === "room" && (
@@ -11101,6 +13323,13 @@ export function App() {
           onSaveAbout={(text) => setAboutMut.mutate(text)}
           savingAbout={setAboutMut.isPending}
           lgpd={state?.lgpd ?? null}
+          textSize={textSize}
+          onTextSize={setTextSize}
+          reduceMotion={reduceMotion}
+          onToggleReduceMotion={() => setReduceMotion((v) => !v)}
+          highContrast={highContrast}
+          onToggleHighContrast={() => setHighContrast((v) => !v)}
+          onOpenDevPortal={() => setDevOpen(true)}
         />
       )}
 
@@ -11120,6 +13349,60 @@ export function App() {
           groups={(state?.groups ?? []).map((g) => ({ id: g.id, name: g.name, icon: g.icon }))}
           onClose={() => setDevOpen(false)}
           notify={notify}
+        />
+      )}
+
+      {/* Config. de notificação do servidor (1.0.16 — Pacote 7, menu
+          do servidor): silenciar o grupo, nível de notificação e
+          ocultar canais silenciados — as mesmas actions do menu de
+          botão direito, numa tela própria como no Discord. */}
+      {serverNotifGroup && (
+        <ServerNotificationModal
+          group={serverNotifGroup}
+          onClose={() => setServerNotifGroup(null)}
+          onSetMute={(until) => setGroupMuteMut.mutate({ groupId: serverNotifGroup.id, mutedUntil: until })}
+          onSetNotifications={(level) => setGroupNotificationsMut.mutate({ groupId: serverNotifGroup.id, level })}
+          onToggleHideMuted={() => setHideMutedChannelsMut.mutate({ groupId: serverNotifGroup.id, hide: !(serverNotifGroup.mySettings?.hideMutedChannels ?? false) })}
+          onToggleSuppressRoleMentions={() =>
+            setGroupNotificationsMut.mutate({
+              groupId: serverNotifGroup.id,
+              level: serverNotifGroup.mySettings?.notifications ?? "all",
+              suppressRoleMentions: !(serverNotifGroup.mySettings?.suppressRoleMentions ?? false),
+            })
+          }
+        />
+      )}
+
+      {/* Onboarding de entrada (1.0.16 — Pacote 9, P1-1): modal com as
+          perguntas "antes de entrar" — abre ao entrar num grupo com
+          perguntas obrigatórias pendentes ou pela barra no chat. */}
+      {onboardingGroupId && state?.groups.find((g) => g.id === onboardingGroupId) && (
+        <OnboardingModal
+          group={state.groups.find((g) => g.id === onboardingGroupId)!}
+          token={sessionToken ?? ""}
+          notify={notify}
+          onClose={() => setOnboardingGroupId(null)}
+        />
+      )}
+
+      {/* Diretório de Apps (1.0.16 — Pacote 7): os apps instalados no
+          grupo e os comandos deles; "Usar" insere "/comando" no chat. */}
+      {appsDirectoryOpen && group && (
+        <AppsDirectoryModal
+          groupId={group.id}
+          groupName={group.name}
+          token={sessionToken ?? ""}
+          notify={notify}
+          onClose={() => setAppsDirectoryOpen(false)}
+          onUseCommand={(name) => {
+            setAppsDirectoryOpen(false);
+            setChatText(`/${name} `);
+            chatInputRef.current?.focus();
+          }}
+          onOpenDevPortal={() => {
+            setAppsDirectoryOpen(false);
+            setDevOpen(true);
+          }}
         />
       )}
 
@@ -11143,6 +13426,9 @@ export function App() {
           const isSelfMenu = m.isSelf;
           const friendState = friendStateFor(m.userId);
           const targetInVoice = userMenu.voiceRoomId !== null;
+          // Moderação (1.0.16 — P0-3/P0-4): ações permitidas sobre este
+          // membro (permissão + hierarquia; nunca eu mesmo, nunca o dono).
+          const mod = moderationFor(menuGroup, m);
           const myGroups: MenuGroupRef[] = groups.map((g) => ({ id: g.id, name: g.name, icon: g.icon }));
           const acts: MenuActivity[] = groupActivities.map((a) => ({ id: a.id, name: a.name, appName: a.appName, description: a.description }));
           const close = () => setUserMenu(null);
@@ -11169,6 +13455,30 @@ export function App() {
               memberRoleIds={m.roleIds}
               myHighestRolePosition={myHighestRolePosition}
               canManageRoles={canManageRolesOf(menuGroup)}
+              canKick={mod.canKick}
+              canBan={mod.canBan}
+              canTimeout={mod.canTimeout}
+              isTimedOut={Boolean(m.timeoutUntil && m.timeoutUntil > Date.now())}
+              onKick={() => {
+                setKickTarget({ member: m, groupId: menuGroup?.id ?? "" });
+                setKickReason("");
+                close();
+              }}
+              onBan={() => {
+                setBanTarget({ member: m, groupId: menuGroup?.id ?? "" });
+                setBanReason("");
+                close();
+              }}
+              onTimeout={() => {
+                setTimeoutTarget({ member: m, groupId: menuGroup?.id ?? "" });
+                setTimeoutDuration(600);
+                setTimeoutReason("");
+                close();
+              }}
+              onRemoveTimeout={() => {
+                if (m.userId && menuGroup) removeTimeoutMut.mutate({ groupId: menuGroup.id, targetUserId: m.userId });
+                close();
+              }}
               onToggleRole={(roleId) => {
                 assignRoleMut.mutate({
                   groupId: menuGroup?.id ?? "",
@@ -11308,6 +13618,10 @@ export function App() {
                 notify("Grupo marcado como lido.");
                 close();
               }}
+              onOpenHub={() => {
+                setServerHubGroup(g);
+                close();
+              }}
               onCopyInvite={() => {
                 const url = `${window.location.origin}/invite/${g.inviteCode}`;
                 void navigator.clipboard?.writeText(url).catch(() => undefined);
@@ -11401,7 +13715,10 @@ export function App() {
               onClose={close}
               onEdit={() => {
                 setEditingRoomId(rm.room.id);
-                setModal("room");
+                // 1.0.16 (Pacote 6): "Editar sala" abre o modal de
+                // Configurações do canal (o RoomForm continua só para
+                // criar sala nova).
+                setChannelSettings({ group: rm.group, room: rm.room });
                 close();
               }}
               onDelete={() => {
@@ -11435,10 +13752,19 @@ export function App() {
           x={folderMenu.x}
           y={folderMenu.y}
           folderName={folderMenu.folderName}
+          color={state?.folders.find((f) => f.id === folderMenu.folderId)?.color ?? null}
           onClose={() => setFolderMenu(null)}
           onRename={() => {
             setFolderRename({ id: folderMenu.folderId, name: folderMenu.folderName });
             setFolderName(folderMenu.folderName);
+            setFolderMenu(null);
+          }}
+          onSetColor={(color) => {
+            setGroupFolderColorMut.mutate({ folderId: folderMenu.folderId, color });
+            setFolderMenu(null);
+          }}
+          onMarkRead={() => {
+            markFolderReadMut.mutate({ folderId: folderMenu.folderId });
             setFolderMenu(null);
           }}
           onDelete={() => {
@@ -11628,9 +13954,52 @@ export function App() {
         </Modal>
       )}
 
+      {/* Tela de aceite das regras (1.0.16 — P0-8): aberta pela barra
+          "conclua mais algumas etapas" no chat. Lista as regras do
+          grupo em ordem e, quando houver, aponta o canal de regras. */}
+      {rulesModalOpen && group && (
+        <Modal title={`📜 Regras do servidor — ${group.name}`} onClose={() => setRulesModalOpen(false)}>
+          <div className="space-y-3">
+            {group.rulesChannelId &&
+              (() => {
+                const ch = group.rooms.find((r) => r.id === group.rulesChannelId);
+                return ch ? (
+                  <p className="text-xs text-[var(--dim)]">As regras também estão no canal #{ch.name} deste grupo.</p>
+                ) : null;
+              })()}
+            {group.rules.length === 0 ? (
+              <p className="text-sm text-[var(--dim)]">Este grupo não tem regras configuradas.</p>
+            ) : (
+              <ol className="space-y-2 list-decimal list-inside">
+                {group.rules.map((r) => (
+                  <li key={r.id} className="text-sm break-words">
+                    {r.text}
+                  </li>
+                ))}
+              </ol>
+            )}
+            {selfMember && !selfMember.rulesAccepted && !selfMember.verified ? (
+              <button
+                type="button"
+                onClick={() => acceptServerRulesMut.mutate({ groupId: group.id })}
+                disabled={acceptServerRulesMut.isPending}
+                className={btnPrimary + " disabled:opacity-40"}
+              >
+                ✅ Eu li e aceito as regras
+              </button>
+            ) : (
+              <p className="text-xs text-[var(--dim)]">Você já aceitou as regras ou foi verificado manualmente.</p>
+            )}
+          </div>
+        </Modal>
+      )}
+
       {serverSettingsGroup &&
         (() => {
-          const g = serverSettingsGroup;
+          // 1.0.16 (Pacote 6): o grupo vem do estado VIVO, não do
+          // snapshot da abertura — senão um cargo criado na aba Cargos
+          // (ou qualquer mudança) só apareceria ao reabrir o modal.
+          const g = groups.find((x) => x.id === serverSettingsGroup.id) ?? serverSettingsGroup;
           const admin = isAdminOf(g);
           return (
             <Modal title={`⚙️ Config. do servidor — ${g.name}`} onClose={() => setServerSettingsGroup(null)} xwide>
@@ -11638,38 +14007,115 @@ export function App() {
                   seções e o conteúdo à direita. Nenhuma função foi
                   removida — só reorganizada por aba. */}
               <div className="flex gap-5 items-start">
-                <aside className="w-44 shrink-0 sticky top-0 space-y-1" aria-label="Seções das configurações do servidor">
-                  {(
-                    [
-                      { id: "overview", label: "📋 Visão geral" },
-                      { id: "invites", label: "🔗 Convites" },
-                      { id: "roles", label: "👑 Cargos" },
-                      { id: "tags", label: "🏷️ Tags" },
-                      ...(admin
+                <aside className="w-44 shrink-0 sticky top-0 space-y-1 max-h-[75vh] overflow-y-auto custom-scroll pr-1" aria-label="Seções das configurações do servidor">
+                  {(() => {
+                    // Shell completo das Config. do servidor (1.0.16 —
+                    // Pacote 7): TODAS as seções da inspeção (seção 11),
+                    // nesta ordem, com os grupos do Discord. "Diretório
+                    // de Apps" NÃO é aba — abre a página de apps (a
+                    // inspeção diz que não é página de configurações).
+                    const perms = myServerPerms(g);
+                    const canManage = admin || perms.has("manageGroup");
+                    type NavItem =
+                      | { kind: "tab"; id: ServerSettingsTab; label: string }
+                      | { kind: "header"; label: string }
+                      | { kind: "action"; id: "apps-directory"; label: string };
+                    const items: NavItem[] = [
+                      { kind: "tab", id: "overview", label: "📋 Perfil do servidor" },
+                      ...(canManage
                         ? [
-                            { id: "transfer", label: "🔄 Transferir admin" },
-                            { id: "reports", label: "🚩 Denúncias" },
-                            { id: "delete", label: "🗑️ Excluir grupo" },
+                            { kind: "tab", id: "tag", label: "🏷️ Tag do servidor" } as NavItem,
+                            { kind: "tab", id: "engagement", label: "📈 Engajamento" } as NavItem,
                           ]
                         : []),
-                    ] as { id: ServerSettingsTab; label: string }[]
-                  ).map(({ id, label }) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setServerSettingsTab(id)}
-                      aria-current={serverSettingsTab === id ? "true" : undefined}
-                      className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition ${
-                        serverSettingsTab === id
-                          ? "bg-white/10 text-white"
-                          : id === "delete"
-                            ? "text-rose-300 hover:bg-rose-500/10"
-                            : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                      { kind: "tab", id: "boosts", label: "💎 Vantagens de Impulso" },
+                      { kind: "header", label: "Expressões" },
+                      { kind: "tab", id: "emoji", label: "😀 Emoji" },
+                      { kind: "tab", id: "stickers", label: "🖼️ Figurinhas" },
+                      { kind: "tab", id: "soundboard", label: "🔊 Painel de efeitos sonoros" },
+                      { kind: "header", label: "Pessoas" },
+                      ...(admin || ["manageGroup", "manageRoles", "kick", "ban", "timeout"].some((x) => perms.has(x))
+                        ? [{ kind: "tab", id: "members", label: "👥 Membros" } as NavItem]
+                        : []),
+                      { kind: "tab", id: "roles", label: "👑 Cargos" },
+                      { kind: "tab", id: "invites", label: "🔗 Convites" },
+                      { kind: "tab", id: "access", label: "🚪 Acesso" },
+                      { kind: "tab", id: "onboarding", label: "🎯 Canais e Cargos" },
+                      { kind: "tab", id: "tags", label: "🏷️ Tags" },
+                      { kind: "header", label: "Apps" },
+                      { kind: "tab", id: "integrations", label: "🔌 Integrações" },
+                      { kind: "action", id: "apps-directory", label: "▦ Diretório de Apps" },
+                      ...(admin || perms.has("manageRoles")
+                        ? [{ kind: "tab", id: "commands", label: "🤖 Comandos" } as NavItem]
+                        : []),
+                      { kind: "header", label: "Moderação" },
+                      ...(admin || ["manageGroup", "kick", "ban"].some((x) => perms.has(x))
+                        ? [{ kind: "tab", id: "security", label: "🚨 Configurações de Segurança" } as NavItem]
+                        : []),
+                      ...(admin || perms.has("viewAuditLog")
+                        ? [{ kind: "tab", id: "audit", label: "📜 Registro de Auditoria" } as NavItem]
+                        : []),
+                      ...(admin || perms.has("ban")
+                        ? [{ kind: "tab", id: "bans", label: "🔨 Banimentos" } as NavItem]
+                        : []),
+                      ...(canManage
+                        ? [{ kind: "tab", id: "automod", label: "🛡️ AutoMod" } as NavItem]
+                        : []),
+                      ...(admin || perms.has("viewAnalytics") || perms.has("manageGroup")
+                        ? [{ kind: "tab", id: "analytics", label: "📊 Análises" } as NavItem]
+                        : []),
+                      { kind: "tab", id: "community", label: "🌐 Habilitar comunidade" },
+                      { kind: "tab", id: "template", label: "📄 Modelo do servidor" },
+                      ...(admin
+                        ? [
+                            { kind: "tab", id: "transfer", label: "🔄 Transferir admin" } as NavItem,
+                            { kind: "tab", id: "reports", label: "🚩 Denúncias" } as NavItem,
+                            { kind: "tab", id: "delete", label: "🗑️ Excluir grupo" } as NavItem,
+                          ]
+                        : []),
+                    ];
+                    return items.map((item, i) => {
+                      if (item.kind === "header") {
+                        return (
+                          <p key={`h-${i}`} className="px-3 pt-3 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--dim)]">
+                            {item.label}
+                          </p>
+                        );
+                      }
+                      if (item.kind === "action") {
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => {
+                              setServerSettingsGroup(null);
+                              setAppsDirectoryOpen(true);
+                            }}
+                            className="w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                          >
+                            {item.label}
+                          </button>
+                        );
+                      }
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setServerSettingsTab(item.id)}
+                          aria-current={serverSettingsTab === item.id ? "true" : undefined}
+                          className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition ${
+                            serverSettingsTab === item.id
+                              ? "bg-white/10 text-white"
+                              : item.id === "delete"
+                                ? "text-rose-300 hover:bg-rose-500/10"
+                                : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    });
+                  })()}
                 </aside>
                 <div className="flex-1 min-w-0">
                 {serverSettingsTab === "overview" && (
@@ -11696,11 +14142,17 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        const args: { groupId: string; name?: string; icon?: string } = { groupId: g.id };
+                        const args: { groupId: string; name?: string; icon?: string; description?: string | null; bannerColor?: string | null; features?: string[] } = { groupId: g.id };
                         if (serverSettingsName.trim() && serverSettingsName.trim() !== g.name) args.name = serverSettingsName.trim();
                         const iconToSave = serverSettingsIconUrl.trim() ? serverSettingsIconUrl.trim() : serverSettingsIcon;
                         if (iconToSave !== g.icon) args.icon = iconToSave;
-                        if (args.name || args.icon) updateGroupMut.mutate(args);
+                        // Perfil do servidor (1.0.16 — P0-13): só envia
+                        // o que mudou; descrição vazia limpa, faixa
+                        // vazia limpa, tags comparadas por conteúdo.
+                        if (serverSettingsDescription.trim() !== (g.description ?? "")) args.description = serverSettingsDescription.trim();
+                        if (serverSettingsBannerColor !== (g.bannerColor ?? "")) args.bannerColor = serverSettingsBannerColor ? serverSettingsBannerColor : null;
+                        if (JSON.stringify(serverSettingsFeatures) !== JSON.stringify(g.features ?? [])) args.features = serverSettingsFeatures;
+                        if (args.name || args.icon || args.description !== undefined || args.bannerColor !== undefined || args.features) updateGroupMut.mutate(args);
                       }}
                       disabled={updateGroupMut.isPending}
                       className={btnPrimary}
@@ -11750,6 +14202,117 @@ export function App() {
                     </div>
                   )}
                   {serverSettingsIconError && <p className="text-[11px] text-rose-300">{serverSettingsIconError}</p>}
+                  {/* Perfil do servidor (1.0.16 — P0-13, Pacote 4):
+                      descrição, faixa e características/tags. "Jogos
+                      jogados" fica para P1 (o FinFo não detecta jogos)
+                      e "Perfil privado" não se aplica (grupos do FinFo
+                      já são privados). Salva junto com nome/ícone no
+                      botão Salvar acima. */}
+                  <div className="pt-3 mt-1 border-t border-[var(--border)] space-y-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Perfil do servidor</p>
+                    <label className="block text-xs text-[var(--dim)] space-y-1">
+                      Descrição
+                      <textarea
+                        value={serverSettingsDescription}
+                        onChange={(e) => setServerSettingsDescription(e.target.value)}
+                        maxLength={1024}
+                        rows={3}
+                        placeholder="Descreva o grupo para quem entrar por convite…"
+                        aria-label="Descrição do grupo"
+                        className={inputCls + " w-full resize-y"}
+                      />
+                    </label>
+                    <div className="space-y-1">
+                      <p className="text-xs text-[var(--dim)]">Faixa (cor do cartão do grupo)</p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <input
+                          type="color"
+                          value={serverSettingsBannerColor || "#5865f2"}
+                          onChange={(e) => setServerSettingsBannerColor(e.target.value)}
+                          aria-label="Cor da faixa do grupo"
+                          className="w-9 h-9 rounded-lg bg-transparent cursor-pointer"
+                        />
+                        <input
+                          value={serverSettingsBannerColor}
+                          onChange={(e) => setServerSettingsBannerColor(e.target.value)}
+                          type="text"
+                          placeholder="#5865f2 (vazio = sem faixa)"
+                          aria-label="Cor da faixa em hex"
+                          className={inputCls + " w-44"}
+                        />
+                        {serverSettingsBannerColor && (
+                          <button type="button" onClick={() => setServerSettingsBannerColor("")} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
+                            Sem faixa
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-xs text-[var(--dim)]">Características / tags (máx. 20)</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {serverSettingsFeatures.map((f) => (
+                          <span key={f} className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white/5 border border-[var(--border)] text-xs">
+                            {f}
+                            <button type="button" onClick={() => setServerSettingsFeatures((v) => v.filter((x) => x !== f))} aria-label={`Remover tag ${f}`} className="text-[var(--dim)] hover:text-white">
+                              ✕
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          value={serverSettingsNewFeature}
+                          onChange={(e) => setServerSettingsNewFeature(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key !== "Enter") return;
+                            e.preventDefault();
+                            const v = serverSettingsNewFeature.trim().slice(0, 30);
+                            if (v && serverSettingsFeatures.length < 20 && !serverSettingsFeatures.includes(v)) {
+                              setServerSettingsFeatures((old) => [...old, v]);
+                              setServerSettingsNewFeature("");
+                            }
+                          }}
+                          type="text"
+                          maxLength={30}
+                          placeholder="Nova tag… (Enter para adicionar)"
+                          aria-label="Nova característica do grupo"
+                          className={inputCls + " flex-1 min-w-[140px]"}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const v = serverSettingsNewFeature.trim().slice(0, 30);
+                            if (v && serverSettingsFeatures.length < 20 && !serverSettingsFeatures.includes(v)) {
+                              setServerSettingsFeatures((old) => [...old, v]);
+                              setServerSettingsNewFeature("");
+                            }
+                          }}
+                          className={btnGhost + " text-xs"}
+                        >
+                          + Adicionar
+                        </button>
+                      </div>
+                    </div>
+                    {(g.description || g.bannerColor || (g.features ?? []).length > 0) && (
+                      <div className="rounded-xl overflow-hidden border border-[var(--border)]">
+                        {g.bannerColor && <div className="h-2" style={{ backgroundColor: g.bannerColor }} />}
+                        <div className="p-2.5 bg-black/25 space-y-1">
+                          <p className="text-xs font-bold flex items-center gap-1.5">
+                            <GroupIcon icon={g.icon} className="text-sm" imgClassName="w-5 h-5 rounded object-cover" /> {g.name}
+                          </p>
+                          {g.description && <p className="text-xs text-[var(--dim)] whitespace-pre-wrap break-words">{g.description}</p>}
+                          {(g.features ?? []).length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {g.features.map((f) => (
+                                <span key={f} className="px-2 py-0.5 rounded-full bg-white/5 border border-[var(--border)] text-[11px]">{f}</span>
+                              ))}
+                            </div>
+                          )}
+                          <p className="text-[11px] text-[var(--muted)]">Prévia do cartão — salva para aplicar as mudanças.</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </section>
                 )}
                 {serverSettingsTab === "invites" && (
@@ -11780,6 +14343,9 @@ export function App() {
                   </div>
                   <p className="text-[11px] text-[var(--dim)]">Regenerar revoga o convite anterior e copia o link novo.</p>
                 </section>
+                {/* Convite personalizado (1.0.16 — Pacote 10, P1-14): só
+                    o admin define o código FNF próprio do grupo. */}
+                {admin && <VanityCodeSection group={g} token={sessionToken ?? ""} notify={notify} />}
                 {/* Convites com expiração/uso (1.0.9): gerenciar os convites
                     ativos do grupo; o código principal continua acima. */}
                 <GroupInvitesSection groupId={g.id} token={sessionToken ?? ""} notify={notify} />
@@ -11812,6 +14378,11 @@ export function App() {
                     onDelete={(roleId) => deleteRoleForMut.mutate({ groupId: g.id, roleId })}
                     onReorder={(roleIds) => reorderRolesForMut.mutate({ groupId: g.id, roleIds })}
                     onSetPermissions={(roleId, permissions) => setRolePermissionsForMut.mutate({ groupId: g.id, roleId, permissions })}
+                    onAssign={(args) => assignRoleMut.mutate({ groupId: g.id, ...args })}
+                    onViewAsRoles={(roleIds) => {
+                      setServerSettingsGroup(null);
+                      void startPreview(g, roleIds);
+                    }}
                   />
                 </section>
                 )}
@@ -11825,7 +14396,7 @@ export function App() {
                           .filter((m) => !m.isSelf)
                           .map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.name}
+                              {baseMemberName(m.name)}
                             </option>
                           ))}
                       </select>
@@ -11884,6 +14455,89 @@ export function App() {
                     )}
                   </section>
                 )}
+                {serverSettingsTab === "members" && (
+                  <MembersAdminTab
+                    group={g}
+                    token={sessionToken ?? ""}
+                    notify={notify}
+                    onTimeout={(m) => {
+                      setTimeoutTarget({ member: m, groupId: g.id });
+                      setTimeoutDuration(600);
+                      setTimeoutReason("");
+                    }}
+                    onKick={(m) => {
+                      setKickTarget({ member: m, groupId: g.id });
+                      setKickReason("");
+                    }}
+                    onBan={(m) => {
+                      setBanTarget({ member: m, groupId: g.id });
+                      setBanReason("");
+                    }}
+                  />
+                )}
+                {serverSettingsTab === "audit" && <AuditLogTab group={g} token={sessionToken ?? ""} />}
+                {serverSettingsTab === "bans" && <BansTab group={g} token={sessionToken ?? ""} notify={notify} />}
+                {serverSettingsTab === "automod" && <AutomodTab group={g} token={sessionToken ?? ""} notify={notify} />}
+                {serverSettingsTab === "security" && (
+                  <SecurityTab
+                    group={g}
+                    token={sessionToken ?? ""}
+                    notify={notify}
+                    canEditRules={admin || myServerPerms(g).has("manageGroup")}
+                    onOpenAutomod={() => setServerSettingsTab("automod")}
+                  />
+                )}
+                {serverSettingsTab === "commands" && <CommandOverridesTab group={g} token={sessionToken ?? ""} notify={notify} />}
+                {/* Pacote 7 (1.0.16): shell completo das Config. do servidor. */}
+                {serverSettingsTab === "tag" && (
+                  <ServerTagTab
+                    group={g}
+                    canEdit={admin || myServerPerms(g).has("manageGroup")}
+                    saving={setServerTagMut.isPending}
+                    onSave={(args) => setServerTagMut.mutate({ groupId: g.id, ...args })}
+                  />
+                )}
+                {serverSettingsTab === "engagement" && (
+                  <EngagementTab
+                    group={g}
+                    canEdit={admin || myServerPerms(g).has("manageGroup")}
+                    saving={setServerEngagementMut.isPending}
+                    onSave={(args) => setServerEngagementMut.mutate({ groupId: g.id, ...args })}
+                    welcomeSaving={setWelcomeSettingsMut.isPending}
+                    onSaveWelcome={(args) => setWelcomeSettingsMut.mutate({ groupId: g.id, ...args })}
+                  />
+                )}
+                {serverSettingsTab === "boosts" && <BoostPerksTab />}
+                {serverSettingsTab === "emoji" && (
+                  <EmojiTab group={g} token={sessionToken ?? ""} notify={notify} canManage={admin || myServerPerms(g).has("manageExpressions") || myServerPerms(g).has("manageGroup")} />
+                )}
+                {serverSettingsTab === "stickers" && <StickersTab />}
+                {serverSettingsTab === "soundboard" && <SoundboardTab />}
+                {serverSettingsTab === "access" && (
+                  <AccessTab
+                    group={g}
+                    token={sessionToken ?? ""}
+                    notify={notify}
+                    onOpenSecurity={() => setServerSettingsTab("security")}
+                    onOpenOnboarding={() => setServerSettingsTab("onboarding")}
+                    canManageJoin={admin || myServerPerms(g).has("manageGroup")}
+                    canReview={admin || myServerPerms(g).has("kick") || myServerPerms(g).has("manageGroup")}
+                  />
+                )}
+                {serverSettingsTab === "onboarding" && (
+                  <OnboardingTab
+                    group={g}
+                    token={sessionToken ?? ""}
+                    notify={notify}
+                    canManage={admin || (myServerPerms(g).has("manageGroup") && myServerPerms(g).has("manageRoles"))}
+                  />
+                )}
+                {serverSettingsTab === "integrations" && <IntegrationsTab group={g} token={sessionToken ?? ""} notify={notify} />}
+                {serverSettingsTab === "community" && (
+                  <CommunityTab onOpenSecurity={() => setServerSettingsTab("security")} onOpenEngagement={() => setServerSettingsTab("engagement")} />
+                )}
+                {serverSettingsTab === "template" && <TemplateTab group={g} token={sessionToken ?? ""} notify={notify} />}
+                {serverSettingsTab === "analytics" && <AnalyticsTab group={g} token={sessionToken ?? ""} />}
                 {serverSettingsTab === "delete" && admin && (
                   <section className="space-y-2 border-t border-[var(--border)] pt-4">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-rose-300">Zona de perigo</p>
@@ -11920,6 +14574,139 @@ export function App() {
             </Modal>
           );
         })()}
+
+      {/* Central do Servidor (1.0.16 — Pacote 10, P1-18): página do grupo
+          com descrição, membros em destaque e jogos que a galera joga. */}
+      {serverHubGroup && <ServerHubModal group={serverHubGroup} token={sessionToken ?? ""} onClose={() => setServerHubGroup(null)} />}
+
+      {/* ===== Moderação (1.0.16 — P0-3/P0-4): castigar, expulsar, banir.
+          Motivo obrigatório; o servidor registra tudo no audit log. */}
+      {timeoutTarget && (
+        <Modal title={`⏱️ Castigar ${displayNameOf(timeoutTarget.member)}`} onClose={() => setTimeoutTarget(null)}>
+          <div className="space-y-3">
+            <p className="text-xs text-[var(--dim)]">
+              Em castigo, a pessoa continua lendo tudo, mas não pode enviar mensagens, reagir, entrar na voz nem transmitir tela/vídeo. O castigo expira sozinho.
+            </p>
+            <div>
+              <label htmlFor="timeout-duration" className="block text-xs text-[var(--dim)] mb-1">Duração</label>
+              <select
+                id="timeout-duration"
+                value={timeoutDuration}
+                onChange={(e) => setTimeoutDuration(Number(e.target.value))}
+                className={inputCls}
+              >
+                <option value={60}>60 segundos</option>
+                <option value={300}>5 minutos</option>
+                <option value={600}>10 minutos</option>
+                <option value={3600}>1 hora</option>
+                <option value={86400}>1 dia</option>
+                <option value={604800}>1 semana</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="timeout-reason" className="block text-xs text-[var(--dim)] mb-1">Motivo (obrigatório — vai para o registro de auditoria)</label>
+              <input
+                id="timeout-reason"
+                value={timeoutReason}
+                onChange={(e) => setTimeoutReason(e.target.value)}
+                type="text"
+                placeholder="Ex.: spam no chat"
+                maxLength={500}
+                className={inputCls}
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={!timeoutReason.trim() || timeoutMemberMut.isPending}
+                onClick={() => {
+                  if (!timeoutTarget.member.userId) return;
+                  timeoutMemberMut.mutate({
+                    groupId: timeoutTarget.groupId,
+                    targetUserId: timeoutTarget.member.userId,
+                    durationSeconds: timeoutDuration,
+                    reason: timeoutReason.trim(),
+                  });
+                }}
+                className="px-3 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-semibold disabled:opacity-50"
+              >
+                {timeoutMemberMut.isPending ? "Aplicando…" : "Castigar"}
+              </button>
+              <button type="button" onClick={() => setTimeoutTarget(null)} className={btnGhost}>Cancelar</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {kickTarget && (
+        <Modal title={`🚪 Expulsar ${displayNameOf(kickTarget.member)}`} onClose={() => setKickTarget(null)}>
+          <div className="space-y-3">
+            <p className="text-xs text-[var(--dim)]">
+              A pessoa sai do grupo, mas pode voltar com um novo convite. Para bloquear o retorno, use Banir.
+            </p>
+            <div>
+              <label htmlFor="kick-reason" className="block text-xs text-[var(--dim)] mb-1">Motivo (obrigatório — vai para o registro de auditoria)</label>
+              <input
+                id="kick-reason"
+                value={kickReason}
+                onChange={(e) => setKickReason(e.target.value)}
+                type="text"
+                placeholder="Ex.: comportamento inadequado"
+                maxLength={500}
+                className={inputCls}
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={!kickReason.trim() || kickMemberMut.isPending}
+                onClick={() => {
+                  if (!kickTarget.member.userId) return;
+                  kickMemberMut.mutate({ groupId: kickTarget.groupId, targetUserId: kickTarget.member.userId, reason: kickReason.trim() });
+                }}
+                className="px-3 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-semibold disabled:opacity-50"
+              >
+                {kickMemberMut.isPending ? "Expulsando…" : "Expulsar"}
+              </button>
+              <button type="button" onClick={() => setKickTarget(null)} className={btnGhost}>Cancelar</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {banTarget && (
+        <Modal title={`🔨 Banir ${displayNameOf(banTarget.member)}`} onClose={() => setBanTarget(null)}>
+          <div className="space-y-3">
+            <p className="text-xs text-[var(--dim)]">
+              A pessoa sai do grupo e NÃO consegue voltar por convite até ser desbanida na aba Banimentos.
+            </p>
+            <div>
+              <label htmlFor="ban-reason" className="block text-xs text-[var(--dim)] mb-1">Motivo (obrigatório — vai para o registro de auditoria)</label>
+              <input
+                id="ban-reason"
+                value={banReason}
+                onChange={(e) => setBanReason(e.target.value)}
+                type="text"
+                placeholder="Ex.: assédio repetido"
+                maxLength={500}
+                className={inputCls}
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={!banReason.trim() || banMemberMut.isPending}
+                onClick={() => {
+                  if (!banTarget.member.userId) return;
+                  banMemberMut.mutate({ groupId: banTarget.groupId, targetUserId: banTarget.member.userId, reason: banReason.trim() });
+                }}
+                className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
+              >
+                {banMemberMut.isPending ? "Banindo…" : "Banir"}
+              </button>
+              <button type="button" onClick={() => setBanTarget(null)} className={btnGhost}>Cancelar</button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {serverProfileGroup && (
         <Modal title={`✏️ Editar perfil por servidor — ${serverProfileGroup.name}`} onClose={() => setServerProfileGroup(null)}>
@@ -12008,53 +14795,199 @@ export function App() {
 
       {eventModalGroup && (
         <Modal title={`📅 Criar evento — ${eventModalGroup.name}`} onClose={() => setEventModalGroup(null)}>
-          <form
-            onSubmit={(e: FormEvent) => {
-              e.preventDefault();
-              if (!eventName.trim() || !eventWhen) return;
-              const startsAt = new Date(eventWhen).getTime();
-              if (Number.isNaN(startsAt)) return;
-              createEventMut.mutate({
-                groupId: eventModalGroup.id,
-                roomId: eventRoomId || null,
-                name: eventName.trim(),
-                description: eventDesc.trim() || undefined,
-                startsAt,
-              });
-              setEventModalGroup(null);
-            }}
-            className="space-y-3"
-          >
-            <div>
-              <label htmlFor="event-name" className="block text-xs text-[var(--dim)] mb-1">Nome do evento</label>
-              <input id="event-name" value={eventName} onChange={(e) => setEventName(e.target.value)} type="text" placeholder="Ex: Noite de jogos" className={inputCls} autoFocus />
-            </div>
-            <div>
-              <label htmlFor="event-desc" className="block text-xs text-[var(--dim)] mb-1">Descrição (opcional)</label>
-              <textarea id="event-desc" value={eventDesc} onChange={(e) => setEventDesc(e.target.value)} rows={3} placeholder="Detalhes do evento…" className={inputCls} />
-            </div>
-            <div>
-              <label htmlFor="event-room" className="block text-xs text-[var(--dim)] mb-1">Sala</label>
-              <select id="event-room" value={eventRoomId} onChange={(e) => setEventRoomId(e.target.value)} className={inputCls} aria-label="Sala do evento">
-                <option value="">Sem sala específica</option>
-                {eventModalGroup.rooms.map((r) => (
-                  <option key={r.id} value={r.id}>{r.name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="event-when" className="block text-xs text-[var(--dim)] mb-1">Data e hora</label>
-              <input id="event-when" value={eventWhen} onChange={(e) => setEventWhen(e.target.value)} type="datetime-local" className={inputCls} />
-            </div>
-            <div className="flex gap-2 justify-end">
+          <div className="space-y-3">
+            <p className="text-xs font-semibold text-[var(--dim)]">Passo {eventStep} de 3: {eventStep === 1 ? "Localização" : eventStep === 2 ? "Informações do evento" : "Revisar"}</p>
+            {eventStep === 1 && (
+              <div className="space-y-2">
+                <p className="text-sm font-semibold">Onde é seu evento?</p>
+                <button
+                  type="button"
+                  onClick={() => setEventKind("voice")}
+                  aria-pressed={eventKind === "voice"}
+                  className={`w-full text-left px-3 py-2.5 rounded-xl border ${eventKind === "voice" ? "border-[var(--accent)] bg-[var(--accent)]/10" : "border-[var(--border)] bg-white/5 hover:bg-white/10"}`}
+                >
+                  <span className="block text-sm font-bold">🔊 Canal de voz</span>
+                  <span className="block text-xs text-[var(--dim)]">O evento acontece numa sala de voz do grupo.</span>
+                </button>
+                {eventKind === "voice" && (
+                  <select value={eventRoomId} onChange={(e) => setEventRoomId(e.target.value)} className={inputCls} aria-label="Canal de voz do evento">
+                    <option value="">Escolha o canal de voz</option>
+                    {eventModalGroup.rooms.filter((r) => r.type === "voice" || r.type === "stage").map((r) => (
+                      <option key={r.id} value={r.id}>{r.name}{r.type === "stage" ? " (palco)" : ""}</option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setEventKind("external")}
+                  aria-pressed={eventKind === "external"}
+                  className={`w-full text-left px-3 py-2.5 rounded-xl border ${eventKind === "external" ? "border-[var(--accent)] bg-[var(--accent)]/10" : "border-[var(--border)] bg-white/5 hover:bg-white/10"}`}
+                >
+                  <span className="block text-sm font-bold">📍 Em outro lugar</span>
+                  <span className="block text-xs text-[var(--dim)]">O evento acontece fora do FinFo — informe o local.</span>
+                </button>
+                {eventKind === "external" && (
+                  <input value={eventLocation} onChange={(e) => setEventLocation(e.target.value)} type="text" placeholder="Ex.: Praça Central" aria-label="Local do evento" className={inputCls} />
+                )}
+              </div>
+            )}
+            {eventStep === 2 && (
+              <div className="space-y-3">
+                <div>
+                  <label htmlFor="event-name" className="block text-xs text-[var(--dim)] mb-1">Nome do evento</label>
+                  <input id="event-name" value={eventName} onChange={(e) => setEventName(e.target.value)} type="text" placeholder="Ex: Noite de jogos" className={inputCls} autoFocus />
+                </div>
+                <div>
+                  <label htmlFor="event-desc" className="block text-xs text-[var(--dim)] mb-1">Descrição (opcional)</label>
+                  <textarea id="event-desc" value={eventDesc} onChange={(e) => setEventDesc(e.target.value)} rows={3} placeholder="Detalhes do evento…" className={inputCls} />
+                </div>
+                <div>
+                  <label htmlFor="event-when" className="block text-xs text-[var(--dim)] mb-1">Data e hora</label>
+                  <input id="event-when" value={eventWhen} onChange={(e) => setEventWhen(e.target.value)} type="datetime-local" className={inputCls} />
+                </div>
+                <div>
+                  <label htmlFor="event-cover" className="block text-xs text-[var(--dim)] mb-1">Capa (opcional — URL de imagem)</label>
+                  <input id="event-cover" value={eventCover} onChange={(e) => setEventCover(e.target.value)} type="text" placeholder="https://…" className={inputCls} />
+                </div>
+              </div>
+            )}
+            {eventStep === 3 && (
+              <div className="space-y-2 text-sm">
+                {eventCover && <img src={eventCover} alt="Capa do evento" className="w-full max-h-40 object-cover rounded-xl border border-[var(--border)]" />}
+                <p><strong>Nome:</strong> {eventName.trim() || "—"}</p>
+                <p><strong>Local:</strong> {eventKind === "voice" ? `Canal de voz — ${eventModalGroup.rooms.find((r) => r.id === eventRoomId)?.name ?? "sem sala"}` : `Em outro lugar — ${eventLocation.trim() || "—"}`}</p>
+                <p><strong>Quando:</strong> {eventWhen ? formatEventTime(new Date(eventWhen).getTime()) : "—"}</p>
+                {eventDesc.trim() && <p><strong>Descrição:</strong> {eventDesc.trim()}</p>}
+                <p className="text-xs text-[var(--dim)]">Os interessados serão avisados quando o evento começar (o aviso aparece na lista de eventos do grupo).</p>
+              </div>
+            )}
+            <div className="flex gap-2 justify-between pt-1">
               <button type="button" onClick={() => setEventModalGroup(null)} className={btnGhost}>
                 Cancelar
               </button>
-              <button type="submit" className={btnPrimary} disabled={createEventMut.isPending || !eventName.trim() || !eventWhen}>
-                Criar evento
+              <span className="flex gap-2">
+                {eventStep > 1 && (
+                  <button type="button" onClick={() => setEventStep(eventStep - 1)} className={btnGhost}>
+                    Voltar
+                  </button>
+                )}
+                {eventStep < 3 ? (
+                  <button
+                    type="button"
+                    disabled={eventStep === 1 && ((eventKind === "voice" && !eventRoomId) || (eventKind === "external" && !eventLocation.trim()))}
+                    onClick={() => setEventStep(eventStep + 1)}
+                    className={btnPrimary}
+                  >
+                    Próximo
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={createEventMut.isPending || !eventName.trim() || !eventWhen}
+                    onClick={() => {
+                      const startsAt = new Date(eventWhen).getTime();
+                      if (Number.isNaN(startsAt)) return;
+                      createEventMut.mutate({
+                        groupId: eventModalGroup.id,
+                        roomId: eventKind === "voice" ? eventRoomId || null : null,
+                        name: eventName.trim(),
+                        description: eventDesc.trim() || undefined,
+                        startsAt,
+                        kind: eventKind === "external" ? "external" : (eventModalGroup.rooms.find((r) => r.id === eventRoomId)?.type === "stage" ? "stage" : "voice"),
+                        location: eventKind === "external" ? eventLocation.trim() : undefined,
+                        coverImage: eventCover.trim() || undefined,
+                      });
+                      setEventModalGroup(null);
+                    }}
+                    className={btnPrimary}
+                  >
+                    Criar evento
+                  </button>
+                )}
+              </span>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {eventsModalOpen && group && (
+        <Modal title={`📅 Eventos — ${group.name}`} onClose={() => setEventsModalOpen(false)}>
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={() => { setEventsModalOpen(false); openEventModal(group); }}
+              className={btnPrimary}
+            >
+              ＋ Criar evento
+            </button>
+            {eventsQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando eventos…</p>}
+            {(eventsQuery.data?.events ?? []).filter((e) => e.startsAt >= Date.now() - 60_000).length === 0 && !eventsQuery.isPending && (
+              <div>
+                <p className="text-sm font-semibold">Não há eventos futuros.</p>
+                <p className="text-xs text-[var(--dim)] mt-1">Agende um evento para qualquer atividade planejada no seu servidor.</p>
+              </div>
+            )}
+            {(eventsQuery.data?.events ?? [])
+              .filter((e) => e.startsAt >= Date.now() - 60_000)
+              .sort((a, b) => a.startsAt - b.startsAt)
+              .map((ev) => {
+                const evRoom = group.rooms.find((r) => r.id === ev.roomId);
+                return (
+                  <div key={ev.id} className="px-3 py-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+                    {ev.coverImage && <img src={ev.coverImage} alt="" className="w-full max-h-32 object-cover rounded-lg border border-[var(--border)] mb-2" />}
+                    <p className="text-sm font-bold">{ev.name}</p>
+                    <p className="text-[11px] text-[var(--dim)] mt-0.5">
+                      📅 {formatEventTime(ev.startsAt)}
+                      {ev.kind === "external" ? ` · 📍 ${ev.location ?? ""}` : evRoom ? ` · #${evRoom.name}` : ""}
+                      {ev.kind === "stage" ? " · 🎭 Palco" : ""}
+                      {` · por ${ev.createdByName}`}
+                    </p>
+                    {ev.description && <p className="text-[11px] text-[var(--dim)] mt-0.5 break-words">{ev.description}</p>}
+                    {ev.started && <p className="text-[11px] font-bold text-rose-300 mt-1">🔴 Começou agora!</p>}
+                    {ev.interestedNames.length > 0 && (
+                      <p className="text-[11px] text-[var(--dim)] mt-1">👥 Interessados: {ev.interestedNames.join(", ")}</p>
+                    )}
+                    <div className="flex gap-1 mt-2">
+                      <button type="button" onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "interested" })} className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-[var(--accent)]/15 text-[#BFE97A] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}>
+                        Tenho interesse
+                      </button>
+                      <button type="button" onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "going" })} className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-[var(--accent)]/20 text-[#BFE97A] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}>
+                        Vou
+                      </button>
+                      {ev.myRsvp !== "none" && (
+                        <button type="button" onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "none" })} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]">
+                          Remover RSVP
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        </Modal>
+      )}
+
+      {newGroupDmOpen && (
+        <Modal title="👥 Novo grupo privado" onClose={() => setNewGroupDmOpen(false)}>
+          <div className="space-y-3">
+            <p className="text-sm">O FinFo ainda não tem conversas privadas em grupo — as DMs aqui são só 1:1. O grupo privado (várias pessoas numa mesma conversa) chega numa versão futura.</p>
+            <p className="text-xs text-[var(--dim)]">Enquanto isso, você pode criar um grupo (servidor privado) e convidar seus amigos por convite.</p>
+            <div className="flex gap-2 justify-end">
+              <button type="button" onClick={() => setNewGroupDmOpen(false)} className={btnGhost}>
+                Fechar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewGroupDmOpen(false);
+                  setModal("createGroup");
+                }}
+                className={btnPrimary}
+              >
+                Criar um grupo
               </button>
             </div>
-          </form>
+          </div>
         </Modal>
       )}
 
@@ -12171,12 +15104,13 @@ export function App() {
               if (!folderName.trim()) return;
               const target = folderCreateFor;
               createGroupFolderMut.mutate(
-                { name: folderName.trim() },
+                { name: folderName.trim(), color: folderColor ?? undefined },
                 {
                   onSuccess: (res) => {
                     moveGroupToFolderMut.mutate({ groupId: target.id, folderId: res.folderId });
                     notify(`Pasta criada e grupo ${target.name} movido para ela.`);
                     setFolderCreateFor(null);
+                    setFolderColor(null);
                   },
                 },
               );
@@ -12185,6 +15119,21 @@ export function App() {
           >
             <input value={folderName} onChange={(e) => setFolderName(e.target.value)} type="text" placeholder="Nome da pasta" aria-label="Nome da pasta" className={inputCls} autoFocus />
             <p className="text-[11px] text-[var(--dim)]">O grupo {folderCreateFor.name} vai para a pasta nova.</p>
+            <div className="flex gap-1.5 flex-wrap items-center">
+              <span className="text-[11px] text-[var(--dim)]">Cor:</span>
+              {["#f43f5e", "#f59e0b", "#22c55e", "#38bdf8", "#a78bfa", "#ec4899"].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setFolderColor(folderColor === c ? null : c)}
+                  title={`Cor ${c}`}
+                  aria-label={`Cor da pasta ${c}`}
+                  className={`w-6 h-6 rounded-full border-2 ${folderColor === c ? "border-white" : "border-transparent"}`}
+                  style={{ backgroundColor: c }}
+                />
+              ))}
+              <span className="text-[11px] text-[var(--dim)]">{folderColor ? "Clique de novo para tirar" : "Sem cor"}</span>
+            </div>
             <div className="flex gap-2 justify-end">
               <button type="button" onClick={() => setFolderCreateFor(null)} className={btnGhost}>
                 Cancelar
@@ -12290,21 +15239,64 @@ export function App() {
           const ctxMsg = messages.find((m) => m.id === contextMenu.msgId);
           if (!ctxMsg) return null;
           const ctxIsOwn = ctxMsg.authorId !== null && ctxMsg.authorId === account.id;
-          const close = () => setContextMenu(null);
+          const ctxCanManage = isAdminOf(group) || (room?.myPermissions ?? []).includes("manageMessages");
+          const close = () => { setCtxSubmenu(null); setContextMenu(null); };
           return (
             <>
               <button type="button" aria-label="Fechar menu da mensagem" className="fixed inset-0 z-40 cursor-default" onClick={close} />
               <div
-                className="fixed z-50 w-56 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5 space-y-0.5"
-                style={{ left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 232)), top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 260)) }}
+                className="fixed z-50 w-64 max-h-[80vh] overflow-y-auto custom-scroll rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5 space-y-0.5"
+                style={{ left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 272)), top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 560)) }}
                 role="menu"
                 aria-label="Opções da mensagem"
               >
+                {/* Linha de 4 reações rápidas (Discord). */}
+                <div className="flex gap-1 px-1 py-1" role="group" aria-label="Reações rápidas">
+                  {(["✅", "❤️", "🚀", "💙"] as const).map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      aria-label={`Reagir com ${emoji}`}
+                      onClick={() => {
+                        toggleReactionMut.mutate({ kind: "room", messageId: ctxMsg.id, emoji });
+                        close();
+                      }}
+                      className="flex-1 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-base"
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => {
-                    setReplyTo({ id: ctxMsg.id, senderName: ctxMsg.senderName, text: ctxMsg.text });
+                    setReactPickerFor(ctxMsg.id);
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10 flex items-center justify-between"
+                >
+                  <span>😀 Adicionar reação</span><span aria-hidden="true">›</span>
+                </button>
+                {ctxIsOwn && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setEditingMessageId(ctxMsg.id);
+                      setEditText(ctxMsg.text);
+                      close();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                  >
+                    ✏️ Editar mensagem
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setReplyTo({ id: ctxMsg.id, senderName: baseMemberName(ctxMsg.senderName), text: ctxMsg.text });
                     chatInputRef.current?.focus();
                     close();
                   }}
@@ -12315,13 +15307,57 @@ export function App() {
                 <button
                   type="button"
                   role="menuitem"
+                  aria-expanded={ctxSubmenu === "forward"}
+                  onClick={() => setCtxSubmenu(ctxSubmenu === "forward" ? null : "forward")}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10 flex items-center justify-between"
+                >
+                  <span>➡️ Encaminhar</span><span aria-hidden="true">›</span>
+                </button>
+                {ctxSubmenu === "forward" && (
+                  <div className="ml-3 pl-2 border-l border-[var(--border)] space-y-0.5" role="menu" aria-label="Encaminhar para">
+                    {group.rooms.filter((r) => r.type !== "voice").map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          forwardMessageMut.mutate({ kind: "room", messageId: ctxMsg.id, targetType: "room", targetId: r.id });
+                          close();
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10 truncate"
+                      >
+                        #{r.name}
+                      </button>
+                    ))}
+                    {dmThreads.length > 0 && <p className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] px-2.5 pt-1">Conversas privadas</p>}
+                    {dmThreads.map((t) => (
+                      <button
+                        key={t.peerId}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          forwardMessageMut.mutate({ kind: "room", messageId: ctxMsg.id, targetType: "pv", targetId: t.peerId });
+                          close();
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10 truncate"
+                      >
+                        💬 {t.peerName}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
                   onClick={() => {
-                    setReactPickerFor(ctxMsg.id);
+                    setTopicsOpen(true);
+                    setThreadCreateOpen(true);
+                    setThreadName(ctxMsg.text ? ctxMsg.text.slice(0, 50) : `Tópico de ${baseMemberName(ctxMsg.senderName)}`);
                     close();
                   }}
                   className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
                 >
-                  😀 Reagir
+                  🧵 Criar tópico
                 </button>
                 {ctxMsg.text && (
                   <button
@@ -12335,6 +15371,145 @@ export function App() {
                     className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
                   >
                     📋 Copiar texto
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    togglePinMut.mutate(ctxMsg.id);
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  📌 {ctxMsg.pinned ? "Desafixar mensagem" : "Fixar mensagem"}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    toggleFavoriteMut.mutate({ kind: "room", messageId: ctxMsg.id });
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  ⭐ Favoritar mensagem
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-expanded={ctxSubmenu === "reminder"}
+                  onClick={() => setCtxSubmenu(ctxSubmenu === "reminder" ? null : "reminder")}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10 flex items-center justify-between"
+                >
+                  <span>🔔 Criar lembrete</span><span aria-hidden="true">›</span>
+                </button>
+                {ctxSubmenu === "reminder" && (
+                  <div className="ml-3 pl-2 border-l border-[var(--border)] space-y-0.5" role="menu" aria-label="Quando lembrar">
+                    {([
+                      ["Em 1 hora", 60 * 60 * 1000],
+                      ["Amanhã", 24 * 60 * 60 * 1000],
+                      ["Na próxima semana", 7 * 24 * 60 * 60 * 1000],
+                    ] as const).map(([label, ms]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          createReminderMut.mutate({ kind: "room", messageId: ctxMsg.id, remindAt: Date.now() + ms });
+                          close();
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-expanded={ctxSubmenu === "apps"}
+                  onClick={() => setCtxSubmenu(ctxSubmenu === "apps" ? null : "apps")}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10 flex items-center justify-between"
+                >
+                  <span>▦ Apps</span><span aria-hidden="true">›</span>
+                </button>
+                {ctxSubmenu === "apps" && (
+                  <div className="ml-3 pl-2 border-l border-[var(--border)] space-y-0.5" role="menu" aria-label="Comandos de app">
+                    {slashCommands.length === 0 && (
+                      <p className="text-[11px] text-[var(--dim)] px-2.5 py-1.5">Nenhum app instalado neste grupo.</p>
+                    )}
+                    {slashCommands.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setChatText(`/${c.name} `);
+                          chatInputRef.current?.focus();
+                          close();
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10"
+                      >
+                        /{c.name} <span className="text-[var(--dim)]">— {c.description || c.appName}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    if (room) markUnreadMut.mutate({ roomId: room.id, messageId: ctxMsg.id });
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  ✉️ Marcar como não lido
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(`${window.location.origin}/#msg-${ctxMsg.id}`).catch(() => undefined);
+                    notify("Link da mensagem copiado.");
+                    close();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                >
+                  🔗 Copiar link da mensagem
+                </button>
+                {ctxMsg.text && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      try {
+                        window.speechSynthesis?.cancel();
+                        window.speechSynthesis?.speak(new SpeechSynthesisUtterance(ctxMsg.text));
+                        notify("Lendo a mensagem em voz alta.");
+                      } catch {
+                        notify("Não foi possível ler a mensagem neste navegador.");
+                      }
+                      close();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
+                  >
+                    🔊 Falar mensagem
+                  </button>
+                )}
+                {(ctxIsOwn || ctxCanManage) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setConfirmingDeleteId(ctxMsg.id);
+                      close();
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/15"
+                  >
+                    🗑️ Excluir mensagem
                   </button>
                 )}
                 {/* ID estável da mensagem (1.0.13, item 5): camuflado no
@@ -12351,17 +15526,6 @@ export function App() {
                 >
                   🆔 Copiar ID da mensagem
                 </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    togglePinMut.mutate(ctxMsg.id);
-                    close();
-                  }}
-                  className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
-                >
-                  📌 {ctxMsg.pinned ? "Desafixar" : "Fixar"}
-                </button>
                 {!ctxIsOwn && ctxMsg.authorId && friendStateFor(ctxMsg.authorId) === "none" && (
                   <button
                     type="button"
@@ -12372,35 +15536,8 @@ export function App() {
                     }}
                     className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
                   >
-                    ➕ Adicionar {ctxMsg.senderName.split(" ")[0]} como amigo
+                    ➕ Adicionar {baseMemberName(ctxMsg.senderName).split(" ")[0]} como amigo
                   </button>
-                )}
-                {ctxIsOwn && (
-                  <>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setEditingMessageId(ctxMsg.id);
-                        setEditText(ctxMsg.text);
-                        close();
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-white/10"
-                    >
-                      ✏️ Editar
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setConfirmingDeleteId(ctxMsg.id);
-                        close();
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/15"
-                    >
-                      🗑️ Excluir
-                    </button>
-                  </>
                 )}
               </div>
             </>
@@ -13870,10 +17007,14 @@ function RoomForm({
   room: Group["rooms"][number] | null;
   canDelete: boolean;
   onCancel: () => void;
-  onSave: (args: { name: string; restricted: boolean; allowedTagIds: string[] }) => void;
+  onSave: (args: { name: string; restricted: boolean; allowedTagIds: string[]; type: "text" | "announcement" | "forum" | "voice" | "stage" }) => void;
   onDelete: () => void;
 }) {
   const [name, setName] = useState(room?.name ?? "");
+  // 1.0.16 (P0-15): tipo do canal. A UI de fórum fica para a 1.1.0 —
+  // aqui só a escolha do tipo na criação/edição; o anúncio já nasce
+  // com Enviar mensagens negado para @everyone (servidor).
+  const [type, setType] = useState<"text" | "announcement" | "forum" | "voice" | "stage">(room?.type ?? "text");
   const [restricted, setRestricted] = useState(room?.restricted ?? false);
   const [allowed, setAllowed] = useState<string[]>(room?.allowedTagIds ?? []);
   const [error, setError] = useState("");
@@ -13887,7 +17028,7 @@ function RoomForm({
           setError("Informe o nome da sala.");
           return;
         }
-        onSave({ name, restricted, allowedTagIds: restricted ? allowed : [] });
+        onSave({ name, restricted, allowedTagIds: restricted ? allowed : [], type });
       }}
       className="space-y-3"
     >
@@ -13895,6 +17036,21 @@ function RoomForm({
         <label htmlFor="room-name" className="block text-xs text-[var(--dim)] mb-1">Nome da Sala</label>
         <input id="room-name" {...FIELDS.saveRoom.name} value={name} onChange={(e) => setName(e.target.value)} type="text" placeholder="Ex: Sala Estratégica" className={inputCls} />
         {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
+      </div>
+      <div>
+        <label htmlFor="room-type" className="block text-xs text-[var(--dim)] mb-1">Tipo de canal</label>
+        <select
+          id="room-type"
+          value={type}
+          onChange={(e) => setType(e.target.value as "text" | "announcement" | "forum" | "voice" | "stage")}
+          className={inputCls}
+        >
+          <option value="text">💬 Texto</option>
+          <option value="announcement">📣 Anúncios (só quem tem permissão posta)</option>
+          <option value="forum">🗂️ Fórum (posts e tags — em breve)</option>
+          <option value="voice">🔊 Voz</option>
+          <option value="stage">🎤 Palco</option>
+        </select>
       </div>
       <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 space-y-2.5">
         <label className="flex items-center justify-between cursor-pointer gap-3">
@@ -14059,13 +17215,13 @@ function TagManager({
                 <label key={m.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/30 border border-[var(--border)] cursor-pointer">
                   <span className="flex items-center gap-2 min-w-0">
                     <span>{m.pawn}</span>
-                    <span className="text-xs font-bold truncate">{m.name}</span>
+                    <span className="text-xs font-bold truncate">{baseMemberName(m.name)}</span>
                   </span>
                   <input
                     type="checkbox"
                     checked={m.canEditTags}
                     onChange={(e) => onSetTagPermission(m.id, e.target.checked)}
-                    aria-label={`Permitir que ${m.name} edite tags`}
+                    aria-label={`Permitir que ${baseMemberName(m.name)} edite tags`}
                     className="w-4 h-4 shrink-0 accent-[#76B900]"
                   />
                 </label>
@@ -14079,7 +17235,7 @@ function TagManager({
           <div key={m.id} className="p-3 rounded-xl bg-black/30 border border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span>{m.pawn}</span>
-              <span className="text-xs font-bold">{m.name}</span>
+              <span className="text-xs font-bold">{baseMemberName(m.name)}</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {group.tags.map((t) => {
@@ -14090,7 +17246,7 @@ function TagManager({
                     type="button"
                     onClick={() => onToggle(m.id, t.id)}
                     disabled={!canEdit}
-                    aria-label={`${active ? "Remover" : "Atribuir"} tag ${t.name} de ${m.name}`}
+                    aria-label={`${active ? "Remover" : "Atribuir"} tag ${t.name} de ${baseMemberName(m.name)}`}
                     title={canEdit ? undefined : "Só o admin ou quem tem permissão pode editar tags"}
                     className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition ${active ? (TAG_STYLES[t.color] ?? TAG_STYLES.sky) : "bg-[var(--surface-2)] text-[var(--dim)] border-[var(--border)]"} ${canEdit ? "" : "opacity-50 cursor-not-allowed"}`}
                   >
@@ -14122,9 +17278,150 @@ const ROLE_PERMISSION_LABELS: { key: string; label: string }[] = [
   { key: "moveMembers", label: "Mover membros na voz" },
   { key: "manageGroup", label: "Gerenciar o grupo" },
   { key: "editTags", label: "Editar tags (legado)" },
+  // 1.0.16 (P0-1): o modelo de canal do Discord. As de moderação e
+  // recurso ganham action própria em pacotes posteriores — aqui só
+  // aparecem no modelo, para já poderem ir para um cargo.
+  { key: "ban", label: "Banir membros" },
+  { key: "timeout", label: "Castigar membros" },
+  { key: "manageEvents", label: "Gerenciar eventos" },
+  { key: "createPolls", label: "Criar enquetes" },
+  { key: "bypassSlowmode", label: "Ignorar o modo lento" },
+  { key: "mentionRoles", label: "Mencionar cargos" },
+  { key: "viewAnalytics", label: "Ver análises do servidor" },
+  { key: "viewAuditLog", label: "Ver registro de auditoria" },
+  { key: "manageWebhooks", label: "Gerenciar webhooks" },
+  { key: "manageExpressions", label: "Gerenciar emojis e adesivos" },
+  { key: "viewChannel", label: "Ver canal" },
+  { key: "sendMessages", label: "Enviar mensagens" },
+  { key: "sendMessagesInThreads", label: "Enviar mensagens em tópicos" },
+  { key: "createPublicThreads", label: "Criar tópicos públicos" },
+  { key: "createPrivateThreads", label: "Criar tópicos privados" },
+  { key: "manageThreads", label: "Gerenciar tópicos" },
+  { key: "embedLinks", label: "Inserir links" },
+  { key: "attachFiles", label: "Anexar arquivos" },
+  { key: "addReactions", label: "Adicionar reações" },
+  { key: "useExternalEmojis", label: "Usar emojis externos" },
+  { key: "useExternalStickers", label: "Usar adesivos externos" },
+  { key: "mentionEveryone", label: "Mencionar @everyone, @here e cargos" },
+  { key: "manageMessages", label: "Gerenciar mensagens" },
+  { key: "pinMessages", label: "Fixar mensagens" },
+  { key: "readMessageHistory", label: "Ver histórico de mensagens" },
+  { key: "sendTTSMessages", label: "Enviar mensagens de texto-para-voz" },
+  { key: "sendVoiceMessages", label: "Enviar mensagens de voz" },
+  { key: "useApplicationCommands", label: "Usar comandos de aplicativo" },
+  { key: "connect", label: "Conectar (voz)" },
+  { key: "speak", label: "Falar (voz)" },
+  { key: "video", label: "Vídeo" },
+  { key: "useSoundboard", label: "Usar soundboard" },
+  { key: "useVoiceActivity", label: "Usar atividade de voz" },
+  { key: "prioritySpeaker", label: "Prioridade de fala" },
+  { key: "muteMembers", label: "Silenciar membros" },
+  { key: "deafenMembers", label: "Ensurdecer membros" },
+];
+const ROLE_PERMISSION_LABEL_BY_KEY: Record<string, string> = Object.fromEntries(
+  ROLE_PERMISSION_LABELS.map((p) => [p.key, p.label]),
+);
+
+// Os 7 grupos de permissões do Discord (inspecao §12 — tela de
+// criação/edição de cargo), com as chaves do modelo do Pacote 1
+// mapeadas. Chave que não estiver em nenhum grupo cai em "Outras
+// permissões" (nada some da tela). Mapeamento honesto, sem inventar:
+// - "Alterar/Gerenciar apelidos" do Discord não existe no FinFo
+//   (apelido por servidor é livre) — fora da lista.
+// - "Usar atividades" / "Utilize Aplicativos Externos" (canal) não
+//   existem no FinFo — só useApplicationCommands.
+// - "Gerenciar permissões" do canal vive dentro de manageChannels.
+const ROLE_PERMISSION_GROUPS: { title: string; keys: string[]; note?: string }[] = [
+  { title: "Permissões gerais do servidor", keys: ["viewChannel", "manageChannels", "manageRoles", "manageExpressions", "viewAuditLog", "manageWebhooks", "manageGroup", "viewAnalytics", "editTags"] },
+  { title: "Permissões da assinatura", keys: ["createInvite", "kick", "ban", "timeout"] },
+  {
+    title: "Permissões de canal de texto",
+    keys: ["sendMessages", "sendMessagesInThreads", "createPublicThreads", "createPrivateThreads", "embedLinks", "attachFiles", "addReactions", "useExternalEmojis", "useExternalStickers", "mentionEveryone", "mentionRoles", "manageMessages", "pinMessages", "bypassSlowmode", "manageThreads", "readMessageHistory", "sendTTSMessages", "sendVoiceMessages", "createPolls"],
+  },
+  { title: "Permissões de canal de voz", keys: ["connect", "speak", "video", "useSoundboard", "useVoiceActivity", "prioritySpeaker", "muteMembers", "deafenMembers", "moveMembers"] },
+  { title: "Permissões de Aplicativos", keys: ["useApplicationCommands"] },
+  { title: "Permissões de eventos", keys: ["manageEvents"] },
+  { title: "Permissões avançadas", keys: ["administrator"], note: "Com Administrador, o cargo tem todas as permissões e ignora qualquer restrição de canal — igual ao dono do grupo." },
+];
+const ROLE_PERMISSION_GROUPED_KEYS = new Set(ROLE_PERMISSION_GROUPS.flatMap((g) => g.keys));
+const ROLE_PERMISSION_OTHER_KEYS = ROLE_PERMISSION_LABELS.map((p) => p.key).filter((k) => !ROLE_PERMISSION_GROUPED_KEYS.has(k));
+
+// Grupos de permissões do modal de edição do canal (inspecao §14 —
+// "Editar canal" > Permissões): só as chaves que valem por canal.
+// Texto/anúncio/fórum usam os 4 primeiros grupos; voz/palco, o de voz.
+const CHANNEL_PERMISSION_GROUPS: { title: string; keys: string[] }[] = [
+  { title: "Permissões gerais do canal", keys: ["viewChannel", "manageChannels", "manageWebhooks"] },
+  { title: "Permissões da assinatura", keys: ["createInvite"] },
+  {
+    title: "Permissões de canal de texto",
+    keys: ["sendMessages", "sendMessagesInThreads", "createPublicThreads", "createPrivateThreads", "embedLinks", "attachFiles", "addReactions", "useExternalEmojis", "useExternalStickers", "mentionEveryone", "manageMessages", "pinMessages", "bypassSlowmode", "manageThreads", "readMessageHistory", "sendTTSMessages", "sendVoiceMessages", "createPolls"],
+  },
+  { title: "Permissões de canal de voz", keys: ["connect", "speak", "video", "useSoundboard", "useVoiceActivity", "prioritySpeaker", "muteMembers", "deafenMembers", "moveMembers"] },
+  { title: "Permissões de Aplicativos", keys: ["useApplicationCommands"] },
 ];
 
+// Permissões base de canal de um membro comum (1.0.16 — P0-1): cópia
+// do DEFAULT_CHANNEL_PERMISSIONS do servidor. Usada só pela simulação
+// "Ver servidor como um cargo" (P0-11) — o servidor continua sendo a
+// autoridade para o acesso real.
+const CLIENT_DEFAULT_CHANNEL_PERMISSIONS: readonly string[] = [
+  "viewChannel", "sendMessages", "sendMessagesInThreads", "createPublicThreads", "createPrivateThreads",
+  "embedLinks", "attachFiles", "addReactions", "useExternalEmojis", "useExternalStickers",
+  "mentionEveryone", "readMessageHistory", "sendTTSMessages", "sendVoiceMessages", "createPolls",
+  "useApplicationCommands", "connect", "speak", "video", "useSoundboard", "useVoiceActivity",
+];
+
+type ChannelOverrideDraft = { targetType: "role" | "member"; targetId: string; allow: string[]; deny: string[] };
+
+// Aplica UMA lista de sobrescritas na ordem exata do Discord (igual a
+// applyChannelOverrides do servidor), SEM a linha de membro: a
+// simulação é "um membro com só estes cargos", sem sobrescrita pessoal.
+function applyClientOverrides(perms: Set<string>, rows: ChannelOverrideDraft[], roleIds: string[]): void {
+  const clean = (list: string[]) => list.filter((k) => ROLE_PERMISSION_LABEL_BY_KEY[k]);
+  const everyone = rows.find((r) => r.targetType === "role" && r.targetId === "@everyone");
+  if (everyone) {
+    for (const p of clean(everyone.deny)) perms.delete(p);
+    for (const p of clean(everyone.allow)) perms.add(p);
+  }
+  const roleRows = rows.filter((r) => r.targetType === "role" && roleIds.includes(r.targetId));
+  for (const r of roleRows) for (const p of clean(r.deny)) perms.delete(p);
+  for (const r of roleRows) for (const p of clean(r.allow)) perms.add(p);
+}
+
+// Simulação "Ver servidor como um cargo" (P0-11): quais salas um
+// membro com SÓ os cargos escolhidos veria. Admin (cargo "Admin" ou
+// administrator) vê tudo. Devolve os ids das salas visíveis.
+function simulateVisibleRoomIds(
+  group: Group,
+  roleIds: string[],
+  overridesByRoom: Record<string, ChannelOverrideDraft[]>,
+): Set<string> {
+  const chosen = group.roles.filter((r) => roleIds.includes(r.id));
+  if (chosen.some((r) => r.name === "Admin" || r.permissions["administrator"] === true)) {
+    return new Set(group.rooms.map((r) => r.id));
+  }
+  const serverPerms = new Set<string>();
+  for (const r of chosen) for (const [k, v] of Object.entries(r.permissions ?? {})) if (v) serverPerms.add(k);
+  const out = new Set<string>();
+  for (const room of group.rooms) {
+    const perms = new Set<string>([...serverPerms, ...CLIENT_DEFAULT_CHANNEL_PERMISSIONS]);
+    applyClientOverrides(perms, overridesByRoom[room.id] ?? [], roleIds);
+    if (perms.has("viewChannel")) out.add(room.id);
+  }
+  return out;
+}
+
 type RoleRow = Group["roles"][number];
+
+// Cores padrão do Discord para cargos (20 amostras da tela de edição).
+const ROLE_COLOR_SWATCHES = [
+  "#1ABC9C", "#2ECC71", "#3498DB", "#9B59B6", "#E91E63",
+  "#F1C40F", "#E67E22", "#E74C3C", "#95A5A6", "#607D8B",
+  "#11806A", "#1F8B4C", "#206694", "#71368A", "#AD1457",
+  "#C27C0E", "#A84300", "#992D22", "#979C9F", "#546E7A",
+];
+const ROLE_DEFAULT_COLOR = "#99aab5";
+type RoleEditorTab = "display" | "permissions" | "links" | "members";
 
 function RoleManager({
   group,
@@ -14134,25 +17431,33 @@ function RoleManager({
   onDelete,
   onReorder,
   onSetPermissions,
+  onAssign,
+  onViewAsRoles,
 }: {
   group: Group;
   canManage: boolean;
-  onCreate: (args: { name: string; color: string; hoist: boolean; permissions: Record<string, boolean> }) => void;
-  onUpdate: (args: { roleId: string; name?: string; color?: string; hoist?: boolean }) => void;
+  onCreate: (args: { name: string; color: string; hoist: boolean; mentionable: boolean; permissions: Record<string, boolean> }) => void;
+  onUpdate: (args: { roleId: string; name?: string; color?: string; hoist?: boolean; mentionable?: boolean }) => void;
   onDelete: (roleId: string) => void;
   onReorder: (roleIds: string[]) => void;
   onSetPermissions: (roleId: string, permissions: Record<string, boolean>) => void;
+  onAssign: (args: { memberId: string; roleId: string; assign: boolean }) => void;
+  onViewAsRoles: (roleIds: string[]) => void;
 }) {
-  const [name, setName] = useState("");
-  const [color, setColor] = useState("#76B900");
-  const [hoist, setHoist] = useState(false);
-  const [permissions, setPermissions] = useState<Record<string, boolean>>({});
-  const [error, setError] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editColor, setEditColor] = useState("#76B900");
-  const [editHoist, setEditHoist] = useState(false);
-  const [editPermissions, setEditPermissions] = useState<Record<string, boolean>>({});
+  const [search, setSearch] = useState("");
+  const [editor, setEditor] = useState<null | { mode: "create" } | { mode: "edit"; role: RoleRow }>(null);
+  const [menuRoleId, setMenuRoleId] = useState<string | null>(null);
+  // Arrastar (reordenação): os ids vivem em refs, não em state — os
+  // handlers de drag precisam do valor ATUAL mesmo quando os eventos
+  // chegam em rajada (sem re-render entre eles); o state só alimenta
+  // o estilo (opacidade/borda) da linha arrastada.
+  const dragIdRef = useRef<string | null>(null);
+  const dropIndexRef = useRef<number | null>(null);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
+  const [everyoneOpen, setEveryoneOpen] = useState(false);
+  const [previewPickerOpen, setPreviewPickerOpen] = useState(false);
+  const [previewPicked, setPreviewPicked] = useState<string[]>([]);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const sorted = [...group.roles].sort((a, b) => a.position - b.position);
   const memberCount = (roleId: string) => group.members.filter((m) => m.roleIds.includes(roleId)).length;
@@ -14170,102 +17475,193 @@ function RoleManager({
   const myHighestPosition = myRolePositions.length > 0 ? Math.min(...myRolePositions) : null;
   const iAmAdmin = myHighestPosition === null || (group.roles ?? []).some((r) => me?.roleIds.includes(r.id) && r.permissions["administrator"] === true);
   const locked = (r: RoleRow) => myHighestPosition !== null && r.position <= myHighestPosition;
-  const startEdit = (r: RoleRow) => {
-    setEditingId(r.id);
-    setEditName(r.name);
-    setEditColor(r.color);
-    setEditHoist(r.hoist);
-    setEditPermissions({ ...r.permissions });
-    setConfirmDeleteId(null);
-  };
-  const move = (idx: number, dir: -1 | 1) => {
+  const filtered = sorted.filter((r) => r.name.toLowerCase().includes(search.trim().toLowerCase()));
+  const applyDrop = (targetIndex: number) => {
+    const dragId = dragIdRef.current;
+    if (!dragId) return;
+    const from = sorted.findIndex((r) => r.id === dragId);
+    if (from === -1) return;
     const next = [...sorted];
-    const j = idx + dir;
-    if (j < 0 || j >= next.length) return;
+    const [moved] = next.splice(from, 1);
+    const to = targetIndex > from ? targetIndex - 1 : targetIndex;
+    next.splice(Math.max(0, Math.min(next.length, to)), 0, moved!);
     // Não move um cargo travado nem atravessa a trava (o servidor
     // rejeita a reordenação que mexer no topo da hierarquia).
-    if (locked(next[idx]!) || locked(next[j]!)) return;
-    const tmp = next[idx]!;
-    next[idx] = next[j]!;
-    next[j] = tmp;
+    const atTop = next.slice(0, (myHighestPosition ?? -1) + 1).map((r) => r.id);
+    const beforeTop = sorted.slice(0, (myHighestPosition ?? -1) + 1).map((r) => r.id);
+    if (myHighestPosition !== null && JSON.stringify(atTop) !== JSON.stringify(beforeTop)) return;
     onReorder(next.map((r) => r.id));
   };
+  if (editor) {
+    return (
+      <RoleEditor
+        group={group}
+        role={editor.mode === "edit" ? editor.role : null}
+        canManage={canManage}
+        iAmAdmin={iAmAdmin}
+        locked={editor.mode === "edit" ? locked(editor.role) : false}
+        onClose={() => setEditor(null)}
+        onCreate={onCreate}
+        onUpdate={onUpdate}
+        onDelete={(roleId) => {
+          onDelete(roleId);
+          setEditor(null);
+        }}
+        onSetPermissions={onSetPermissions}
+        onAssign={onAssign}
+        onViewAsRoles={onViewAsRoles}
+      />
+    );
+  }
   return (
-    <div className="space-y-4">
-      {canManage ? (
-        <form
-          onSubmit={(e: FormEvent) => {
-            e.preventDefault();
-            if (!name.trim()) {
-              setError("Digite o nome do novo cargo.");
-              return;
-            }
-            if (!/^#[0-9a-fA-F]{6}$/.test(color)) {
-              setError("A cor precisa ser hex (#rrggbb).");
-              return;
-            }
-            setError("");
-            onCreate({ name: name.trim(), color: color.toLowerCase(), hoist, permissions });
-            setName("");
-            setColor("#76B900");
-            setHoist(false);
-            setPermissions({});
-          }}
-          className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2"
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              {...FIELDS.createRole.name}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              type="text"
-              placeholder="Nome do novo cargo (ex: Moderador)"
-              aria-label="Nome do novo cargo"
-              className="flex-1 min-w-[180px] bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
-            />
-            <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
-              Cor
-              <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Cor do novo cargo" className="w-8 h-8 rounded cursor-pointer bg-transparent" />
-              <span className="mono text-[11px]">{color}</span>
-            </label>
-            <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
-              <input type="checkbox" checked={hoist} onChange={(e) => setHoist(e.target.checked)} />
-              Exibir separadamente
-            </label>
-            <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`}>+ Criar cargo</button>
-          </div>
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex-1 min-w-[180px]">
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            type="text"
+            placeholder="Buscar cargos"
+            aria-label="Buscar cargos"
+            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
+          />
+        </div>
+        {canManage && (
+          <>
+            <button type="button" onClick={() => setPreviewPickerOpen((v) => !v)} aria-expanded={previewPickerOpen} className={btnGhost + " text-xs px-3 py-1.5"} title="Ver o servidor como se você só tivesse os cargos escolhidos">
+              👁 Ver como…
+            </button>
+            <button type="button" onClick={() => setEditor({ mode: "create" })} className="bg-[#5865F2] hover:bg-[#4752C4] text-white font-semibold rounded-xl px-4 py-1.5 text-xs transition">
+              Criar cargo
+            </button>
+          </>
+        )}
+      </div>
+      {previewPickerOpen && canManage && (
+        <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+          <p className="text-xs font-bold">Ver servidor como um cargo</p>
+          <p className="text-[11px] text-[var(--dim)]">Escolha um ou mais cargos para pré-visualizar o servidor como se você só tivesse eles. Só visualização — nada muda no servidor.</p>
           <div className="flex flex-wrap gap-x-4 gap-y-1">
-            {ROLE_PERMISSION_LABELS.map((p) => (
-              <label key={p.key} className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={permissions[p.key] === true}
-                  disabled={p.key === "administrator" && !iAmAdmin}
-                  title={p.key === "administrator" && !iAmAdmin ? "Só quem tem Administrador pode criar um cargo com Administrador." : undefined}
-                  onChange={(e) => setPermissions((v) => ({ ...v, [p.key]: e.target.checked }))}
-                />
-                {p.label}
+            {sorted.map((r) => (
+              <label key={r.id} className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
+                <input type="checkbox" checked={previewPicked.includes(r.id)} onChange={(e) => setPreviewPicked((v) => (e.target.checked ? [...v, r.id] : v.filter((x) => x !== r.id)))} />
+                <span className="w-2.5 h-2.5 rounded-full" style={{ background: r.color }} aria-hidden="true" />
+                {r.name}
               </label>
             ))}
           </div>
-          {error && <p className="text-xs text-rose-300">{error}</p>}
-        </form>
-      ) : (
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onViewAsRoles(previewPicked);
+                setPreviewPickerOpen(false);
+              }}
+              className={btnPrimary + " text-xs px-3 py-1.5"}
+            >
+              Ativar visualização
+            </button>
+            <button type="button" onClick={() => setPreviewPickerOpen(false)} className={btnGhost + " text-xs px-3 py-1.5"}>Cancelar</button>
+          </div>
+        </div>
+      )}
+      {!canManage && (
         <p className="text-xs text-[var(--dim)] p-3 rounded-xl bg-black/30 border border-[var(--border)]">
           Só o admin ou quem tem a permissão de gerenciar cargos pode criar ou editar cargos — você pode ver os cargos do grupo abaixo.
         </p>
       )}
+      <p className="text-[11px] text-[var(--dim)]">Os membros usam a cor do cargo mais alto que eles possuem nesta lista. Arraste os cargos para reordenar.</p>
 
-      <div className="space-y-1.5">
+      {/* @everyone — "Permissões padrão" (inspecao §12). O FinFo não tem
+          um cargo @everyone gravado: o cartão mostra as permissões base
+          de todo membro (só leitura — um canal pode negar/permitir cada
+          uma nas suas permissões, e um cargo pode conceder mais). */}
+      <div className="p-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-base" style={{ color: ROLE_DEFAULT_COLOR }} aria-hidden="true">🛡️</span>
+          <span className="text-sm font-bold" style={{ color: ROLE_DEFAULT_COLOR }}>Permissões padrão</span>
+          <span className="text-[11px] text-[var(--dim)]">@everyone · {group.members.length} {group.members.length === 1 ? "membro" : "membros"}</span>
+          <span className="flex-1" />
+          <button type="button" onClick={() => setEveryoneOpen((v) => !v)} aria-expanded={everyoneOpen} className="px-2 py-0.5 rounded text-xs hover:bg-white/10">
+            {everyoneOpen ? "Fechar" : "Editar"}
+          </button>
+        </div>
+        {everyoneOpen && (
+          <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
+            <p className="text-[11px] text-[var(--dim)]">Todo membro do grupo já nasce com estas permissões de canal. Não há um cargo @everyone para editar no FinFo — para mudar o que alguém vê ou faz num canal, use as permissões do canal (engrenagem ao lado do canal).</p>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              {CLIENT_DEFAULT_CHANNEL_PERMISSIONS.map((k) => (
+                <span key={k} className="text-xs text-[var(--dim)]">✓ {ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}</span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div
+        className="space-y-1.5"
+        onDragOver={(e) => {
+          if (dragIdRef.current) e.preventDefault();
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          if (dragIdRef.current) {
+            applyDrop(dropIndexRef.current ?? sorted.length);
+            dragIdRef.current = null;
+            dropIndexRef.current = null;
+            setDragId(null);
+            setDropIndex(null);
+          }
+        }}
+      >
         <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Cargos do grupo (o de cima é o mais alto)</p>
-        {sorted.map((r, idx) => {
+        {filtered.map((r, idx) => {
           const isAdminRole = r.name === "Admin";
           const isLocked = locked(r);
-          const editing = editingId === r.id;
+          // Com busca ativa a lista é filtrada e os índices não batem
+          // com a ordem real — o arrastar só vale na lista completa.
+          const draggable = canManage && !isLocked && search.trim() === "";
           return (
-            <div key={r.id} className="p-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+            <div
+              key={r.id}
+              draggable={draggable}
+              onDragStart={(e) => {
+                if (!draggable) return;
+                dragIdRef.current = r.id;
+                setDragId(r.id);
+                e.dataTransfer.effectAllowed = "move";
+              }}
+              onDragEnd={() => {
+                dragIdRef.current = null;
+                dropIndexRef.current = null;
+                setDragId(null);
+                setDropIndex(null);
+              }}
+              onDragOver={(e) => {
+                if (!dragIdRef.current || dragIdRef.current === r.id) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                const idx2 = e.clientY < rect.top + rect.height / 2 ? idx : idx + 1;
+                dropIndexRef.current = idx2;
+                setDropIndex(idx2);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (dragIdRef.current) {
+                  applyDrop(dropIndexRef.current ?? idx);
+                  dragIdRef.current = null;
+                  dropIndexRef.current = null;
+                  setDragId(null);
+                  setDropIndex(null);
+                }
+              }}
+              className={`p-2.5 rounded-xl bg-black/30 border space-y-2 ${dragId === r.id ? "opacity-40" : ""} ${dropIndex === idx ? "border-[var(--accent)]" : "border-[var(--border)]"} ${draggable ? "cursor-grab active:cursor-grabbing" : ""}`}
+              title={draggable ? "Arraste para reordenar" : undefined}
+            >
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="w-3 h-3 rounded-full shrink-0" style={{ background: r.color }} aria-hidden="true" />
+                <span className="text-base" style={{ color: r.color }} aria-hidden="true">🛡️</span>
                 <span className="text-sm font-bold" style={{ color: r.color }}>{r.name}</span>
                 {r.hoist && <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)]">exibido separadamente</span>}
                 <span className="text-[11px] text-[var(--dim)]">
@@ -14274,97 +17670,1121 @@ function RoleManager({
                 {isLocked && <span className="text-[11px] text-[var(--dim)]">🔒 acima do seu cargo</span>}
                 <span className="flex-1" />
                 {canManage && (
-                  <span className="flex items-center gap-1">
-                    <button type="button" onClick={() => move(idx, -1)} disabled={idx === 0 || isLocked || (idx > 0 && locked(sorted[idx - 1]!))} aria-label={`Subir o cargo ${r.name}`} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : "Subir na hierarquia"} className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↑</button>
-                    <button type="button" onClick={() => move(idx, 1)} disabled={idx === sorted.length - 1 || isLocked || (idx < sorted.length - 1 && locked(sorted[idx + 1]!))} aria-label={`Descer o cargo ${r.name}`} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : "Descer na hierarquia"} className="px-1.5 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">↓</button>
-                    <button type="button" onClick={() => (editing ? setEditingId(null) : startEdit(r))} disabled={isLocked} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : undefined} className="px-2 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">
-                      {editing ? "Fechar" : "Editar"}
+                  <span className="flex items-center gap-1 relative">
+                    <button type="button" onClick={() => setEditor({ mode: "edit", role: r })} disabled={isLocked} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : "Editar cargo"} aria-label={`Editar o cargo ${r.name}`} className="px-2 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">
+                      ✏️ Editar
                     </button>
-                    {!isAdminRole && !isLocked &&
-                      (confirmDeleteId === r.id ? (
-                        <span className="inline-flex items-center gap-1">
+                    <button type="button" onClick={() => setMenuRoleId(menuRoleId === r.id ? null : r.id)} aria-label={`Mais opções do cargo ${r.name}`} aria-expanded={menuRoleId === r.id} className="px-2 py-0.5 rounded text-xs hover:bg-white/10">
+                      …
+                    </button>
+                    {menuRoleId === r.id && (
+                      <>
+                        <button type="button" aria-label="Fechar menu do cargo" className="fixed inset-0 z-40 cursor-default" onClick={() => setMenuRoleId(null)} />
+                        <div className="absolute right-0 top-full mt-1 z-50 w-56 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5 space-y-0.5">
                           <button
                             type="button"
                             onClick={() => {
-                              setConfirmDeleteId(null);
-                              onDelete(r.id);
+                              setMenuRoleId(null);
+                              onViewAsRoles([r.id]);
                             }}
-                            aria-label={`Confirmar apagar o cargo ${r.name}`}
-                            className="text-rose-300 font-bold text-xs hover:text-rose-200"
+                            className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10"
                           >
-                            Apagar?
+                            👁 Ver servidor como este cargo
                           </button>
-                          <button type="button" onClick={() => setConfirmDeleteId(null)} aria-label="Cancelar apagar cargo" className="text-xs hover:text-white">
-                            ✕
-                          </button>
-                        </span>
-                      ) : (
-                        <button type="button" onClick={() => setConfirmDeleteId(r.id)} aria-label={`Apagar o cargo ${r.name}`} title="Apagar cargo" className="px-1.5 py-0.5 rounded text-xs text-rose-300 hover:bg-rose-500/15">
-                          🗑️
-                        </button>
-                      ))}
+                          {!isAdminRole && !isLocked &&
+                            (confirmDeleteId === r.id ? (
+                              <span className="flex items-center gap-2 px-2.5 py-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteId(null);
+                                    setMenuRoleId(null);
+                                    onDelete(r.id);
+                                  }}
+                                  aria-label={`Confirmar apagar o cargo ${r.name}`}
+                                  className="text-rose-300 font-bold text-xs hover:text-rose-200"
+                                >
+                                  Apagar?
+                                </button>
+                                <button type="button" onClick={() => setConfirmDeleteId(null)} aria-label="Cancelar apagar cargo" className="text-xs hover:text-white">
+                                  ✕
+                                </button>
+                              </span>
+                            ) : (
+                              <button type="button" onClick={() => setConfirmDeleteId(r.id)} aria-label={`Apagar o cargo ${r.name}`} className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-rose-300 hover:bg-rose-500/15">
+                                🗑️ Excluir cargo
+                              </button>
+                            ))}
+                        </div>
+                      </>
+                    )}
                   </span>
                 )}
               </div>
-              {editing && (
-                <form
-                  onSubmit={(e: FormEvent) => {
-                    e.preventDefault();
-                    if (!isAdminRole && !editName.trim()) return;
-                    if (!/^#[0-9a-fA-F]{6}$/.test(editColor)) return;
-                    if (!isAdminRole && editName.trim() !== r.name) onUpdate({ roleId: r.id, name: editName.trim() });
-                    if (editColor.toLowerCase() !== r.color.toLowerCase()) onUpdate({ roleId: r.id, color: editColor.toLowerCase() });
-                    if (editHoist !== r.hoist) onUpdate({ roleId: r.id, hoist: editHoist });
-                    if (!isAdminRole) onSetPermissions(r.id, editPermissions);
-                    setEditingId(null);
-                  }}
-                  className="pt-2 border-t border-[var(--border)] space-y-2"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      value={editName}
-                      onChange={(e) => setEditName(e.target.value)}
-                      type="text"
-                      maxLength={30}
-                      disabled={isAdminRole}
-                      title={isAdminRole ? "O cargo Admin não pode ser renomeado." : undefined}
-                      aria-label="Nome do cargo"
-                      className="flex-1 min-w-[160px] bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none disabled:opacity-50"
-                    />
-                    <label className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
-                      Cor
-                      <input type="color" value={editColor} onChange={(e) => setEditColor(e.target.value)} aria-label="Cor do cargo" className="w-8 h-8 rounded cursor-pointer bg-transparent" />
-                      <span className="mono text-[11px]">{editColor}</span>
-                    </label>
-                    <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
-                      <input type="checkbox" checked={editHoist} onChange={(e) => setEditHoist(e.target.checked)} />
-                      Exibir separadamente
-                    </label>
-                  </div>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1">
-                    {ROLE_PERMISSION_LABELS.map((p) => (
-                      <label key={p.key} className={`flex items-center gap-1.5 text-xs ${isAdminRole ? "text-[var(--muted)]" : "text-[var(--dim)] cursor-pointer"}`}>
-                        <input
-                          type="checkbox"
-                          checked={isAdminRole ? true : editPermissions[p.key] === true}
-                          disabled={isAdminRole || (p.key === "administrator" && !iAmAdmin)}
-                          title={p.key === "administrator" && !iAmAdmin ? "Só quem tem Administrador pode conceder Administrador." : undefined}
-                          onChange={(e) => setEditPermissions((v) => ({ ...v, [p.key]: e.target.checked }))}
-                        />
-                        {p.label}
-                      </label>
-                    ))}
-                  </div>
-                  {isAdminRole && <p className="text-[11px] text-[var(--muted)]">O cargo Admin já tem todas as permissões e não pode ser renomeado nem apagado.</p>}
-                  <div className="flex justify-end gap-2">
-                    <button type="button" onClick={() => setEditingId(null)} className={btnGhost}>Cancelar</button>
-                    <button type="submit" className={btnPrimary}>Salvar cargo</button>
-                  </div>
-                </form>
-              )}
             </div>
           );
         })}
+        {filtered.length === 0 && <p className="text-xs text-[var(--dim)]">Nenhum cargo com esse nome.</p>}
+      </div>
+    </div>
+  );
+}
+
+// Tela de criação/edição de cargo (inspecao §12): abas Exibição,
+// Permissões, Links e Gerenciar membros. Diferente do Discord, o
+// FinFo NÃO cria o cargo na hora do clique em "Criar cargo" — o fluxo
+// aqui é explícito com salvar (decisão documentada no TEST-REPORT):
+// no Discord, o clique cria o cargo na hora sem confirmação, e foi
+// assim que nasceu o "novo cargo" no Servidor QA do Allef.
+function RoleEditor({
+  group,
+  role,
+  canManage,
+  iAmAdmin,
+  locked,
+  onClose,
+  onCreate,
+  onUpdate,
+  onDelete,
+  onSetPermissions,
+  onAssign,
+  onViewAsRoles,
+}: {
+  group: Group;
+  role: RoleRow | null;
+  canManage: boolean;
+  iAmAdmin: boolean;
+  locked: boolean;
+  onClose: () => void;
+  onCreate: (args: { name: string; color: string; hoist: boolean; mentionable: boolean; permissions: Record<string, boolean> }) => void;
+  onUpdate: (args: { roleId: string; name?: string; color?: string; hoist?: boolean; mentionable?: boolean }) => void;
+  onDelete: (roleId: string) => void;
+  onSetPermissions: (roleId: string, permissions: Record<string, boolean>) => void;
+  onAssign: (args: { memberId: string; roleId: string; assign: boolean }) => void;
+  onViewAsRoles: (roleIds: string[]) => void;
+}) {
+  const isAdminRole = role?.name === "Admin";
+  const [tab, setTab] = useState<RoleEditorTab>("display");
+  const [name, setName] = useState(role?.name ?? "");
+  const [color, setColor] = useState(role?.color ?? ROLE_DEFAULT_COLOR);
+  const [style, setStyle] = useState<"solid" | "gradient" | "holographic">("solid");
+  const [hoist, setHoist] = useState(role?.hoist ?? false);
+  const [mentionable, setMentionable] = useState(role?.mentionable ?? false);
+  const [permissions, setPermissions] = useState<Record<string, boolean>>({ ...(role?.permissions ?? {}) });
+  const [permSearch, setPermSearch] = useState("");
+  const [memberSearch, setMemberSearch] = useState("");
+  const [error, setError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const readOnly = !canManage || locked;
+  const save = () => {
+    if (!isAdminRole && !name.trim()) {
+      setError("Digite o nome do cargo.");
+      return;
+    }
+    if (!/^#[0-9a-fA-F]{6}$/.test(color)) {
+      setError("A cor precisa ser hex (#rrggbb).");
+      return;
+    }
+    setError("");
+    if (role) {
+      if (!isAdminRole && name.trim() !== role.name) onUpdate({ roleId: role.id, name: name.trim() });
+      if (color.toLowerCase() !== role.color.toLowerCase()) onUpdate({ roleId: role.id, color: color.toLowerCase() });
+      if (hoist !== role.hoist) onUpdate({ roleId: role.id, hoist });
+      if (mentionable !== (role.mentionable ?? false)) onUpdate({ roleId: role.id, mentionable });
+      if (!isAdminRole) onSetPermissions(role.id, permissions);
+    } else {
+      // Cargo novo nasce com tudo desligado (regra do Discord).
+      onCreate({ name: name.trim(), color: color.toLowerCase(), hoist, mentionable, permissions });
+    }
+    onClose();
+  };
+  const togglePerm = (key: string, checked: boolean) =>
+    setPermissions((v) => ({ ...v, [key]: checked }));
+  const permMatches = (key: string, label: string) =>
+    permSearch.trim() === "" || label.toLowerCase().includes(permSearch.trim().toLowerCase()) || key.toLowerCase().includes(permSearch.trim().toLowerCase());
+  const membersFiltered = group.members.filter((m) => m.name.toLowerCase().includes(memberSearch.trim().toLowerCase()));
+  const tabs: { id: RoleEditorTab; label: string }[] = [
+    { id: "display", label: "Exibição" },
+    { id: "permissions", label: "Permissões" },
+    { id: "links", label: "Links" },
+    { id: "members", label: "Gerenciar membros" },
+  ];
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-2 flex-wrap">
+        <button type="button" onClick={onClose} className="px-2 py-1 rounded-lg text-xs hover:bg-white/10" aria-label="Voltar para a lista de cargos">
+          ← Cargos
+        </button>
+        <span className="text-base" style={{ color }} aria-hidden="true">🛡️</span>
+        <span className="text-sm font-bold" style={{ color }}>{role ? role.name : "Novo cargo"}</span>
+        {isAdminRole && <span className="text-[11px] text-[var(--dim)]">O cargo Admin já tem todas as permissões e não pode ser renomeado nem apagado.</span>}
+        <span className="flex-1" />
+        {role && canManage && !locked && (
+          <button type="button" onClick={() => onViewAsRoles([role.id])} className={btnGhost + " text-xs px-3 py-1.5"}>
+            👁 Ver servidor como um cargo
+          </button>
+        )}
+      </div>
+      <div className="flex gap-1 flex-wrap border-b border-[var(--border)] pb-2">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            aria-selected={tab === t.id}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${tab === t.id ? "bg-white/10 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "display" && (
+        <div className="space-y-4">
+          <div>
+            <label htmlFor="role-editor-name" className="block text-xs text-[var(--dim)] mb-1">Nome do cargo</label>
+            <input
+              id="role-editor-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              type="text"
+              maxLength={30}
+              disabled={readOnly || isAdminRole}
+              title={isAdminRole ? "O cargo Admin não pode ser renomeado." : undefined}
+              aria-label="Nome do cargo"
+              placeholder="ex: Moderador"
+              className={inputCls + " disabled:opacity-50"}
+            />
+          </div>
+          <div>
+            <p className="text-xs text-[var(--dim)] mb-1">Estilo do cargo</p>
+            <div className="flex gap-2 flex-wrap">
+              {(
+                [
+                  { id: "solid", label: "Sólido", blocked: false },
+                  { id: "gradient", label: "Gradiente", blocked: true },
+                  { id: "holographic", label: "Holográfico", blocked: true },
+                ] as const
+              ).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  disabled={s.blocked || readOnly}
+                  onClick={() => setStyle(s.id)}
+                  title={s.blocked ? "Estilo por impulso de servidor — impulsos não existem no FinFo." : undefined}
+                  className={`px-3 py-1.5 rounded-lg text-xs border ${style === s.id ? "border-[var(--accent)] bg-[var(--accent)]/10 text-white" : "border-[var(--border)] text-[var(--dim)]"} disabled:opacity-50`}
+                >
+                  {s.label} {s.blocked && "🔒"}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-[var(--muted)] mt-1">Gradiente e Holográfico são estilos por impulso de servidor no Discord. O FinFo não tem impulsos, então ficam bloqueados — sem inventar um sistema de impulso.</p>
+          </div>
+          <div>
+            <p className="text-xs text-[var(--dim)] mb-1">Cor do cargo</p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={readOnly}
+                onClick={() => setColor(ROLE_DEFAULT_COLOR)}
+                title="Padrão #99aab5"
+                aria-label="Cor padrão #99aab5"
+                className={`w-8 h-8 rounded-lg border-2 ${color.toLowerCase() === ROLE_DEFAULT_COLOR ? "border-white" : "border-transparent"}`}
+                style={{ background: ROLE_DEFAULT_COLOR }}
+              />
+              {ROLE_COLOR_SWATCHES.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  disabled={readOnly}
+                  onClick={() => setColor(c)}
+                  title={c}
+                  aria-label={`Cor ${c}`}
+                  className={`w-8 h-8 rounded-lg border-2 ${color.toLowerCase() === c.toLowerCase() ? "border-white" : "border-transparent"}`}
+                  style={{ background: c }}
+                />
+              ))}
+              <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] ml-1">
+                Cor personalizada
+                <input type="color" value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : ROLE_DEFAULT_COLOR} disabled={readOnly} onChange={(e) => setColor(e.target.value)} aria-label="Cor personalizada do cargo" className="w-8 h-8 rounded cursor-pointer bg-transparent" />
+                <span className="mono text-[11px]">{color}</span>
+              </label>
+            </div>
+          </div>
+          <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 flex items-center justify-between gap-3">
+            <span>
+              <span className="block text-xs font-bold">🔒 Ícone de cargo</span>
+              <span className="block text-[11px] text-[var(--dim)]">Ícone ao lado do nome — precisa de impulso de servidor nível 2 no Discord. Impulsos não existem no FinFo.</span>
+            </span>
+            <span className="text-[11px] text-[var(--muted)] shrink-0">Bloqueado</span>
+          </div>
+          <div className="space-y-2">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span>
+                <span className="block text-xs font-bold">Exibir membros do cargo separadamente dos membros conectados</span>
+                <span className="block text-[11px] text-[var(--dim)]">O cargo ganha uma seção própria na lista de membros.</span>
+              </span>
+              <input type="checkbox" checked={hoist} disabled={readOnly} onChange={(e) => setHoist(e.target.checked)} className="w-4 h-4 shrink-0" aria-label="Exibir membros do cargo separadamente" />
+            </label>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span>
+                <span className="block text-xs font-bold">Permitir que qualquer um @mencione este cargo</span>
+                <span className="block text-[11px] text-[var(--dim)]">Sem isso, só quem tem a permissão de mencionar cargos pode mencionar este cargo.</span>
+              </span>
+              <input type="checkbox" checked={mentionable} disabled={readOnly} onChange={(e) => setMentionable(e.target.checked)} className="w-4 h-4 shrink-0" aria-label="Permitir que qualquer um mencione este cargo" />
+            </label>
+          </div>
+        </div>
+      )}
+
+      {tab === "permissions" && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={permSearch}
+              onChange={(e) => setPermSearch(e.target.value)}
+              type="text"
+              placeholder="Buscar permissões"
+              aria-label="Buscar permissões"
+              className="flex-1 min-w-[180px] bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
+            />
+            <button type="button" disabled={readOnly || isAdminRole} onClick={() => setPermissions({})} className={btnGhost + " text-xs px-3 py-1.5 disabled:opacity-40"}>
+              Limpar permissões
+            </button>
+          </div>
+          {isAdminRole && <p className="text-[11px] text-[var(--muted)]">O cargo Admin já tem todas as permissões.</p>}
+          {!role && <p className="text-[11px] text-[var(--dim)]">Cargo novo nasce com tudo desligado, como no Discord.</p>}
+          {ROLE_PERMISSION_GROUPS.map((g) => {
+            const visible = g.keys.filter((k) => permMatches(k, ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k));
+            if (visible.length === 0) return null;
+            return (
+              <div key={g.title} className="space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">{g.title}</p>
+                {g.note && <p className="text-[11px] text-amber-200/80">{g.note}</p>}
+                {visible.map((k) => (
+                  <label key={k} className={`flex items-center justify-between gap-3 py-1 ${isAdminRole ? "text-[var(--muted)]" : "text-xs cursor-pointer"}`}>
+                    <span className="text-xs">{ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}</span>
+                    <input
+                      type="checkbox"
+                      checked={isAdminRole ? true : permissions[k] === true}
+                      disabled={readOnly || isAdminRole || (k === "administrator" && !iAmAdmin)}
+                      title={k === "administrator" && !iAmAdmin ? "Só quem tem Administrador pode conceder Administrador." : undefined}
+                      onChange={(e) => togglePerm(k, e.target.checked)}
+                      className="w-4 h-4 shrink-0"
+                      aria-label={ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}
+                    />
+                  </label>
+                ))}
+              </div>
+            );
+          })}
+          {ROLE_PERMISSION_OTHER_KEYS.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Outras permissões</p>
+              {ROLE_PERMISSION_OTHER_KEYS.filter((k) => permMatches(k, ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k)).map((k) => (
+                <label key={k} className={`flex items-center justify-between gap-3 py-1 ${isAdminRole ? "text-[var(--muted)]" : "text-xs cursor-pointer"}`}>
+                  <span className="text-xs">{ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}</span>
+                  <input
+                    type="checkbox"
+                    checked={isAdminRole ? true : permissions[k] === true}
+                    disabled={readOnly || isAdminRole || (k === "administrator" && !iAmAdmin)}
+                    onChange={(e) => togglePerm(k, e.target.checked)}
+                    className="w-4 h-4 shrink-0"
+                    aria-label={ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}
+                  />
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === "links" && (
+        <div className="space-y-3">
+          <p className="text-xs text-[var(--dim)]">Cargos vinculados: no Discord, um cargo pode exigir uma conexão verificada (ex.: conta de jogo ou assinatura) para ser atribuído.</p>
+          <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 space-y-2">
+            <p className="text-xs font-bold">Adicionar requisito</p>
+            <p className="text-[11px] text-[var(--dim)]">O FinFo não tem nenhuma conexão verificável (conta de jogo, assinatura, plataforma externa) para vincular a um cargo — por isso não há requisito a adicionar. Mostrar um seletor aqui seria inventar um sistema que não existe. Quando o FinFo tiver conexões verificáveis, o requisito entra nesta aba.</p>
+            <button type="button" disabled title="Sem conexões verificáveis no FinFo" className={btnGhost + " text-xs px-3 py-1.5 disabled:opacity-40"}>
+              + Adicionar requisito
+            </button>
+          </div>
+        </div>
+      )}
+
+      {tab === "members" && (
+        <div className="space-y-3">
+          {!role ? (
+            <p className="text-xs text-[var(--dim)]">Salve o cargo primeiro para adicionar membros a ele.</p>
+          ) : (
+            <>
+              <input
+                value={memberSearch}
+                onChange={(e) => setMemberSearch(e.target.value)}
+                type="text"
+                placeholder="Buscar membros"
+                aria-label="Buscar membros"
+                className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
+              />
+              <p className="text-[11px] text-[var(--dim)]">Adicionar membros — marcar atribui o cargo na hora (o servidor valida a hierarquia).</p>
+              <div className="space-y-1 max-h-72 overflow-y-auto custom-scroll">
+                {membersFiltered.map((m) => {
+                  const has = m.roleIds.includes(role.id);
+                  return (
+                    <label key={m.id} className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 text-xs cursor-pointer">
+                      <input type="checkbox" checked={has} disabled={readOnly} onChange={(e) => onAssign({ memberId: m.id, roleId: role.id, assign: e.target.checked })} className="w-4 h-4 shrink-0" aria-label={`Atribuir o cargo ${role.name} a ${m.name}`} />
+                      <span className="truncate">{m.name}</span>
+                      {m.isSelf && <span className="text-[10px] text-[var(--dim)]">(você)</span>}
+                    </label>
+                  );
+                })}
+                {membersFiltered.length === 0 && <p className="text-xs text-[var(--dim)]">Nenhum membro com esse nome.</p>}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {error && <p className="text-xs text-rose-300">{error}</p>}
+      <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
+        <span>
+          {role && !isAdminRole && canManage && !locked &&
+            (confirmDelete ? (
+              <span className="inline-flex items-center gap-2">
+                <button type="button" onClick={() => onDelete(role.id)} className="text-rose-300 font-bold text-xs hover:text-rose-200">Excluir cargo?</button>
+                <button type="button" onClick={() => setConfirmDelete(false)} className="text-xs hover:text-white">✕</button>
+              </span>
+            ) : (
+              <button type="button" onClick={() => setConfirmDelete(true)} className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs hover:bg-rose-500/25">
+                Excluir cargo
+              </button>
+            ))}
+        </span>
+        <span className="flex gap-2">
+          <button type="button" onClick={onClose} className={btnGhost}>Cancelar</button>
+          {!readOnly && (
+            <button type="button" onClick={save} className={btnPrimary}>
+              {role ? "Salvar cargo" : "Criar cargo"}
+            </button>
+          )}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// Modal "Configurações do canal" (1.0.16 — Pacote 6; inspecao §14):
+// migalha "nome — categoria", X "Fechar" (ESC), abas Visão geral,
+// Permissões, Convites, Integrações e "Excluir canal" (vermelho).
+type ChannelSettingsTab = "overview" | "permissions" | "invites" | "integrations" | "delete";
+const SLOWMODE_OPTIONS: { value: number; label: string }[] = [
+  { value: 0, label: "Desligado" },
+  { value: 5, label: "5 segundos" },
+  { value: 10, label: "10 segundos" },
+  { value: 15, label: "15 segundos" },
+  { value: 30, label: "30 segundos" },
+  { value: 60, label: "1 minuto" },
+  { value: 120, label: "2 minutos" },
+  { value: 300, label: "5 minutos" },
+  { value: 600, label: "10 minutos" },
+  { value: 900, label: "15 minutos" },
+  { value: 1800, label: "30 minutos" },
+  { value: 3600, label: "1 hora" },
+  { value: 7200, label: "2 horas" },
+  { value: 21600, label: "6 horas" },
+];
+const TOPIC_EMOJIS = ["😀", "😂", "❤️", "🔥", "🎮", "🎵", "📢", "💡", "⚠️", "✨", "👋", "🏆"];
+const NAME_EMOJIS = ["📢", "💬", "🎮", "🎵", "📚", "💡", "🔥", "✨"];
+
+function ChannelSettingsModal({
+  group,
+  room,
+  token,
+  notify,
+  onClose,
+  onSaveOverview,
+  onDelete,
+}: {
+  group: Group;
+  room: Group["rooms"][number];
+  token: string;
+  notify: (m: string) => void;
+  onClose: () => void;
+  onSaveOverview: (args: { name: string; topic: string; slowmodeSeconds: number; isSpoiler: boolean; isAgeRestricted: boolean }) => void;
+  onDelete: () => void;
+}) {
+  const [tab, setTab] = useState<ChannelSettingsTab>("overview");
+  const category = (group.categories ?? []).find((c) => c.id === room.categoryId);
+  const breadcrumb = `${room.name} — ${category ? category.name : "Sem categoria"}`;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const tabs: { id: ChannelSettingsTab; label: string; danger?: boolean }[] = [
+    { id: "overview", label: "Visão geral" },
+    { id: "permissions", label: "Permissões" },
+    { id: "invites", label: "Convites" },
+    { id: "integrations", label: "Integrações" },
+    { id: "delete", label: "Excluir canal", danger: true },
+  ];
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label={`Configurações do canal ${room.name}`}>
+      <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-4xl p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h3 className="font-bold text-base text-[var(--text)]">Configurações do canal</h3>
+            <p className="text-[11px] text-[var(--dim)]">{breadcrumb}</p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Fechar" title="Fechar (ESC)" className="text-[var(--dim)] hover:text-white text-lg px-2">
+            ✕
+          </button>
+        </div>
+        <div className="flex gap-1 flex-wrap border-b border-[var(--border)] pb-2">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              aria-selected={tab === t.id}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${t.danger ? "text-rose-300 hover:bg-rose-500/10" : tab === t.id ? "bg-white/10 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+            >
+              {t.id === "delete" ? "🗑️ " : ""}
+              {t.label}
+            </button>
+          ))}
+        </div>
+        {tab === "overview" && <ChannelOverviewTab room={room} onSave={onSaveOverview} />}
+        {tab === "permissions" && <ChannelPermissionsTab group={group} room={room} token={token} notify={notify} />}
+        {tab === "invites" && <ChannelInvitesTab group={group} room={room} token={token} notify={notify} />}
+        {tab === "integrations" && <ChannelIntegrationsTab notify={notify} />}
+        {tab === "delete" && <ChannelDeleteTab group={group} room={room} onDelete={onDelete} />}
+      </div>
+    </div>
+  );
+}
+
+function ChannelOverviewTab({
+  room,
+  onSave,
+}: {
+  room: Group["rooms"][number];
+  onSave: (args: { name: string; topic: string; slowmodeSeconds: number; isSpoiler: boolean; isAgeRestricted: boolean }) => void;
+}) {
+  const [name, setName] = useState(room.name);
+  const [topic, setTopic] = useState(room.topic ?? "");
+  const [slowmode, setSlowmode] = useState(room.slowmodeSeconds ?? 0);
+  const [visibility, setVisibility] = useState<"standard" | "spoiler" | "age">(room.isSpoiler ? "spoiler" : room.isAgeRestricted ? "age" : "standard");
+  const [nameEmojiOpen, setNameEmojiOpen] = useState(false);
+  const [topicEmojiOpen, setTopicEmojiOpen] = useState(false);
+  const topicRef = useRef<HTMLTextAreaElement | null>(null);
+  const [error, setError] = useState("");
+  const remaining = 1024 - topic.length;
+  const wrapTopic = (before: string, after: string) => {
+    const el = topicRef.current;
+    const s = el?.selectionStart ?? topic.length;
+    const e = el?.selectionEnd ?? topic.length;
+    const next = topic.slice(0, s) + before + topic.slice(s, e) + after + topic.slice(e);
+    setTopic(next.slice(0, 1024));
+    requestAnimationFrame(() => {
+      topicRef.current?.focus();
+      topicRef.current?.setSelectionRange(s + before.length, e + before.length);
+    });
+  };
+  const save = () => {
+    if (!name.trim()) {
+      setError("Informe o nome do canal.");
+      return;
+    }
+    if (topic.length > 1024) {
+      setError("O assunto tem no máximo 1024 caracteres.");
+      return;
+    }
+    setError("");
+    onSave({ name: name.trim(), topic, slowmodeSeconds: slowmode, isSpoiler: visibility === "spoiler", isAgeRestricted: visibility === "age" });
+  };
+  return (
+    <div className="space-y-4">
+      <div>
+        <label htmlFor="channel-name" className="block text-xs text-[var(--dim)] mb-1">Nome do canal</label>
+        <div className="flex gap-2">
+          <input id="channel-name" value={name} onChange={(e) => setName(e.target.value)} type="text" maxLength={100} aria-label="Nome do canal" className={inputCls + " flex-1"} />
+          <div className="relative shrink-0">
+            <button type="button" onClick={() => setNameEmojiOpen((v) => !v)} aria-expanded={nameEmojiOpen} className={btnGhost + " text-xs whitespace-nowrap"}>
+              😀 Adicionar emoji
+            </button>
+            {nameEmojiOpen && (
+              <>
+                <button type="button" aria-label="Fechar emojis" className="fixed inset-0 z-40 cursor-default" onClick={() => setNameEmojiOpen(false)} />
+                <div className="absolute right-0 top-full mt-1 z-50 p-2 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl flex flex-wrap gap-1 w-48">
+                  {NAME_EMOJIS.map((em) => (
+                    <button key={em} type="button" onClick={() => { setName((v) => (v + em).slice(0, 100)); setNameEmojiOpen(false); }} className="text-lg px-1.5 py-0.5 rounded hover:bg-white/10" aria-label={`Adicionar ${em} ao nome`}>
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+      <div>
+        <label htmlFor="channel-topic" className="block text-xs text-[var(--dim)] mb-1">Assunto do canal</label>
+        <div className="flex flex-wrap gap-1 mb-1">
+          {(
+            [
+              { label: "Negrito", before: "**", after: "**" },
+              { label: "Itálico", before: "*", after: "*" },
+              { label: "Sublinhado", before: "__", after: "__" },
+              { label: "Tachado", before: "~~", after: "~~" },
+              { label: "Spoiler", before: "||", after: "||" },
+            ] as const
+          ).map((f) => (
+            <button key={f.label} type="button" onClick={() => wrapTopic(f.before, f.after)} title={f.label} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-[11px] font-bold">
+              {f.label === "Negrito" ? "B" : f.label === "Itálico" ? "I" : f.label === "Sublinhado" ? "U" : f.label === "Tachado" ? "S" : "Spoiler"}
+            </button>
+          ))}
+          <div className="relative">
+            <button type="button" onClick={() => setTopicEmojiOpen((v) => !v)} aria-expanded={topicEmojiOpen} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-[11px]">
+              😀 Adicionar emoji
+            </button>
+            {topicEmojiOpen && (
+              <>
+                <button type="button" aria-label="Fechar emojis" className="fixed inset-0 z-40 cursor-default" onClick={() => setTopicEmojiOpen(false)} />
+                <div className="absolute left-0 top-full mt-1 z-50 p-2 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl flex flex-wrap gap-1 w-52">
+                  {TOPIC_EMOJIS.map((em) => (
+                    <button key={em} type="button" onClick={() => { wrapTopic(em, ""); setTopicEmojiOpen(false); }} className="text-lg px-1.5 py-0.5 rounded hover:bg-white/10" aria-label={`Adicionar ${em} ao assunto`}>
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+          <span className="flex-1" />
+          <span className="text-[11px] text-[var(--dim)] self-center">{remaining} caracteres restantes</span>
+        </div>
+        <textarea
+          id="channel-topic"
+          ref={topicRef}
+          value={topic}
+          onChange={(e) => setTopic(e.target.value.slice(0, 1024))}
+          rows={3}
+          maxLength={1024}
+          placeholder="Descreva do que este canal trata…"
+          aria-label="Assunto do canal"
+          className={inputCls + " resize-y"}
+        />
+      </div>
+      <div>
+        <label htmlFor="channel-slowmode" className="block text-xs text-[var(--dim)] mb-1">Modo Lento</label>
+        <select id="channel-slowmode" value={slowmode} onChange={(e) => setSlowmode(Number(e.target.value))} className={inputCls} aria-label="Modo lento">
+          {SLOWMODE_OPTIONS.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
+        <p className="text-[11px] text-[var(--muted)] mt-1">Com o modo lento, cada membro só pode enviar uma mensagem a cada X segundos neste canal (quem tem "Ignorar o modo lento" não é afetado). O aviso aparece no campo de mensagem.</p>
+      </div>
+      <div>
+        <p className="text-xs text-[var(--dim)] mb-1">Visibilidade do conteúdo</p>
+        <div className="space-y-1.5">
+          {(
+            [
+              { id: "standard", label: "Padrão", desc: "Canal normal, sem aviso." },
+              { id: "spoiler", label: "Canal de spoiler", desc: "Avisa antes de mostrar o conteúdo. O opt-in por membro (P1-7) chega num pacote posterior — por enquanto, só a marcação." },
+              { id: "age", label: "Canal com restrição de idade", desc: "Marcado como restrito por idade. O gate de idade em si não existe no FinFo — só a marcação fica pronta." },
+            ] as const
+          ).map((v) => (
+            <label key={v.id} className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer ${visibility === v.id ? "border-[var(--accent)] bg-[var(--accent)]/10" : "border-[var(--border)] bg-black/30"}`}>
+              <input type="radio" name="channel-visibility" checked={visibility === v.id} onChange={() => setVisibility(v.id)} className="mt-0.5" />
+              <span>
+                <span className="block text-xs font-bold">{v.label}</span>
+                <span className="block text-[11px] text-[var(--dim)]">{v.desc}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </div>
+      <div>
+        <label htmlFor="channel-hide-after" className="block text-xs text-[var(--dim)] mb-1">Ocultar após inatividade</label>
+        <select id="channel-hide-after" value="3d" disabled title="Vale para tópicos do canal — por enquanto o prazo é fixo em 3 dias." className={inputCls + " disabled:opacity-50"} aria-label="Ocultar após inatividade">
+          <option value="1h">1 hora</option>
+          <option value="24h">24 horas</option>
+          <option value="3d">3 dias</option>
+          <option value="7d">7 dias</option>
+        </select>
+        <p className="text-[11px] text-[var(--muted)] mt-1">Vale para tópicos do canal — por enquanto o prazo é fixo em 3 dias (a escolha por tópico chega na 1.1.0).</p>
+      </div>
+      {error && <p className="text-xs text-rose-300">{error}</p>}
+      <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border)]">
+        <button type="button" onClick={save} className={btnPrimary}>Salvar alterações</button>
+      </div>
+    </div>
+  );
+}
+
+// Aba Permissões do modal de canal (inspecao §14): faixa de sincronização
+// com a categoria + "Sincronizar agora", interruptor "Canal privado",
+// "Permissões avançadas" recolhível com a lista Cargos/Membros (+),
+// aba @everyone e os controles de 3 estados (Negar / Padrão / Permitir).
+function ChannelPermissionsTab({ group, room, token, notify }: { group: Group; room: Group["rooms"][number]; token: string; notify: (m: string) => void }) {
+  const queryClient = useQueryClient();
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [selectedTarget, setSelectedTarget] = useState<string>("@everyone");
+  const [permSearch, setPermSearch] = useState("");
+  const [addTarget, setAddTarget] = useState("");
+  const [draft, setDraft] = useState<ChannelOverrideDraft[] | null>(null);
+  const overridesQuery = useQuery({
+    queryKey: ["room-overrides", group.id, room.id],
+    queryFn: () => api.getRoomOverrides({ groupId: group.id, roomId: room.id, token }),
+  });
+  useEffect(() => {
+    if (overridesQuery.data && draft === null) {
+      setDraft(overridesQuery.data.overrides.map((o) => ({ targetType: o.targetType as "role" | "member", targetId: o.targetId, allow: [...o.allow], deny: [...o.deny] })));
+    }
+  }, [overridesQuery.data, draft]);
+  const category = (group.categories ?? []).find((c) => c.id === room.categoryId);
+  const permissionsSynced = overridesQuery.data?.permissionsSynced ?? room.permissionsSynced;
+  const saveMut = useMutation({
+    mutationFn: (overrides: ChannelOverrideDraft[]) => api.setRoomOverrides({ groupId: group.id, roomId: room.id, overrides, token }),
+    onSuccess: () => {
+      notify("Permissões do canal salvas.");
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["room-overrides", group.id, room.id] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar as permissões."),
+  });
+  const syncMut = useMutation({
+    mutationFn: () => api.syncRoomPermissionsNow({ groupId: group.id, roomId: room.id, token }),
+    onSuccess: () => {
+      notify("Permissões sincronizadas com a categoria.");
+      setDraft(null);
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["room-overrides", group.id, room.id] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao sincronizar."),
+  });
+  if (overridesQuery.isPending) return <p className="text-xs text-[var(--dim)]">Carregando permissões…</p>;
+  if (overridesQuery.isError || draft === null) {
+    return (
+      <p className="text-xs text-rose-300">
+        Não consegui carregar as permissões deste canal ({overridesQuery.error instanceof Error ? overridesQuery.error.message : "erro desconhecido"}). Só quem tem "Gerenciar salas e categorias" vê esta aba.
+      </p>
+    );
+  }
+  const getOverride = (targetId: string): ChannelOverrideDraft | undefined =>
+    draft.find((o) => o.targetId === targetId);
+  const setOverrideState = (targetId: string, key: string, state: "allow" | "deny" | "default") => {
+    setDraft((cur) => {
+      const list = [...(cur ?? [])];
+      const idx = list.findIndex((o) => o.targetId === targetId);
+      const entry: ChannelOverrideDraft =
+        idx >= 0 ? { ...list[idx]!, allow: [...list[idx]!.allow], deny: [...list[idx]!.deny] } : { targetType: targetId === "@everyone" || group.roles.some((r) => r.id === targetId) ? "role" : "member", targetId, allow: [], deny: [] };
+      entry.allow = entry.allow.filter((k) => k !== key);
+      entry.deny = entry.deny.filter((k) => k !== key);
+      if (state === "allow") entry.allow.push(key);
+      if (state === "deny") entry.deny.push(key);
+      if (idx >= 0) list[idx] = entry;
+      else list.push(entry);
+      return list;
+    });
+  };
+  const stateOf = (targetId: string, key: string): "allow" | "deny" | "default" => {
+    const o = getOverride(targetId);
+    if (!o) return "default";
+    if (o.allow.includes(key)) return "allow";
+    if (o.deny.includes(key)) return "deny";
+    return "default";
+  };
+  const isPrivate = stateOf("@everyone", "viewChannel") === "deny";
+  const setPrivate = (priv: boolean) => setOverrideState("@everyone", "viewChannel", priv ? "deny" : "default");
+  const targets: { id: string; label: string; kind: string }[] = [
+    { id: "@everyone", label: "@everyone", kind: "cargo" },
+    ...[...group.roles].sort((a, b) => a.position - b.position).map((r) => ({ id: r.id, label: r.name, kind: "cargo" })),
+    ...draft
+      .filter((o) => o.targetType === "member")
+      .map((o) => {
+        const m = group.members.find((x) => x.userId === o.targetId || x.id === o.targetId);
+        return { id: o.targetId, label: m ? m.name : o.targetId, kind: "membro" };
+      }),
+  ];
+  const addableRoles = group.roles.filter((r) => !draft.some((o) => o.targetId === r.id));
+  const addableMembers = group.members.filter((m) => m.userId && !draft.some((o) => o.targetId === m.userId));
+  const isVoice = room.type === "voice" || room.type === "stage";
+  const visibleGroups = CHANNEL_PERMISSION_GROUPS.filter((g) => {
+    if (g.title === "Permissões de canal de texto") return !isVoice;
+    if (g.title === "Permissões de canal de voz") return isVoice;
+    return true;
+  });
+  const selectedLabel = targets.find((t) => t.id === selectedTarget)?.label ?? selectedTarget;
+  const save = () => {
+    // Entradas vazias (allow e deny vazios) não precisam ir ao servidor.
+    const cleaned = draft.filter((o) => o.allow.length > 0 || o.deny.length > 0);
+    saveMut.mutate(cleaned);
+  };
+  return (
+    <div className="space-y-4">
+      {category && (
+        <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 flex flex-wrap items-center gap-2">
+          <span className="text-xs">
+            {permissionsSynced ? "Permissões sincronizadas com a categoria: " : "Permissões NÃO sincronizadas com a categoria: "}
+            <strong>{category.name}</strong>
+          </span>
+          {!permissionsSynced && (
+            <button type="button" onClick={() => syncMut.mutate()} disabled={syncMut.isPending} className={btnPrimary + " text-xs px-3 py-1.5 disabled:opacity-40"}>
+              Sincronizar agora
+            </button>
+          )}
+        </div>
+      )}
+      <label className="flex items-center justify-between gap-3 cursor-pointer">
+        <span>
+          <span className="block text-xs font-bold">🔒 Canal privado</span>
+          <span className="block text-[11px] text-[var(--dim)]">Só cargos e membros com acesso veem este canal. No FinFo, é o "Ver canal" negado para @everyone.</span>
+        </span>
+        <input type="checkbox" checked={isPrivate} onChange={(e) => setPrivate(e.target.checked)} className="w-4 h-4 shrink-0" aria-label="Canal privado" />
+      </label>
+      <div>
+        <button type="button" onClick={() => setAdvancedOpen((v) => !v)} aria-expanded={advancedOpen} className="w-full text-left px-2 py-1.5 rounded-lg text-xs font-bold hover:bg-white/5 flex items-center justify-between">
+          <span>Permissões avançadas</span>
+          <span>{advancedOpen ? "▾" : "▸"}</span>
+        </button>
+        {advancedOpen && (
+          <div className="pt-2 space-y-3">
+            <div className="flex flex-wrap gap-1.5 items-center">
+              <span className="text-[11px] text-[var(--dim)]">Cargos/Membros:</span>
+              {targets.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setSelectedTarget(t.id)}
+                  className={`px-2.5 py-1 rounded-lg text-xs border ${selectedTarget === t.id ? "border-[var(--accent)] bg-[var(--accent)]/10 text-white" : "border-[var(--border)] text-[var(--dim)] hover:text-white"}`}
+                  title={t.kind}
+                >
+                  {t.label}
+                </button>
+              ))}
+              <select value={addTarget} onChange={(e) => setAddTarget(e.target.value)} aria-label="Adicionar cargo ou membro" className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2 py-1 text-xs outline-none max-w-[180px]">
+                <option value="">+ Adicionar…</option>
+                {addableRoles.map((r) => (
+                  <option key={r.id} value={`role:${r.id}`}>Cargo: {r.name}</option>
+                ))}
+                {addableMembers.map((m) => (
+                  <option key={m.userId!} value={`member:${m.userId}`}>Membro: {m.name}</option>
+                ))}
+              </select>
+              {addTarget && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const [kind, id] = addTarget.split(":");
+                    if (!id) return;
+                    setDraft((cur) => [...(cur ?? []), { targetType: kind as "role" | "member", targetId: id, allow: [], deny: [] }]);
+                    setSelectedTarget(id);
+                    setAddTarget("");
+                  }}
+                  className={btnPrimary + " text-xs px-2.5 py-1"}
+                >
+                  Adicionar
+                </button>
+              )}
+            </div>
+            <input
+              value={permSearch}
+              onChange={(e) => setPermSearch(e.target.value)}
+              type="text"
+              placeholder="Buscar permissões"
+              aria-label="Buscar permissões"
+              className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
+            />
+            <p className="text-[11px] text-[var(--dim)]">
+              Editando: <strong className="text-white">{selectedLabel}</strong> — X nega, — herda do servidor, ✓ permite.
+            </p>
+            {visibleGroups.map((g) => {
+              const keys = g.keys.filter((k) => permSearch.trim() === "" || (ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k).toLowerCase().includes(permSearch.trim().toLowerCase()));
+              if (keys.length === 0) return null;
+              return (
+                <div key={g.title} className="space-y-1.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">{g.title}</p>
+                  {keys.map((k) => {
+                    const st = stateOf(selectedTarget, k);
+                    return (
+                      <div key={k} className="flex items-center justify-between gap-3 py-1">
+                        <span className="text-xs">{ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}</span>
+                        <span className="flex items-center gap-1 shrink-0" role="group" aria-label={ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}>
+                          <button
+                            type="button"
+                            onClick={() => setOverrideState(selectedTarget, k, "deny")}
+                            aria-label={`Negar ${ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k} para ${selectedLabel}`}
+                            title="Negar"
+                            className={`w-7 h-7 rounded-lg text-sm font-bold ${st === "deny" ? "bg-rose-500 text-white" : "bg-white/5 text-rose-300/60 hover:bg-rose-500/20"}`}
+                          >
+                            ✕
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOverrideState(selectedTarget, k, "default")}
+                            aria-label={`Herdar ${ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k} para ${selectedLabel}`}
+                            title="Padrão (herdar)"
+                            className={`w-7 h-7 rounded-lg text-sm font-bold ${st === "default" ? "bg-zinc-500 text-white" : "bg-white/5 text-zinc-400 hover:bg-white/10"}`}
+                          >
+                            —
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOverrideState(selectedTarget, k, "allow")}
+                            aria-label={`Permitir ${ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k} para ${selectedLabel}`}
+                            title="Permitir"
+                            className={`w-7 h-7 rounded-lg text-sm font-bold ${st === "allow" ? "bg-emerald-500 text-white" : "bg-white/5 text-emerald-300/60 hover:bg-emerald-500/20"}`}
+                          >
+                            ✓
+                          </button>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
+            <p className="text-[11px] text-[var(--muted)]">Dois itens do Discord não existem no FinFo e não aparecem aqui: "Gerenciar permissões" (vive dentro de "Gerenciar salas e categorias") e "Usar atividades / Aplicativos externos" (só "Usar comandos de aplicativo").</p>
+          </div>
+        )}
+      </div>
+      <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border)]">
+        <button type="button" onClick={save} disabled={saveMut.isPending} className={btnPrimary + " disabled:opacity-40"}>
+          Salvar permissões
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ChannelInvitesTab({ group, room, token, notify }: { group: Group; room: Group["rooms"][number]; token: string; notify: (m: string) => void }) {
+  const queryClient = useQueryClient();
+  const invitesQuery = useQuery({
+    queryKey: ["invites", group.id],
+    queryFn: () => api.listInvites({ groupId: group.id, token }),
+  });
+  const securityQuery = useQuery({
+    queryKey: ["security-actions", group.id],
+    queryFn: () => api.listSecurityActions({ token, groupId: group.id, activeOnly: true }),
+  });
+  const pauseMut = useMutation({
+    mutationFn: () => api.pauseInvites({ token, groupId: group.id, durationMinutes: 60, reason: `Pausa pelo canal #${room.name}` }),
+    onSuccess: () => {
+      notify("Convites pausados por 1 h.");
+      void queryClient.invalidateQueries({ queryKey: ["security-actions", group.id] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao pausar os convites."),
+  });
+  const invites = invitesQuery.data?.invites ?? [];
+  const activePause = (securityQuery.data?.actions ?? []).find((a) => a.type === "pause_invites" && !a.resolved && a.until > Date.now());
+  return (
+    <div className="space-y-3">
+      <p className="text-xs text-[var(--dim)]">Aqui está uma lista de todos os links de convite ativos deste grupo.</p>
+      {invitesQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando convites…</p>
+      ) : invites.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Nenhum convite ativo no momento.</p>
+      ) : (
+        <div className="space-y-1.5">
+          {invites.map((inv) => (
+            <div key={inv.code} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)] flex flex-wrap items-center gap-2">
+              <span className="mono text-xs font-bold">{inv.code}</span>
+              <span className="text-[11px] text-[var(--dim)]">
+                {inv.uses} {inv.uses === 1 ? "uso" : "usos"}
+                {inv.maxUses ? ` de ${inv.maxUses}` : ""} · criado por {inv.createdByName ?? "—"}
+                {inv.expiresAt ? ` · expira em ${new Date(inv.expiresAt).toLocaleString("pt-BR")}` : " · nunca expira"}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {activePause ? (
+        <p className="text-xs text-amber-200/90">⏸️ Convites pausados até {new Date(activePause.until).toLocaleString("pt-BR")} ({activePause.reason || "sem motivo"}).</p>
+      ) : (
+        <button type="button" onClick={() => pauseMut.mutate()} disabled={pauseMut.isPending} className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs hover:bg-rose-500/25 disabled:opacity-40">
+          ⏸️ Pausar convites
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ChannelIntegrationsTab({ notify }: { notify: (m: string) => void }) {
+  return (
+    <div className="space-y-3">
+      <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 flex items-center justify-between gap-3">
+        <span>
+          <span className="block text-xs font-bold">Webhooks — 0 webhooks</span>
+          <span className="block text-[11px] text-[var(--dim)]">Nenhum webhook neste grupo ainda.</span>
+        </span>
+        <button type="button" onClick={() => notify("A aba Integrações (webhooks) chega no Pacote 9 — aqui ficam só as contagens por enquanto.")} className="text-xs text-[var(--accent)] hover:underline shrink-0">
+          Abrir Integrações →
+        </button>
+      </div>
+      <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 flex items-center justify-between gap-3">
+        <span>
+          <span className="block text-xs font-bold">Canais Seguidos — 0 canais</span>
+          <span className="block text-[11px] text-[var(--dim)]">O FinFo não tem servidores públicos para seguir canais.</span>
+        </span>
+        <button type="button" onClick={() => notify("A aba Integrações (webhooks) chega no Pacote 9 — aqui ficam só as contagens por enquanto.")} className="text-xs text-[var(--accent)] hover:underline shrink-0">
+          Abrir Integrações →
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ChannelDeleteTab({ group, room, onDelete }: { group: Group; room: Group["rooms"][number]; onDelete: () => void }) {
+  const [confirm, setConfirm] = useState(false);
+  const canDelete = group.rooms.length > 1;
+  return (
+    <div className="space-y-3">
+      <p className="text-xs text-[var(--dim)]">
+        Excluir o canal <strong className="text-white">#{room.name}</strong> apaga o canal e todas as mensagens dele. Não dá para desfazer.
+      </p>
+      {!canDelete && <p className="text-xs text-amber-200/90">O grupo precisa manter pelo menos um canal.</p>}
+      {confirm ? (
+        <span className="inline-flex items-center gap-2">
+          <button type="button" onClick={onDelete} disabled={!canDelete} className="px-3 py-2 rounded-xl bg-rose-500 text-white text-xs font-bold hover:bg-rose-400 disabled:opacity-40">
+            Excluir #{room.name}?
+          </button>
+          <button type="button" onClick={() => setConfirm(false)} className="text-xs hover:text-white">✕ Cancelar</button>
+        </span>
+      ) : (
+        <button type="button" onClick={() => setConfirm(true)} disabled={!canDelete} className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs hover:bg-rose-500/25 disabled:opacity-40">
+          🗑️ Excluir canal
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Troca rápida — Ctrl+K (1.0.16 — Pacote 6, P0-12; inspecao §14 e
+// plano art. 27): pular para qualquer grupo (*), DM (@), canal de
+// texto (#) ou canal de voz (!). Enter com a busca vazia volta ao
+// canal anterior. Navegação por teclado (↑↓ + Enter + Esc).
+type QuickSwitchItem = {
+  kind: "group" | "dm" | "text" | "voice";
+  key: string;
+  label: string;
+  sub: string;
+  groupId: string | null;
+  roomId: string | null;
+  peerId: string | null;
+  peerName: string | null;
+};
+const QUICK_SWITCH_PREFIX: Record<QuickSwitchItem["kind"], string> = { group: "*", dm: "@", text: "#", voice: "!" };
+
+function QuickSwitchModal({
+  groups,
+  dmThreads,
+  onClose,
+  onPick,
+  onPickPrevious,
+}: {
+  groups: Group[];
+  dmThreads: { peerId: string; peerName: string }[];
+  onClose: () => void;
+  onPick: (item: QuickSwitchItem) => void;
+  onPickPrevious: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+  const items: QuickSwitchItem[] = [];
+  for (const g of groups) items.push({ kind: "group", key: `g:${g.id}`, label: g.name, sub: "Servidor", groupId: g.id, roomId: null, peerId: null, peerName: null });
+  for (const t of dmThreads) items.push({ kind: "dm", key: `dm:${t.peerId}`, label: t.peerName, sub: "Mensagem direta", groupId: null, roomId: null, peerId: t.peerId, peerName: t.peerName });
+  for (const g of groups) {
+    for (const r of g.rooms) {
+      const isVoice = r.type === "voice" || r.type === "stage";
+      items.push({ kind: isVoice ? "voice" : "text", key: `r:${r.id}`, label: r.name, sub: g.name, groupId: g.id, roomId: r.id, peerId: null, peerName: null });
+    }
+  }
+  const q = query.trim();
+  const prefix = q.startsWith("*") || q.startsWith("@") || q.startsWith("#") || q.startsWith("!") ? q[0] : null;
+  const needle = (prefix ? q.slice(1) : q).toLowerCase();
+  const filtered = items.filter((it) => {
+    if (prefix && QUICK_SWITCH_PREFIX[it.kind] !== prefix) return false;
+    if (!needle) return true;
+    return it.label.toLowerCase().includes(needle) || it.sub.toLowerCase().includes(needle);
+  });
+  const clamped = Math.max(0, Math.min(selected, Math.max(0, filtered.length - 1)));
+  const pick = (it: QuickSwitchItem) => {
+    onPick(it);
+    onClose();
+  };
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-24 p-6" role="dialog" aria-modal="true" aria-label="Troca rápida">
+      <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
+        <div className="flex items-center gap-2 px-3 py-2.5 border-b border-[var(--border)]">
+          <span className="text-[var(--dim)]">🔍</span>
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelected(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSelected((v) => Math.min(filtered.length - 1, v + 1));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSelected((v) => Math.max(0, v - 1));
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                if (query.trim() === "") {
+                  onPickPrevious();
+                  onClose();
+                } else if (filtered[clamped]) {
+                  pick(filtered[clamped]!);
+                }
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                onClose();
+              }
+            }}
+            type="text"
+            placeholder="Para onde você quer ir? (* grupo · @ DM · # texto · ! voz)"
+            aria-label="Buscar grupo, DM ou canal"
+            className="flex-1 bg-transparent outline-none text-sm placeholder-zinc-500"
+          />
+          <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 border border-[var(--border)]">ESC</kbd>
+        </div>
+        <div className="max-h-80 overflow-y-auto custom-scroll p-1.5">
+          {filtered.length === 0 ? (
+            <p className="text-xs text-[var(--dim)] px-2 py-3">Nada encontrado para "{query}".</p>
+          ) : (
+            filtered.map((it, idx) => (
+              <button
+                key={it.key}
+                type="button"
+                onMouseEnter={() => setSelected(idx)}
+                onClick={() => pick(it)}
+                className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2.5 ${idx === clamped ? "bg-white/10" : ""}`}
+              >
+                <span className="w-5 text-center text-[var(--dim)] font-bold">{QUICK_SWITCH_PREFIX[it.kind]}</span>
+                <span className="flex-1 min-w-0">
+                  <span className="block text-sm truncate">{it.label}</span>
+                  <span className="block text-[11px] text-[var(--dim)] truncate">{it.sub}</span>
+                </span>
+                <span className="text-[10px] text-[var(--muted)]">{it.kind === "group" ? "Servidor" : it.kind === "dm" ? "DM" : it.kind === "text" ? "Texto" : "Voz"}</span>
+              </button>
+            ))
+          )}
+        </div>
+        <p className="px-3 py-2 border-t border-[var(--border)] text-[11px] text-[var(--muted)]">↑↓ navegar · Enter abrir · Enter com a busca vazia volta ao canal anterior · Esc fechar</p>
       </div>
     </div>
   );
@@ -15221,7 +19641,7 @@ function MemberHoverCard({
           </div>
           <p className="text-[11px] text-[var(--dim)] truncate">
             @{member.baseName}
-            {member.friendNickname && member.friendNickname !== member.name && ` · Nome no servidor: ${member.name}`}
+            {member.friendNickname && member.friendNickname !== member.name && ` · Nome no servidor: ${baseMemberName(member.name)}`}
           </p>
           {member.userId && (
             <div className="mt-0.5">
@@ -15970,10 +20390,3641 @@ function CaptureSourceModal({
 // (seletor de microfone da barra de voz, toggles 🎧/🔔, menu de temas do
 // cabeçalho) vive aqui.
 // ---------------------------------------------------------------------------
-type SettingsTab = "general" | "account" | "voice" | "appearance" | "privacy" | "updates";
+type SettingsTab =
+  | "general"
+  | "account"
+  | "voice"
+  | "appearance"
+  | "privacy"
+  | "updates"
+  // Pacote 7 (1.0.16): todas as seções da inspeção (seção 13),
+  // adaptadas ao que o FinFo tem (sem Nitro, sem cobrança, sem as 22
+  // plataformas de conexão).
+  | "notifications"
+  | "messages"
+  | "accessibility"
+  | "system"
+  | "language"
+  | "activity"
+  | "connections";
 
-/** Abas das Config. do servidor (sidebar estilo Discord, 1.0.14). */
-type ServerSettingsTab = "overview" | "invites" | "roles" | "tags" | "transfer" | "reports" | "delete";
+/** Alvo de uma ação de moderação (menu do membro ou aba Membros): só
+    precisa do id da conta e do nome — o modal completa o resto. */
+type ModTarget = { member: { userId: string | null; name: string }; groupId: string };
+
+type AdminMemberRow = Awaited<ReturnType<typeof api.listMembersAdmin>>["members"][number];
+
+// ---------------------------------------------------------------------------
+// Abas de moderação das Config. do servidor (1.0.16 — P0-6/P0-2/P0-3).
+// ---------------------------------------------------------------------------
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  member_kick: "Expulsar membro",
+  member_ban: "Banir membro",
+  member_unban: "Desbanir membro",
+  member_timeout: "Castigar membro",
+  member_timeout_remove: "Remover castigo",
+  member_prune: "Remover inativos",
+  member_voice_move: "Mover/desconectar na voz",
+  member_tag_permission: "Permissão de editar tags",
+  message_delete: "Apagar mensagem",
+  role_create: "Criar cargo",
+  role_update: "Editar cargo",
+  role_delete: "Apagar cargo",
+  role_reorder: "Reordenar cargos",
+  role_assign: "Atribuir cargo",
+  role_remove: "Remover cargo",
+  role_permissions: "Permissões do cargo",
+  channel_create: "Criar canal",
+  channel_update: "Editar canal",
+  channel_delete: "Apagar canal",
+  channel_permissions: "Permissões do canal",
+  channel_permissions_sync: "Sincronizar canal",
+  channel_category: "Mover canal de categoria",
+  category_create: "Criar categoria",
+  category_rename: "Renomear categoria",
+  category_delete: "Apagar categoria",
+  category_permissions: "Permissões da categoria",
+  invite_create: "Criar convite",
+  invite_revoke: "Revogar convite",
+  invite_regenerate: "Regenerar convites",
+  group_update: "Editar grupo",
+  admin_transfer: "Transferir admin",
+  report_resolve: "Resolver denúncia",
+  automod_block: "AutoMod: bloquear mensagem",
+  automod_warn: "AutoMod: avisar",
+  automod_timeout: "AutoMod: castigar",
+  automod_rule_create: "AutoMod: criar regra",
+  automod_rule_update: "AutoMod: editar regra",
+  automod_rule_delete: "AutoMod: apagar regra",
+  security_alert: "Alerta de atividade",
+  security_alert_channel: "Canal de alerta",
+  security_settings: "Limiares de segurança",
+  security_pause_invites: "Pausar convites",
+  security_pause_dms: "Pausar DMs",
+  security_resolve: "Resolver ação de segurança",
+  command_override: "Permissão de comando",
+  command_override_delete: "Remover permissão de comando",
+  // Regras do servidor + nível de verificação (1.0.16 — P0-8/P0-9).
+  rules_update: "Editar regras do servidor",
+  rules_accept: "Aceitar regras do servidor",
+  member_verify: "Verificação manual de membro",
+  verification_level: "Nível de verificação",
+};
+
+/** Aba Membros (P0-6): visão de moderação — entrada, conta criada em,
+    convite usado, cargos, nº de mensagens, aceite de regras (preparado
+    para o P0-8) e Sinais (castigo, denúncia, conta nova). Busca,
+    ordenação e filtros; ações por linha; ban em massa com confirmação
+    (digitar o nome do grupo — o FinFo não tem 2FA); prune. */
+// ---------------------------------------------------------------------------
+// Config. do servidor — Pacote 7 (1.0.16): Tag do servidor, Engajamento,
+// Vantagens de Impulso, Emoji, Figurinhas, Efeitos sonoros, Acesso,
+// Integrações, Habilitar comunidade e Modelo do servidor. A ordem segue
+// a seção 11 da inspeção ao vivo do Discord.
+// ---------------------------------------------------------------------------
+
+// Tag do servidor (Pacote 7): nome de até 4 caracteres + insígnia +
+// cor, GRÁTIS no FinFo (no Discord precisa de boost; aqui não há
+// boosts). Renderiza ao lado do nome dos membros na lista.
+function ServerTagTab({
+  group,
+  canEdit,
+  saving,
+  onSave,
+}: {
+  group: Group;
+  canEdit: boolean;
+  saving: boolean;
+  onSave: (args: { name?: string | null; badge?: string | null; color?: string | null }) => void;
+}) {
+  const [name, setName] = useState(group.tag?.name ?? "");
+  const [badge, setBadge] = useState(group.tag?.badge ?? "");
+  const [color, setColor] = useState(group.tag?.color ?? "#99aab5");
+  const [error, setError] = useState("");
+  const COLORS = ["#99aab5", "#f04747", "#faa81a", "#f7c948", "#43b581", "#3ba55d", "#5865f2", "#9b59b6", "#e91e63", "#ed4245", "#ffffff", "#1abc9c"];
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Tag do servidor</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        A tag aparece ao lado do nome de todos os membros do grupo. No Discord ela precisa de impulso do servidor — no FinFo é <strong className="text-[var(--text)]">grátis</strong>, porque o FinFo não tem boosts.
+      </p>
+      {group.tag && (
+        <div className="flex items-center gap-2 px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+          <span className="text-xs text-[var(--dim)]">Prévia:</span>
+          <span className="text-xs font-bold px-2 py-0.5 rounded-full border" style={{ color: group.tag.color, borderColor: group.tag.color }}>
+            {group.tag.badge} {group.tag.name}
+          </span>
+        </div>
+      )}
+      <div className="space-y-2">
+        <div>
+          <label htmlFor="server-tag-name" className="block text-xs font-semibold mb-1">Escolha um nome (máx. 4 caracteres)</label>
+          <input
+            id="server-tag-name"
+            value={name}
+            onChange={(e) => setName(e.target.value.slice(0, 4))}
+            disabled={!canEdit}
+            placeholder="Ex.: N£GO"
+            aria-label="Nome da tag do servidor"
+            className={inputCls}
+          />
+          <p className="text-[11px] text-[var(--dim)] mt-1">{name.length}/4 caracteres — deixe em branco para remover a tag.</p>
+        </div>
+        <div>
+          <label htmlFor="server-tag-badge" className="block text-xs font-semibold mb-1">Escolha uma insígnia (emoji)</label>
+          <input
+            id="server-tag-badge"
+            value={badge}
+            onChange={(e) => setBadge(e.target.value.slice(0, 8))}
+            disabled={!canEdit}
+            placeholder="Ex.: 👑"
+            aria-label="Insígnia da tag do servidor"
+            className={inputCls}
+          />
+        </div>
+        <div>
+          <span className="block text-xs font-semibold mb-1">Escolha a cor</span>
+          <div className="flex flex-wrap gap-1.5 items-center">
+            {COLORS.map((c) => (
+              <button
+                key={c}
+                type="button"
+                onClick={() => setColor(c)}
+                disabled={!canEdit}
+                aria-label={`Cor ${c}`}
+                aria-pressed={color === c}
+                className={`w-7 h-7 rounded-full border-2 ${color === c ? "border-white" : "border-transparent"}`}
+                style={{ backgroundColor: c }}
+              />
+            ))}
+            <input
+              type="color"
+              value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : "#99aab5"}
+              onChange={(e) => setColor(e.target.value)}
+              disabled={!canEdit}
+              aria-label="Cor personalizada da tag"
+              className="w-8 h-8 rounded-full bg-transparent cursor-pointer disabled:opacity-40"
+            />
+          </div>
+        </div>
+      </div>
+      {error && <p className="text-xs text-rose-300">{error}</p>}
+      {canEdit && (
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const n = name.trim();
+              if (n.length > 4) { setError("O nome da tag tem no máximo 4 caracteres."); return; }
+              setError("");
+              onSave(n ? { name: n, badge: badge.trim() || null, color } : { name: null });
+            }}
+            disabled={saving}
+            className={btnPrimary}
+          >
+            {saving ? "Salvando…" : "Salvar tag"}
+          </button>
+          {group.tag && (
+            <button
+              type="button"
+              onClick={() => { setName(""); setBadge(""); onSave({ name: null }); }}
+              disabled={saving}
+              className={btnGhost}
+            >
+              Remover tag
+            </button>
+          )}
+        </div>
+      )}
+      {!canEdit && <p className="text-xs text-[var(--dim)]">Só o admin ou quem tem Gerenciar Servidor edita a tag.</p>}
+    </section>
+  );
+}
+
+// Engajamento (Pacote 7): notificação padrão do grupo e canal de
+// ausentes — os dois controles com lastro existente. O resto é honesto
+// "em breve" com o motivo (não inventado).
+function EngagementTab({
+  group,
+  canEdit,
+  saving,
+  onSave,
+  welcomeSaving,
+  onSaveWelcome,
+}: {
+  group: Group;
+  canEdit: boolean;
+  saving: boolean;
+  onSave: (args: { defaultNotifications?: "all" | "mentions" | "none"; afkChannelId?: string | null; afkTimeoutMinutes?: 1 | 5 | 15 | 30 | 60 }) => void;
+  welcomeSaving: boolean;
+  onSaveWelcome: (args: { welcomeChannelId: string | null; systemChannelId: string | null; welcomeMessage: string | null }) => void;
+}) {
+  const [level, setLevel] = useState<"all" | "mentions" | "none">(group.defaultNotifications ?? "all");
+  const [afkChannel, setAfkChannel] = useState(group.afkChannelId ?? "");
+  const [afkTimeout, setAfkTimeout] = useState(group.afkTimeoutMinutes ?? 15);
+  const voiceRooms = (group.rooms ?? []).filter((r) => r.type === "voice" || r.type === "stage");
+  // Boas-vindas + mensagens de sistema (1.0.16 — Pacote 9, P1-15).
+  const textRooms = (group.rooms ?? []).filter((r) => r.type === "text" || r.type === "announcement");
+  const [welcomeChannel, setWelcomeChannel] = useState(group.welcomeChannelId ?? "");
+  const [systemChannel, setSystemChannel] = useState(group.systemChannelId ?? "");
+  const [welcomeMessage, setWelcomeMessage] = useState(group.welcomeMessage ?? "");
+  return (
+    <section className="space-y-5">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Engajamento</p>
+      <div className="space-y-2">
+        <label htmlFor="engagement-default-notif" className="block text-xs font-semibold">Notificação padrão do grupo</label>
+        <select
+          id="engagement-default-notif"
+          value={level}
+          onChange={(e) => setLevel(e.target.value as "all" | "mentions" | "none")}
+          disabled={!canEdit}
+          className={inputCls}
+        >
+          <option value="all">Todas as mensagens</option>
+          <option value="mentions">Somente menções</option>
+          <option value="none">Nada</option>
+        </select>
+        <p className="text-[11px] text-[var(--dim)]">Vale para quem entrar no grupo depois de configurada. Quem já tem uma configuração própria não muda — cada membro pode trocar a sua em Config. de notificação.</p>
+      </div>
+      <div className="space-y-2">
+        <label htmlFor="engagement-afk-channel" className="block text-xs font-semibold">Canal de ausentes</label>
+        <select
+          id="engagement-afk-channel"
+          value={afkChannel}
+          onChange={(e) => setAfkChannel(e.target.value)}
+          disabled={!canEdit}
+          className={inputCls}
+        >
+          <option value="">Sem canal de ausentes</option>
+          {voiceRooms.map((r) => (
+            <option key={r.id} value={r.id}>🔊 {r.name}</option>
+          ))}
+        </select>
+        <label htmlFor="engagement-afk-timeout" className="block text-xs font-semibold">Limite de ausência</label>
+        <select
+          id="engagement-afk-timeout"
+          value={afkTimeout}
+          onChange={(e) => setAfkTimeout(Number(e.target.value))}
+          disabled={!canEdit}
+          className={inputCls}
+        >
+          {[1, 5, 15, 30, 60].map((m) => (
+            <option key={m} value={m}>{m === 1 ? "1 minuto" : `${m} minutos`}</option>
+          ))}
+        </select>
+        <p className="text-[11px] text-[var(--dim)]">O canal e o tempo ficam guardados e aparecem aqui. A movimentação automática de quem fica ausente para este canal ainda não existe — não há job de voz no servidor — e por isso não está ligada.</p>
+      </div>
+      {canEdit && (
+        <button
+          type="button"
+          onClick={() => onSave({ defaultNotifications: level, afkChannelId: afkChannel || null, afkTimeoutMinutes: afkTimeout as 1 | 5 | 15 | 30 | 60 })}
+          disabled={saving}
+          className={btnPrimary}
+        >
+          {saving ? "Salvando…" : "Salvar engajamento"}
+        </button>
+      )}
+      {/* Boas-vindas + mensagens de sistema (1.0.16 — Pacote 9, P1-15):
+          a mensagem de boas-vindas (editável, {user} pelo nome de quem
+          entrou) vai para o canal de boas-vindas; "X entrou no grupo." /
+          "X saiu do grupo." vão para o canal de sistema. */}
+      <div className="border-t border-[var(--border)] pt-3 space-y-2">
+        <p className="text-xs font-semibold">👋 Boas-vindas e mensagens do sistema</p>
+        <label htmlFor="engagement-welcome-channel" className="block text-xs font-semibold">Canal de boas-vindas</label>
+        <select
+          id="engagement-welcome-channel"
+          value={welcomeChannel}
+          onChange={(e) => setWelcomeChannel(e.target.value)}
+          disabled={!canEdit}
+          className={inputCls}
+        >
+          <option value="">— Nenhum —</option>
+          {textRooms.map((r) => (
+            <option key={r.id} value={r.id}>#{r.name}</option>
+          ))}
+        </select>
+        <label htmlFor="engagement-system-channel" className="block text-xs font-semibold">Canal do sistema</label>
+        <select
+          id="engagement-system-channel"
+          value={systemChannel}
+          onChange={(e) => setSystemChannel(e.target.value)}
+          disabled={!canEdit}
+          className={inputCls}
+        >
+          <option value="">— Nenhum —</option>
+          {textRooms.map((r) => (
+            <option key={r.id} value={r.id}>#{r.name}</option>
+          ))}
+        </select>
+        <label htmlFor="engagement-welcome-message" className="block text-xs font-semibold">Mensagem de boas-vindas</label>
+        <textarea
+          id="engagement-welcome-message"
+          value={welcomeMessage}
+          onChange={(e) => setWelcomeMessage(e.target.value)}
+          rows={2}
+          maxLength={500}
+          placeholder="Bem-vindo(a) ao grupo, {user}!"
+          disabled={!canEdit}
+          className={inputCls}
+        />
+        <p className="text-[11px] text-[var(--dim)]">Use {"{user}"} para o nome de quem entrou. Vazia usa o padrão.</p>
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() =>
+              onSaveWelcome({
+                welcomeChannelId: welcomeChannel || null,
+                systemChannelId: systemChannel || null,
+                welcomeMessage: welcomeMessage.trim() || null,
+              })
+            }
+            disabled={welcomeSaving}
+            className={btnPrimary}
+          >
+            {welcomeSaving ? "Salvando…" : "Salvar boas-vindas"}
+          </button>
+        )}
+      </div>
+      <div className="border-t border-[var(--border)] pt-3 space-y-2">
+        <p className="text-xs font-semibold">Em breve</p>
+        <p className="text-xs text-[var(--dim)] leading-relaxed">Feed de atividades e widget do servidor ainda não existem no FinFo.</p>
+      </div>
+    </section>
+  );
+}
+
+// Vantagens de Impulso (Pacote 7): seção INFORMATIVA — o FinFo não tem
+// boosts (decisão do Allef). Mostra os equivalentes que já existem.
+function BoostPerksTab() {
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Vantagens de Impulso</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        O FinFo <strong className="text-[var(--text)]">não tem impulsos de servidor</strong> — é uma decisão de produto do Allef. Nada aqui é pago com boost: os equivalentes já vêm liberados para todo mundo.
+      </p>
+      <div className="space-y-1.5">
+        {[
+          ["💎 VIP para todos", "Todos os membros já nascem VIP — nomes âmbar e selo, sem pagar nada."],
+          ["🎞️ Banners animados grátis", "Os 85 banners animados (17 franquias × 5) são grátis para todos, sem Coins."],
+          ["🏷️ Tag do servidor grátis", "Nome + insígnia + cor ao lado do nome dos membros, sem precisar de impulso."],
+          ["😀 Emojis personalizados grátis", "Emojis do próprio grupo são grátis para os membros (aba Emoji)."],
+          ["✨ Nameplates grátis", "O banner equipado vira o nameplate do nome, parado por padrão e animando no hover."],
+        ].map(([title, desc]) => (
+          <div key={title} className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+            <p className="text-sm font-semibold">{title}</p>
+            <p className="text-[11px] text-[var(--dim)] mt-0.5">{desc}</p>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// Emoji (Pacote 7, P1-13): gestão — upload, nome, listar, excluir; sem
+// paywall. O USO no chat (:nome:) é 1.1.0.
+function EmojiTab({
+  group,
+  token,
+  notify,
+  canManage,
+}: {
+  group: Group;
+  token: string;
+  notify: (msg: string) => void;
+  canManage: boolean;
+}) {
+  const emojisQuery = useQuery({
+    queryKey: ["custom-emojis", group.id],
+    queryFn: () => api.listCustomEmojis({ groupId: group.id, token }),
+  });
+  const [name, setName] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [imageUrl, setImageUrl] = useState("");
+  const [error, setError] = useState("");
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const createMut = useMutation({
+    mutationFn: async () => api.createCustomEmoji({ groupId: group.id, name, imageUrl, token }),
+    onSuccess: () => {
+      setError("");
+      setName("");
+      setFileName("");
+      setImageUrl("");
+      void emojisQuery.refetch();
+      notify("😀 Emoji enviado.");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Não foi possível enviar o emoji."),
+  });
+  const deleteMut = useMutation({
+    mutationFn: async (emojiId: string) => api.deleteCustomEmoji({ groupId: group.id, emojiId, token }),
+    onSuccess: () => {
+      void emojisQuery.refetch();
+      notify("Emoji excluído.");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Não foi possível excluir o emoji."),
+  });
+  const emojis = emojisQuery.data?.emojis ?? [];
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Emoji</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Emojis personalizados do grupo — grátis, sem paywall. O uso no chat (<span className="mono">:nome:</span>) chega na 1.1.0; aqui é só a gestão.
+      </p>
+      {canManage && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setError("");
+            if (!imageUrl) { setError("Escolha uma imagem para o emoji."); return; }
+            if (!/^[a-z0-9_]{2,32}$/.test(name.trim().toLowerCase())) { setError("O nome precisa ter 2–32 caracteres (letras minúsculas, números e _)."); return; }
+            createMut.mutate();
+          }}
+          className="space-y-2 rounded-xl border border-[var(--border)] bg-black/30 p-3"
+        >
+          <p className="text-xs font-semibold">Enviar emoji</p>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            className="hidden"
+            aria-label="Imagem do emoji"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (!f) return;
+              if (f.size > 256 * 1024) { setError("A imagem do emoji precisa ter no máximo 256 KB."); return; }
+              const reader = new FileReader();
+              reader.onload = () => {
+                setImageUrl(String(reader.result ?? ""));
+                setFileName(f.name);
+                setError("");
+              };
+              reader.onerror = () => setError("Não consegui ler essa imagem.");
+              reader.readAsDataURL(f);
+            }}
+          />
+          <div className="flex items-center gap-2 flex-wrap">
+            <button type="button" onClick={() => fileRef.current?.click()} className={btnGhost}>
+              🖼️ Escolher imagem (máx. 256 KB)
+            </button>
+            {imageUrl && <img src={imageUrl} alt={`Prévia do emoji ${fileName}`} className="w-8 h-8 rounded object-contain bg-white/5 border border-[var(--border)]" />}
+            <span className="text-xs text-[var(--dim)] truncate">{fileName}</span>
+          </div>
+          <div className="flex gap-2 flex-wrap">
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 32))}
+              placeholder="nome_do_emoji"
+              aria-label="Nome do emoji"
+              className={`${inputCls} flex-1 min-w-[160px]`}
+            />
+            <button type="submit" disabled={createMut.isPending || !imageUrl || !name.trim()} className={btnPrimary}>
+              {createMut.isPending ? "Enviando…" : "Enviar emoji"}
+            </button>
+          </div>
+          {error && <p className="text-xs text-rose-300">{error}</p>}
+          <p className="text-[11px] text-[var(--dim)]">Limite: 50 emojis por grupo (o mesmo do nível grátis do Discord). PNG, JPEG, GIF ou WebP.</p>
+        </form>
+      )}
+      {!canManage && <p className="text-xs text-[var(--dim)]">Só o admin ou quem tem Criar/gerenciar expressões envia ou exclui emojis.</p>}
+      {emojisQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando emojis…</p>
+      ) : emojis.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Este grupo ainda não tem emojis personalizados.</p>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          {emojis.map((emo) => (
+            <div key={emo.id} className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-black/30 border border-[var(--border)]">
+              <img src={emo.imageUrl} alt={`:${emo.name}:`} className="w-8 h-8 rounded object-contain bg-white/5 shrink-0" />
+              <span className="text-xs font-semibold truncate flex-1">:{emo.name}:</span>
+              {canManage && (
+                <button
+                  type="button"
+                  onClick={() => deleteMut.mutate(emo.id)}
+                  disabled={deleteMut.isPending}
+                  aria-label={`Excluir emoji :${emo.name}:`}
+                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-rose-500/15 text-rose-300 text-xs disabled:opacity-50"
+                >
+                  🗑️
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// Figurinhas (Pacote 7): estado vazio honesto — chegam na 1.1.0.
+function StickersTab() {
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Figurinhas</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Este grupo ainda não tem figurinhas. As figurinhas personalizadas chegam na 1.1.0, junto com os emojis personalizados e os GIFs.
+      </p>
+    </section>
+  );
+}
+
+// Painel de efeitos sonoros (Pacote 7): estado vazio honesto — o
+// soundboard é 1.1.0.
+function SoundboardTab() {
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Painel de efeitos sonoros</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        O soundboard (efeitos sonoros no canal de voz) chega na 1.1.0. Por enquanto, os sons de entrada e saída da voz ficam em Configurações → Voz e Vídeo.
+      </p>
+    </section>
+  );
+}
+
+// Acesso (1.0.16 — Pacote 9, P1-11): modo de entrada clicável +
+// perguntas de solicitação + tela de aprovação. Grupos são privados
+// por decisão de produto, então "Descobrível" segue só informativa.
+function AccessTab({
+  group,
+  token,
+  notify,
+  onOpenSecurity,
+  onOpenOnboarding,
+  canManageJoin,
+  canReview,
+}: {
+  group: Group;
+  token: string;
+  notify: (msg: string) => void;
+  onOpenSecurity: () => void;
+  onOpenOnboarding: () => void;
+  canManageJoin: boolean;
+  canReview: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const current = group.joinMode ?? "invite_only";
+  const setModeMut = useMutation({
+    mutationFn: (mode: "invite_only" | "request") => api.setJoinMode({ groupId: group.id, mode, token }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      notify("Modo de entrada salvo.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar o modo de entrada."),
+  });
+  return (
+    <section className="space-y-4">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Acesso</p>
+      <div className="space-y-1.5">
+        <p className="text-xs font-semibold">Como se entra neste grupo</p>
+        {([
+          ["invite_only", "Apenas por convite", "Quem tem o link de convite entra direto.", "invite_only"],
+          ["request", "Mediante solicitação", "Quem pede para entrar responde perguntas e aguarda aprovação de um administrador ou de quem tem Expulsar. Links criados por quem tem Expulsar, admin ou o dono continuam entrando direto.", "request"],
+          ["discover", "Descobrível", "Grupos públicos listados para qualquer um descobrir. Não se aplica ao FinFo: os grupos são privados por decisão de produto.", null],
+        ] as const).map(([id, label, desc, mode]) => {
+          const isCurrent = current === id;
+          const clickable = mode !== null && canManageJoin;
+          return (
+            <button
+              key={id}
+              type="button"
+              disabled={!clickable}
+              onClick={() => mode && setModeMut.mutate(mode)}
+              className={`w-full text-left px-3 py-2.5 rounded-xl border ${isCurrent ? "bg-[var(--accent)]/10 border-[var(--accent)]/40" : "bg-black/30 border-[var(--border)]"} ${clickable ? "hover:border-[var(--accent)]/60 cursor-pointer" : "opacity-70 cursor-default"}`}
+            >
+              <p className="text-sm font-semibold">
+                {label}
+                {isCurrent ? " ✓ atual" : ""}
+              </p>
+              <p className="text-[11px] text-[var(--dim)] mt-0.5">{desc}</p>
+            </button>
+          );
+        })}
+        <p className="text-[11px] text-[var(--dim)]">
+          {canManageJoin ? "Clique num modo para trocar." : "Só quem tem Gerenciar Servidor troca o modo de entrada."}
+          {" "}As perguntas do onboarding (aba “Canais e Cargos”) continuam valendo na entrada — responda-as depois de aceitar o convite.
+        </p>
+      </div>
+      {current === "request" && canManageJoin && (
+        <JoinQuestionsEditor group={group} token={token} notify={notify} />
+      )}
+      {current === "request" && canReview && (
+        <JoinRequestsSection group={group} token={token} notify={notify} />
+      )}
+      <div className="space-y-1.5">
+        <p className="text-xs font-semibold">Regras do servidor</p>
+        <p className="text-xs text-[var(--dim)]">
+          {group.rules.length === 0
+            ? "Este grupo ainda não tem regras — quem entra pode falar sem aceitar nada."
+            : `Este grupo tem ${group.rules.length} ${group.rules.length === 1 ? "regra" : "regras"} — novos membros precisam aceitar antes de falar.`}
+        </p>
+        <button type="button" onClick={onOpenSecurity} className={btnGhost}>
+          🚨 Abrir Configurações de Segurança
+        </button>
+        <button type="button" onClick={onOpenOnboarding} className={btnGhost}>
+          🎯 Abrir Onboarding (Canais e Cargos)
+        </button>
+      </div>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Servidor com restrição de idade: o FinFo já exige 18+ no cadastro (LGPD), então não há uma trava extra por grupo.
+      </p>
+    </section>
+  );
+}
+
+// Perguntas de solicitação de entrada (1.0.16 — Pacote 9, P1-11).
+function JoinQuestionsEditor({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const questionsQuery = useQuery({
+    queryKey: ["join-questions", group.id],
+    queryFn: () => api.listJoinQuestions({ groupId: group.id, token }),
+  });
+  const [draft, setDraft] = useState<string[] | null>(null);
+  const shown = draft ?? questionsQuery.data?.questions.map((q) => q.question) ?? [];
+  const saveMut = useMutation({
+    mutationFn: (qs: string[]) => api.setJoinQuestions({ groupId: group.id, questions: qs, token }),
+    onSuccess: () => {
+      setDraft(null);
+      void queryClient.invalidateQueries({ queryKey: ["join-questions", group.id] });
+      notify("Perguntas de entrada salvas.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar as perguntas."),
+  });
+  const clean = shown.map((s) => s.trim()).filter(Boolean);
+  return (
+    <div className="space-y-1.5">
+      <p className="text-xs font-semibold">Perguntas para quem pede para entrar</p>
+      <p className="text-[11px] text-[var(--dim)]">Até 10 perguntas, de 1 a 200 caracteres. Quem pede responde todas; sem perguntas, o pedido vai direto para aprovação.</p>
+      {shown.map((q, i) => (
+        <div key={i} className="flex gap-2">
+          <input
+            value={q}
+            onChange={(e) => {
+              const next = [...shown];
+              next[i] = e.target.value;
+              setDraft(next);
+            }}
+            maxLength={200}
+            placeholder={`Pergunta ${i + 1}`}
+            className={inputCls}
+          />
+          <button
+            type="button"
+            onClick={() => setDraft(shown.filter((_, j) => j !== i))}
+            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-rose-500/15 text-rose-300 text-xs shrink-0"
+          >
+            🗑️
+          </button>
+        </div>
+      ))}
+      {shown.length < 10 && (
+        <button type="button" onClick={() => setDraft([...shown, ""])} className={btnGhost}>
+          + Adicionar pergunta
+        </button>
+      )}
+      <button type="button" onClick={() => saveMut.mutate(clean)} disabled={saveMut.isPending} className={btnPrimary}>
+        {saveMut.isPending ? "Salvando…" : "Salvar perguntas"}
+      </button>
+    </div>
+  );
+}
+
+// Tela de aprovação de solicitações (1.0.16 — Pacote 9, P1-11).
+function JoinRequestsSection({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const requestsQuery = useQuery({
+    queryKey: ["join-requests", group.id],
+    queryFn: () => api.listJoinRequests({ groupId: group.id, token }),
+    refetchInterval: 10000,
+  });
+  const reviewMut = useMutation({
+    mutationFn: (args: { requestId: string; approve: boolean }) => api.reviewJoinRequest({ groupId: group.id, ...args, token }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["join-requests", group.id] });
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      notify(res.status === "approved" ? "Solicitação aprovada — o membro entrou no grupo." : "Solicitação recusada.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao revisar a solicitação."),
+  });
+  const requests = requestsQuery.data?.requests ?? [];
+  const pending = requests.filter((r) => r.status === "pending");
+  const decided = requests.filter((r) => r.status !== "pending");
+  return (
+    <div className="space-y-1.5">
+      <p className="text-xs font-semibold">Solicitações de entrada {pending.length > 0 ? `(${pending.length} pendente${pending.length === 1 ? "" : "s"})` : ""}</p>
+      {requestsQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando solicitações…</p>}
+      {requests.length === 0 && !requestsQuery.isPending && (
+        <p className="text-xs text-[var(--dim)]">Ninguém pediu para entrar ainda.</p>
+      )}
+      {pending.map((r) => (
+        <div key={r.id} className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-1.5">
+          <p className="text-sm font-semibold">{r.userName}</p>
+          {r.answers.length === 0 && <p className="text-[11px] text-[var(--dim)]">Sem respostas (o grupo não tinha perguntas quando pediu).</p>}
+          {r.answers.map((a, i) => (
+            <p key={i} className="text-xs text-[var(--dim)] leading-relaxed">
+              <span className="text-[var(--text)] font-semibold">Resposta {i + 1}:</span> {a || "—"}
+            </p>
+          ))}
+          <p className="text-[11px] text-[var(--dim)]">Pedido em {new Date(r.createdAt).toLocaleString("pt-BR")}</p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => reviewMut.mutate({ requestId: r.id, approve: true })}
+              disabled={reviewMut.isPending}
+              className={btnPrimary}
+            >
+              ✓ Aprovar
+            </button>
+            <button
+              type="button"
+              onClick={() => reviewMut.mutate({ requestId: r.id, approve: false })}
+              disabled={reviewMut.isPending}
+              className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-xs font-semibold"
+            >
+              ✕ Recusar
+            </button>
+          </div>
+        </div>
+      ))}
+      {decided.length > 0 && (
+        <details className="text-xs text-[var(--dim)]">
+          <summary className="cursor-pointer font-semibold text-[var(--text)]">Decididas ({decided.length})</summary>
+          {decided.map((r) => (
+            <p key={r.id} className="mt-1">
+              {r.userName} — {r.status === "approved" ? "aprovada" : "recusada"}
+              {r.reviewedByName ? ` por ${r.reviewedByName}` : ""}.
+            </p>
+          ))}
+        </details>
+      )}
+    </div>
+  );
+}
+
+// Formulário de solicitação de entrada (1.0.16 — Pacote 9, P1-11):
+// perguntas do grupo + enviar. Usado na tela do convite (logado e
+// sem login, depois de entrar) e no modal de convite.
+function JoinRequestForm({
+  groupName,
+  questions,
+  onSubmit,
+  submitting,
+  submitted,
+}: {
+  groupName: string;
+  questions: string[];
+  onSubmit: (answers: string[]) => void;
+  submitting: boolean;
+  submitted: boolean;
+}) {
+  const [answers, setAnswers] = useState<string[]>(() => questions.map(() => ""));
+  if (submitted) {
+    return (
+      <div className="space-y-2 text-center py-4">
+        <p className="text-2xl">📬</p>
+        <p className="text-sm font-semibold">Solicitação enviada!</p>
+        <p className="text-xs text-[var(--dim)] leading-relaxed">
+          Seu pedido para entrar em “{groupName}” foi enviado. Um administrador ou alguém com Expulsar vai revisar — você recebe uma notificação quando for aprovado(a) ou recusado(a).
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        “{groupName}” exige solicitação de entrada. Responda as perguntas abaixo — um administrador revisa seu pedido.
+      </p>
+      {questions.length === 0 && (
+        <p className="text-xs text-[var(--dim)]">Este grupo não tem perguntas — seu pedido vai direto para aprovação.</p>
+      )}
+      {questions.map((q, i) => (
+        <label key={i} className="block space-y-1">
+          <span className="block text-xs font-semibold">{q}</span>
+          <textarea
+            value={answers[i] ?? ""}
+            onChange={(e) => {
+              const next = [...answers];
+              next[i] = e.target.value;
+              setAnswers(next);
+            }}
+            rows={2}
+            maxLength={500}
+            placeholder="Sua resposta…"
+            className={inputCls}
+          />
+        </label>
+      ))}
+      <button
+        type="button"
+        onClick={() => onSubmit(answers.map((a) => a.trim()))}
+        disabled={submitting}
+        className={btnPrimary}
+      >
+        {submitting ? "Enviando…" : "Enviar solicitação"}
+      </button>
+    </div>
+  );
+}
+
+// Integrações (1.0.16 — Pacote 9, P1-2): webhooks de verdade (criar,
+// copiar URL, editar, excluir) + bots/apps do grupo.
+function IntegrationsTab({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const commandsQuery = useQuery({
+    queryKey: ["group-commands", group.id],
+    queryFn: () => api.listGroupCommands({ groupId: group.id, token }),
+  });
+  const webhooksQuery = useQuery({
+    queryKey: ["webhooks", group.id],
+    queryFn: () => api.listWebhooks({ groupId: group.id, token }),
+  });
+  const appNames = new Set((commandsQuery.data?.commands ?? []).map((c) => c.appId));
+  const textRooms = (group.rooms ?? []).filter((r) => r.type === "text" || r.type === "announcement");
+  const [name, setName] = useState("");
+  const [channelId, setChannelId] = useState("");
+  const [editing, setEditing] = useState<{ id: string; name: string; channelId: string } | null>(null);
+  const invalidate = () => void queryClient.invalidateQueries({ queryKey: ["webhooks", group.id] });
+  const createMut = useMutation({
+    mutationFn: () => api.createWebhook({ groupId: group.id, channelId, name: name.trim() || "Webhook", token }),
+    onSuccess: () => {
+      invalidate();
+      setName("");
+      setChannelId("");
+      notify("Webhook criado — copie a URL dele na lista.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao criar o webhook."),
+  });
+  const updateMut = useMutation({
+    mutationFn: () => api.updateWebhook({ groupId: group.id, webhookId: editing!.id, name: editing!.name.trim() || undefined, channelId: editing!.channelId || undefined, token }),
+    onSuccess: () => {
+      invalidate();
+      setEditing(null);
+      notify("Webhook atualizado.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao atualizar o webhook."),
+  });
+  const deleteMut = useMutation({
+    mutationFn: (webhookId: string) => api.deleteWebhook({ groupId: group.id, webhookId, token }),
+    onSuccess: invalidate,
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao excluir o webhook."),
+  });
+  const webhooks = webhooksQuery.data?.webhooks ?? [];
+  const copyUrl = (w: { id: string; token: string }) => {
+    const url = `${window.location.origin}/webhooks/${w.id}/${w.token}`;
+    void navigator.clipboard?.writeText(url).then(
+      () => notify("URL do webhook copiada."),
+      () => notify(`URL do webhook: ${url}`),
+    );
+  };
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Integrações</p>
+      <div className="space-y-2">
+        <p className="text-xs font-semibold">Webhooks — {webhooks.length} {webhooks.length === 1 ? "webhook" : "webhooks"} (máx. 50 por grupo)</p>
+        <p className="text-[11px] text-[var(--dim)] leading-relaxed">
+          Um webhook recebe mensagens de fora (bots, alertas, automações) no formato do Discord — POST na URL dele com
+          {" { content, embeds, username, avatar_url } "}. A mensagem chega no canal com o peão 🔗 e o nome do webhook.
+        </p>
+        {webhooksQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando webhooks…</p>}
+        {webhooks.map((w) => (
+          <div key={w.id} className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-1.5">
+            {editing?.id === w.id ? (
+              <>
+                <input
+                  value={editing.name}
+                  onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                  maxLength={100}
+                  className={inputCls}
+                />
+                <select value={editing.channelId} onChange={(e) => setEditing({ ...editing, channelId: e.target.value })} className={inputCls}>
+                  {textRooms.map((r) => (
+                    <option key={r.id} value={r.id}>#{r.name}</option>
+                  ))}
+                </select>
+                <div className="flex gap-2">
+                  <button type="button" onClick={() => updateMut.mutate()} disabled={updateMut.isPending} className={btnPrimary}>
+                    {updateMut.isPending ? "Salvando…" : "Salvar"}
+                  </button>
+                  <button type="button" onClick={() => setEditing(null)} className={btnGhost}>Cancelar</button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-semibold">🔗 {w.name}</p>
+                <p className="text-[11px] text-[var(--dim)]">#{w.channelName} · criado por {w.createdByName ?? "alguém"} · {new Date(w.createdAt).toLocaleDateString("pt-BR")}</p>
+                <div className="flex gap-2 flex-wrap">
+                  <button type="button" onClick={() => copyUrl(w)} className={btnGhost}>📋 Copiar URL</button>
+                  <button type="button" onClick={() => setEditing({ id: w.id, name: w.name, channelId: w.channelId })} className={btnGhost}>✏️ Editar</button>
+                  <button
+                    type="button"
+                    onClick={() => deleteMut.mutate(w.id)}
+                    disabled={deleteMut.isPending}
+                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-rose-500/15 text-rose-300 text-xs"
+                  >
+                    🗑️ Excluir
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ))}
+        <div className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+          <p className="text-xs font-semibold">Criar webhook</p>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            maxLength={100}
+            placeholder="Nome do webhook (ex.: Alertas)"
+            className={inputCls}
+          />
+          <select value={channelId} onChange={(e) => setChannelId(e.target.value)} className={inputCls}>
+            <option value="">Escolha o canal…</option>
+            {textRooms.map((r) => (
+              <option key={r.id} value={r.id}>#{r.name}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => createMut.mutate()}
+            disabled={createMut.isPending || !channelId}
+            className={btnPrimary}
+          >
+            {createMut.isPending ? "Criando…" : "Criar webhook"}
+          </button>
+        </div>
+      </div>
+      <div className="grid grid-cols-1 gap-2">
+        <div className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+          <p className="text-sm font-semibold">Bots e Apps — {appNames.size} {appNames.size === 1 ? "app" : "apps"}</p>
+          <p className="text-[11px] text-[var(--dim)] mt-0.5">Apps instalados neste grupo (com comandos). A gestão de comandos fica na aba Comandos.</p>
+        </div>
+        <div className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+          <p className="text-sm font-semibold">Canais Seguidos — 0 canais</p>
+          <p className="text-[11px] text-[var(--dim)] mt-0.5">Seguir canal de anúncio de outro servidor não se aplica ao FinFo: os grupos são isolados e privados.</p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// Onboarding (1.0.16 — Pacote 9, P1-1): aba "Canais e Cargos" —
+// editor das perguntas (quem pode gerenciar) + "Minhas respostas"
+// (todo membro troca as suas depois).
+function OnboardingTab({
+  group,
+  token,
+  notify,
+  canManage,
+}: {
+  group: Group;
+  token: string;
+  notify: (msg: string) => void;
+  canManage: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const onboardingQuery = useQuery({
+    queryKey: ["onboarding", group.id],
+    queryFn: () => api.listOnboarding({ groupId: group.id, token }),
+  });
+  const questions = onboardingQuery.data?.questions ?? [];
+  const saveMut = useMutation({
+    mutationFn: (draft: OnboardingDraft) =>
+      api.setOnboarding({
+        groupId: group.id,
+        token,
+        defaultChannels: draft.defaultChannels,
+        questions: draft.questions.map((q) => ({
+          id: q.id,
+          question: q.question,
+          askBeforeJoin: q.askBeforeJoin,
+          allowMultiple: q.allowMultiple,
+          required: q.required,
+          answers: q.answers.map((a) => ({
+            id: a.id,
+            label: a.label,
+            emoji: a.emoji || "",
+            channelIds: a.channelIds,
+            roleIds: a.roleIds,
+          })),
+        })),
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["onboarding", group.id] });
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      notify("Onboarding salvo.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar o onboarding."),
+  });
+  return (
+    <section className="space-y-4">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Canais e Cargos</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        As perguntas do onboarding aparecem para quem entra no grupo (depois de aceitar o convite e as regras). Cada resposta
+        atribui canais e/ou cargos. As marcadas “antes de entrar” e obrigatórias precisam ser respondidas na entrada — depois,
+        cada membro troca as suas aqui.
+      </p>
+      {onboardingQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando onboarding…</p>}
+      {canManage && onboardingQuery.data && (
+        <OnboardingEditor
+          group={group}
+          initial={onboardingQuery.data}
+          saving={saveMut.isPending}
+          onSave={(draft) => saveMut.mutate(draft)}
+        />
+      )}
+      {!canManage && questions.length === 0 && !onboardingQuery.isPending && (
+        <p className="text-xs text-[var(--dim)]">Este grupo ainda não tem perguntas de onboarding.</p>
+      )}
+      {questions.length > 0 && (
+        <OnboardingAnswersForm
+          group={group}
+          token={token}
+          notify={notify}
+          questions={questions}
+          submitLabel="Salvar minhas respostas"
+        />
+      )}
+    </section>
+  );
+}
+
+type OnboardingDraftQuestion = {
+  id?: string;
+  question: string;
+  askBeforeJoin: boolean;
+  allowMultiple: boolean;
+  required: boolean;
+  answers: { id?: string; label: string; emoji: string; channelIds: string[]; roleIds: string[] }[];
+};
+type OnboardingDraft = { defaultChannels: string[]; questions: OnboardingDraftQuestion[] };
+
+// Editor de onboarding (quem pode gerenciar): canais padrão +
+// perguntas com respostas (emoji, canais, cargos).
+function OnboardingEditor({
+  group,
+  initial,
+  saving,
+  onSave,
+}: {
+  group: Group;
+  initial: { defaultChannels: string[]; questions: Awaited<ReturnType<typeof api.listOnboarding>>["questions"] };
+  saving: boolean;
+  onSave: (draft: OnboardingDraft) => void;
+}) {
+  const textRooms = (group.rooms ?? []).filter((r) => r.type === "text" || r.type === "announcement" || r.type === "forum");
+  const roles = group.roles ?? [];
+  const [draft, setDraft] = useState<OnboardingDraft>(() => ({
+    defaultChannels: initial.defaultChannels,
+    questions: initial.questions.map((q) => ({
+      id: q.id,
+      question: q.question,
+      askBeforeJoin: q.askBeforeJoin,
+      allowMultiple: q.allowMultiple,
+      required: q.required,
+      answers: q.answers.map((a) => ({ id: a.id, label: a.label, emoji: a.emoji ?? "", channelIds: a.channelIds, roleIds: a.roleIds })),
+    })),
+  }));
+  const setQ = (i: number, patch: Partial<OnboardingDraftQuestion>) =>
+    setDraft((d) => ({ ...d, questions: d.questions.map((q, j) => (j === i ? { ...q, ...patch } : q)) }));
+  const setA = (qi: number, ai: number, patch: Partial<OnboardingDraftQuestion["answers"][number]>) =>
+    setDraft((d) => ({
+      ...d,
+      questions: d.questions.map((q, j) =>
+        j === qi ? { ...q, answers: q.answers.map((a, k) => (k === ai ? { ...a, ...patch } : a)) } : q,
+      ),
+    }));
+  const toggleIn = (list: string[], id: string) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
+  return (
+    <div className="space-y-3">
+      <div className="space-y-1.5">
+        <p className="text-xs font-semibold">Canais padrão</p>
+        <p className="text-[11px] text-[var(--dim)]">Todo mundo que entra já vê estes canais (sem precisar responder nada). O Discord exige no mínimo 7 — o FinFo não impõe o mínimo.</p>
+        <div className="flex flex-wrap gap-1.5">
+          {textRooms.map((r) => {
+            const on = draft.defaultChannels.includes(r.id);
+            return (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => setDraft((d) => ({ ...d, defaultChannels: toggleIn(d.defaultChannels, r.id) }))}
+                className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${on ? "bg-[var(--accent)]/20 border-[var(--accent)]/50" : "bg-black/30 border-[var(--border)] text-[var(--dim)]"}`}
+              >
+                #{r.name}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      {draft.questions.map((q, qi) => (
+        <div key={q.id ?? `new-${qi}`} className="px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
+          <input
+            value={q.question}
+            onChange={(e) => setQ(qi, { question: e.target.value })}
+            maxLength={200}
+            placeholder="Pergunta (ex.: Quais jogos você joga?)"
+            className={inputCls}
+          />
+          <div className="flex flex-wrap gap-3 text-xs">
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={q.askBeforeJoin} onChange={(e) => setQ(qi, { askBeforeJoin: e.target.checked })} />
+              Perguntar antes de entrar
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={q.allowMultiple} onChange={(e) => setQ(qi, { allowMultiple: e.target.checked })} />
+              Várias respostas
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={q.required} onChange={(e) => setQ(qi, { required: e.target.checked })} />
+              Obrigatória
+            </label>
+          </div>
+          {q.answers.map((a, ai) => (
+            <div key={a.id ?? `new-a-${ai}`} className="space-y-1.5 rounded-lg border border-[var(--border)] p-2">
+              <div className="flex gap-2">
+                <input
+                  value={a.emoji}
+                  onChange={(e) => setA(qi, ai, { emoji: e.target.value })}
+                  maxLength={8}
+                  placeholder="😀"
+                  aria-label="Emoji da resposta"
+                  className={`${inputCls} !w-14 shrink-0 text-center`}
+                />
+                <input
+                  value={a.label}
+                  onChange={(e) => setA(qi, ai, { label: e.target.value })}
+                  maxLength={100}
+                  placeholder="Resposta (ex.: Tibia)"
+                  className={inputCls}
+                />
+                <button
+                  type="button"
+                  onClick={() => setQ(qi, { answers: q.answers.filter((_, k) => k !== ai) })}
+                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-rose-500/15 text-rose-300 text-xs shrink-0"
+                >
+                  🗑️
+                </button>
+              </div>
+              <p className="text-[11px] font-semibold">Atribui canais:</p>
+              <div className="flex flex-wrap gap-1.5">
+                {textRooms.map((r) => {
+                  const on = a.channelIds.includes(r.id);
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setA(qi, ai, { channelIds: toggleIn(a.channelIds, r.id) })}
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${on ? "bg-[var(--accent)]/20 border-[var(--accent)]/50" : "bg-black/30 border-[var(--border)] text-[var(--dim)]"}`}
+                    >
+                      #{r.name}
+                    </button>
+                  );
+                })}
+              </div>
+              {roles.length > 0 && (
+                <>
+                  <p className="text-[11px] font-semibold">Atribui cargos:</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {roles.map((role) => {
+                      const on = a.roleIds.includes(role.id);
+                      return (
+                        <button
+                          key={role.id}
+                          type="button"
+                          onClick={() => setA(qi, ai, { roleIds: toggleIn(a.roleIds, role.id) })}
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${on ? "bg-[var(--accent)]/20 border-[var(--accent)]/50" : "bg-black/30 border-[var(--border)] text-[var(--dim)]"}`}
+                        >
+                          {role.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+          {q.answers.length < 6 && (
+            <button
+              type="button"
+              onClick={() => setQ(qi, { answers: [...q.answers, { label: "", emoji: "", channelIds: [], roleIds: [] }] })}
+              className={btnGhost}
+            >
+              + Adicionar resposta
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setDraft((d) => ({ ...d, questions: d.questions.filter((_, j) => j !== qi) }))}
+            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-rose-500/15 text-rose-300 text-xs"
+          >
+            🗑️ Excluir pergunta
+          </button>
+        </div>
+      ))}
+      {draft.questions.length < 10 && (
+        <button
+          type="button"
+          onClick={() =>
+            setDraft((d) => ({
+              ...d,
+              questions: [...d.questions, { question: "", askBeforeJoin: true, allowMultiple: false, required: false, answers: [{ label: "", emoji: "", channelIds: [], roleIds: [] }] }],
+            }))
+          }
+          className={btnGhost}
+        >
+          + Adicionar pergunta
+        </button>
+      )}
+      <button type="button" onClick={() => onSave(draft)} disabled={saving} className={btnPrimary}>
+        {saving ? "Salvando…" : "Salvar onboarding"}
+      </button>
+    </div>
+  );
+}
+
+// Formulário de respostas do onboarding (1.0.16 — Pacote 9, P1-1):
+// usado na aba "Canais e Cargos" e no modal de entrada. `onlyBeforeJoin`
+// filtra só as perguntas de antes de entrar (modal); `required` trava
+// o botão Concluir até responder (o servidor não bloqueia o chat).
+function OnboardingAnswersForm({
+  group,
+  token,
+  notify,
+  questions,
+  submitLabel,
+  onlyBeforeJoin,
+  onDone,
+}: {
+  group: Group;
+  token: string;
+  notify: (msg: string) => void;
+  questions: Awaited<ReturnType<typeof api.listOnboarding>>["questions"];
+  submitLabel: string;
+  onlyBeforeJoin?: boolean;
+  onDone?: () => void;
+}) {
+  const shown = onlyBeforeJoin ? questions.filter((q) => q.askBeforeJoin) : questions;
+  const [picked, setPicked] = useState<Record<string, string[]>>(() =>
+    Object.fromEntries(questions.map((q) => [q.id, q.myAnswerIds ?? []])),
+  );
+  const queryClient = useQueryClient();
+  const submitMut = useMutation({
+    mutationFn: () =>
+      api.submitOnboarding({
+        groupId: group.id,
+        token,
+        answers: shown.map((q) => ({ questionId: q.id, answerIds: picked[q.id] ?? [] })),
+      }),
+    onSuccess: (res) => {
+      // O estado devolvido já traz os canais/cargos atribuídos —
+      // aplica direto na query de estado (mesma chave do App).
+      queryClient.setQueryData(["state", token], res.state);
+      notify("Respostas salvas — canais e cargos aplicados.");
+      onDone?.();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar as respostas."),
+  });
+  const missingRequired = shown.filter((q) => q.required && (picked[q.id] ?? []).length === 0);
+  return (
+    <div className="space-y-3">
+      {shown.length === 0 && (
+        <p className="text-xs text-[var(--dim)]">Nenhuma pergunta para responder aqui.</p>
+      )}
+      {shown.map((q) => {
+        const sel = picked[q.id] ?? [];
+        return (
+          <div key={q.id} className="space-y-1.5">
+            <p className="text-xs font-semibold">
+              {q.question}
+              {q.required ? " *" : ""}
+              {q.allowMultiple ? " (várias)" : ""}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {q.answers.map((a) => {
+                const on = sel.includes(a.id);
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => {
+                      const next = q.allowMultiple
+                        ? on
+                          ? sel.filter((x) => x !== a.id)
+                          : [...sel, a.id]
+                        : [a.id];
+                      setPicked((p) => ({ ...p, [q.id]: next }));
+                    }}
+                    className={`px-2.5 py-1.5 rounded-full text-xs font-semibold border ${on ? "bg-[var(--accent)]/20 border-[var(--accent)]/50" : "bg-black/30 border-[var(--border)]"}`}
+                  >
+                    {a.emoji ? `${a.emoji} ` : ""}{a.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+      {missingRequired.length > 0 && (
+        <p className="text-[11px] text-amber-300">
+          Falta responder {missingRequired.length === 1 ? "a pergunta obrigatória" : "perguntas obrigatórias"}: {missingRequired.map((q) => q.question).join("; ")}.
+        </p>
+      )}
+      <button
+        type="button"
+        onClick={() => submitMut.mutate()}
+        disabled={submitMut.isPending || missingRequired.length > 0}
+        className={btnPrimary}
+      >
+        {submitMut.isPending ? "Salvando…" : submitLabel}
+      </button>
+    </div>
+  );
+}
+
+// Modal de entrada do onboarding (1.0.16 — Pacote 9, P1-1): abre
+// sozinho ao entrar num grupo com perguntas obrigatórias pendentes.
+// Só as perguntas "antes de entrar" aparecem aqui; o resto fica na
+// aba "Canais e Cargos". Fechar sem responder não bloqueia o chat —
+// a barra no topo do chat lembra de completar depois.
+function OnboardingModal({
+  group,
+  token,
+  notify,
+  onClose,
+}: {
+  group: Group;
+  token: string;
+  notify: (msg: string) => void;
+  onClose: () => void;
+}) {
+  const onboardingQuery = useQuery({
+    queryKey: ["onboarding", group.id],
+    queryFn: () => api.listOnboarding({ groupId: group.id, token }),
+  });
+  const questions = onboardingQuery.data?.questions ?? [];
+  const beforeJoin = questions.filter((q) => q.askBeforeJoin);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-md rounded-2xl bg-[var(--panel)] border border-[var(--border)] p-5 space-y-3 max-h-[85vh] overflow-y-auto"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold">🎯 Bem-vindo(a) a {group.name}!</h2>
+            <p className="text-xs text-[var(--dim)] mt-0.5">Responda para liberar seus canais e cargos.</p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Fechar" className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-sm">
+            ✕
+          </button>
+        </div>
+        {onboardingQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando perguntas…</p>}
+        {!onboardingQuery.isPending && beforeJoin.length === 0 && (
+          <p className="text-xs text-[var(--dim)]">Este grupo não tem perguntas de entrada — você já pode explorar os canais.</p>
+        )}
+        {beforeJoin.length > 0 && (
+          <OnboardingAnswersForm
+            group={group}
+            token={token}
+            notify={notify}
+            questions={questions}
+            submitLabel="Concluir"
+            onlyBeforeJoin
+            onDone={onClose}
+          />
+        )}
+        <button type="button" onClick={onClose} className={btnGhost}>
+          Responder depois
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// Painel do palco (1.0.16 — Pacote 9, P1-3): tópico, ao vivo,
+// oradores em cima, plateia embaixo, "Levantar a mão" e controles
+// do moderador. Fica no topo da coluna de chat da sala de palco.
+// Limites do FinFo sem impulsos: 50 com vídeo/tela, 10.000 só áudio.
+function StagePanel({
+  group,
+  room,
+  token,
+  notify,
+  voice,
+}: {
+  group: Group;
+  room: Group["rooms"][number];
+  token: string;
+  notify: (msg: string) => void;
+  voice: VoiceApi;
+}) {
+  const queryClient = useQueryClient();
+  const stageQuery = useQuery({
+    queryKey: ["stage-state", room.id],
+    queryFn: () => api.getStageState({ roomId: room.id, token }),
+    refetchInterval: 5000,
+  });
+  const st = stageQuery.data;
+  const invalidate = () => void queryClient.invalidateQueries({ queryKey: ["stage-state", room.id] });
+  const [topicDraft, setTopicDraft] = useState<string | null>(null);
+  const topicMut = useMutation({
+    mutationFn: (topic: string) => api.setStageTopic({ roomId: room.id, topic, token }),
+    onSuccess: invalidate,
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar o tópico."),
+  });
+  const liveMut = useMutation({
+    mutationFn: (live: boolean) => api.setStageLive({ roomId: room.id, live, token }),
+    onSuccess: invalidate,
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao mudar o estado ao vivo."),
+  });
+  const requestsMut = useMutation({
+    mutationFn: (enabled: boolean) => api.setStageRequests({ roomId: room.id, enabled, token }),
+    onSuccess: invalidate,
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao mudar os pedidos."),
+  });
+  const handMut = useMutation({
+    mutationFn: (raise: boolean) => (raise ? api.raiseHand({ roomId: room.id, token }) : api.lowerHand({ roomId: room.id, token })),
+    onSuccess: invalidate,
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao levantar/abaixar a mão."),
+  });
+  const inviteMut = useMutation({
+    mutationFn: (userId: string) => api.inviteToSpeak({ roomId: room.id, userId, token }),
+    onSuccess: () => {
+      invalidate();
+      notify("Convidado(a) para falar no palco.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao convidar para falar."),
+  });
+  const moveMut = useMutation({
+    mutationFn: (userId: string) => api.moveToAudience({ roomId: room.id, userId, token }),
+    onSuccess: invalidate,
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao mover para a plateia."),
+  });
+  const inVoice = voice.voiceRoomId === room.id;
+  // Meu userId vem da minha linha de presença (peerId é aleatório por
+  // sessão, não é o id da conta) — é ele que o hand raise carrega.
+  const myUserId = voice.participants.find((p) => p.peerId === voice.peerId)?.userId ?? null;
+  const iRaised = myUserId !== null && (st?.handRaises.some((h) => h.userId === myUserId) ?? false);
+  return (
+    <div className="mx-3 mt-2 rounded-xl border border-[var(--border)] bg-black/30 px-3 py-2.5 space-y-2 shrink-0">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-sm font-bold">🎤 Palco</span>
+        {st?.live && <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[11px] font-bold">● AO VIVO</span>}
+        {!st?.live && <span className="px-1.5 py-0.5 rounded bg-white/5 text-[var(--dim)] text-[11px] font-semibold">Parado</span>}
+        {inVoice && voice.audience && <span className="px-1.5 py-0.5 rounded bg-white/5 text-[var(--dim)] text-[11px]">Você está na plateia — sem microfone</span>}
+        {inVoice && !voice.audience && <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold">Você está falando</span>}
+      </div>
+      {st?.amModerator ? (
+        <div className="flex gap-2 items-center flex-wrap">
+          <input
+            value={topicDraft ?? st?.topic ?? ""}
+            onChange={(e) => setTopicDraft(e.target.value)}
+            onBlur={() => {
+              if (topicDraft !== null && topicDraft !== (st?.topic ?? "")) topicMut.mutate(topicDraft);
+              setTopicDraft(null);
+            }}
+            maxLength={200}
+            placeholder="Tópico do palco…"
+            className={inputCls}
+          />
+          <button type="button" onClick={() => liveMut.mutate(!(st?.live ?? false))} disabled={liveMut.isPending} className={btnPrimary}>
+            {st?.live ? "⏸️ Parar ao vivo" : "▶️ Entrar ao vivo"}
+          </button>
+          <label className="flex items-center gap-1.5 text-xs">
+            <input
+              type="checkbox"
+              checked={st?.requestsEnabled ?? true}
+              onChange={(e) => requestsMut.mutate(e.target.checked)}
+            />
+            Pedidos para falar ligados
+          </label>
+        </div>
+      ) : (
+        <p className="text-xs text-[var(--dim)]">{st?.topic ? st.topic : "Sem tópico definido."}</p>
+      )}
+      {stageQuery.isPending && <p className="text-xs text-[var(--dim)]">Carregando palco…</p>}
+      {st && (
+        <>
+          <div className="space-y-1">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">
+              Oradores ({st.speakers.length})
+            </p>
+            {st.speakers.length === 0 && <p className="text-xs text-[var(--dim)]">Ninguém falando no momento.</p>}
+            {st.speakers.map((s) => (
+              <div key={s.userId} className="flex items-center gap-2 text-xs">
+                <span className="font-semibold">{s.name}</span>
+                {s.isModerator && <span className="text-[var(--dim)]">· moderador</span>}
+                {st.amModerator && !s.isModerator && (
+                  <button
+                    type="button"
+                    onClick={() => moveMut.mutate(s.userId)}
+                    disabled={moveMut.isPending}
+                    className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[11px]"
+                  >
+                    Mover para a plateia
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          {st.handRaises.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">
+                Mãos levantadas ({st.handRaises.length})
+              </p>
+              {st.handRaises.map((h) => (
+                <div key={h.userId} className="flex items-center gap-2 text-xs">
+                  <span>🙋 {h.name}</span>
+                  {st.amModerator && (
+                    <button
+                      type="button"
+                      onClick={() => inviteMut.mutate(h.userId)}
+                      disabled={inviteMut.isPending}
+                      className="px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 text-[11px] font-semibold"
+                    >
+                      Convidar para falar
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <details className="text-xs text-[var(--dim)]">
+            <summary className="cursor-pointer font-semibold text-[var(--text)]">
+              Plateia ({st.audience.length} / {st.limits.audio.toLocaleString("pt-BR")} só áudio · {st.limits.video} com vídeo/tela)
+            </summary>
+            {st.audience.length === 0 && <p className="mt-1">Plateia vazia.</p>}
+            {st.audience.slice(0, 30).map((a) => (
+              <p key={a.userId} className="mt-0.5">{a.name}</p>
+            ))}
+            {st.audience.length > 30 && <p className="mt-0.5">…e mais {st.audience.length - 30}.</p>}
+          </details>
+          {inVoice && !st.amSpeaker && st.requestsEnabled && !iRaised && (
+            <button type="button" onClick={() => handMut.mutate(true)} disabled={handMut.isPending} className={btnPrimary}>
+              🙋 Levantar a mão para falar
+            </button>
+          )}
+          {inVoice && !st.amSpeaker && iRaised && (
+            <button type="button" onClick={() => handMut.mutate(false)} disabled={handMut.isPending} className={btnGhost}>
+              Abaixar a mão
+            </button>
+          )}
+          {!inVoice && (
+            <p className="text-[11px] text-[var(--dim)]">
+              Entre na voz do palco para ouvir — a plateia recebe o áudio sem enviar microfone. Limite: 50 com vídeo/tela, 10.000 só áudio.
+            </p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// Habilitar comunidade (Pacote 7): página informativa — comunidade e
+// descoberta não se aplicam a grupos privados; o que existe (regras,
+// boas-vindas) tem links.
+function CommunityTab({
+  onOpenSecurity,
+  onOpenEngagement,
+}: {
+  onOpenSecurity: () => void;
+  onOpenEngagement: () => void;
+}) {
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Habilitar comunidade</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Comunidade e Descoberta <strong className="text-[var(--text)]">não se aplicam</strong> ao FinFo: os grupos são privados por decisão de produto — ninguém vê grupos existentes e só se entra por convite. Não há diretório público nem página de servidor na web.
+      </p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">O que já existe neste grupo:</p>
+      <div className="space-y-1.5">
+        <button type="button" onClick={onOpenSecurity} className="w-full text-left px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] hover:bg-white/5">
+          <span className="block text-sm font-semibold">📜 Regras do servidor</span>
+          <span className="block text-[11px] text-[var(--dim)] mt-0.5">Novos membros leem e aceitam antes de falar.</span>
+        </button>
+        <button type="button" onClick={onOpenEngagement} className="w-full text-left px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] hover:bg-white/5">
+          <span className="block text-sm font-semibold">📈 Engajamento</span>
+          <span className="block text-[11px] text-[var(--dim)] mt-0.5">Notificação padrão do grupo e canal de ausentes.</span>
+        </button>
+      </div>
+    </section>
+  );
+}
+
+// Modelo do servidor (Pacote 7): link para os modelos do Pacote 9.
+// ---------------------------------------------------------------------------
+// Central do Servidor (1.0.16 — Pacote 10, P1-18): página do grupo com
+// descrição, membros em destaque (fundador primeiro, depois os mais
+// ativos por mensagem) e os jogos que a galera joga agora — só o que
+// cada um optou por compartilhar na presença rica. Sem Whiteboard.
+// ---------------------------------------------------------------------------
+function ServerHubModal({ group, token, onClose }: { group: Group; token: string; onClose: () => void }) {
+  const hubQuery = useQuery({
+    queryKey: ["server-hub", group.id],
+    queryFn: () => api.getServerHub({ token, groupId: group.id }),
+  });
+  const hub = hubQuery.data;
+  return (
+    <Modal title={`🏠 Central do Servidor — ${group.name}`} onClose={onClose} xwide>
+      {hubQuery.isPending ? (
+        <p className="text-sm text-[var(--dim)]">Carregando a Central…</p>
+      ) : hubQuery.isError || !hub ? (
+        <p className="text-sm text-rose-300">Não consegui carregar a Central deste grupo.</p>
+      ) : (
+        <div className="space-y-4">
+          {hub.group.bannerColor && <div className="h-2 rounded-full" style={{ backgroundColor: hub.group.bannerColor }} />}
+          <div className="flex items-center gap-3">
+            <GroupIcon icon={hub.group.icon} className="text-4xl" imgClassName="w-14 h-14 rounded-2xl object-cover" />
+            <div className="min-w-0">
+              <p className="text-lg font-bold truncate">{hub.group.name}</p>
+              <p className="text-xs text-[var(--dim)]">
+                {hub.memberCount} {hub.memberCount === 1 ? "membro" : "membros"}
+              </p>
+            </div>
+          </div>
+          {hub.group.description && <p className="text-sm text-[var(--dim)] whitespace-pre-wrap break-words">{hub.group.description}</p>}
+          {hub.group.features.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {hub.group.features.map((f) => (
+                <span key={f} className="px-2 py-0.5 rounded-full bg-white/5 border border-[var(--border)] text-[11px]">
+                  {f}
+                </span>
+              ))}
+            </div>
+          )}
+          <section className="space-y-2">
+            <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros em destaque</h5>
+            {hub.featuredMembers.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Ninguém para destacar ainda.</p>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                {hub.featuredMembers.map((m) => (
+                  <div key={m.userId} className="flex items-center gap-2 rounded-xl bg-black/30 border border-[var(--border)] p-2">
+                    <PawnBadge pawn="👤" avatarUrl={m.avatarUrl} userId={m.userId} round />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold truncate">
+                        {m.name}
+                        {m.isFounder && <span className="ml-1 text-[10px] text-[var(--dim)]">👑 Fundador</span>}
+                        {m.isAdmin && !m.isFounder && <span className="ml-1 text-[10px] text-[var(--dim)]">Admin</span>}
+                      </p>
+                      <p className="text-[11px] text-[var(--dim)]">
+                        {m.messageCount} {m.messageCount === 1 ? "mensagem" : "mensagens"}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+          <section className="space-y-2">
+            <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Jogando agora</h5>
+            {hub.gamesNow.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Ninguém compartilhou um jogo agora. Cada um escolhe o que compartilha em Configurações → Privacidade nas atividades.</p>
+            ) : (
+              hub.gamesNow.map((g) => (
+                <div key={g.game} className="rounded-xl bg-black/30 border border-[var(--border)] p-2.5">
+                  <p className="text-sm font-bold">🎮 {g.game}</p>
+                  <p className="text-[11px] text-[var(--dim)]">
+                    {g.count} {g.count === 1 ? "jogando" : "jogando"}: {g.members.join(", ")}
+                  </p>
+                </div>
+              ))
+            )}
+          </section>
+          {hub.musicNow.length > 0 && (
+            <section className="space-y-2">
+              <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Ouvindo agora</h5>
+              {hub.musicNow.map((m) => (
+                <div key={m.music} className="rounded-xl bg-black/30 border border-[var(--border)] p-2.5">
+                  <p className="text-sm font-bold">🎵 {m.music}</p>
+                  <p className="text-[11px] text-[var(--dim)]">
+                    {m.count} {m.count === 1 ? "ouvindo" : "ouvindo"}: {m.members.join(", ")}
+                  </p>
+                </div>
+              ))}
+            </section>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Convites: código personalizado (1.0.16 — Pacote 10,
+// P1-14). Só o admin define; o link vira FNF-<código> (web e deep link).
+// Sem boosts — no Discord isto exigiria impulso N3.
+// ---------------------------------------------------------------------------
+function VanityCodeSection({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const [code, setCode] = useState(group.vanityCode ?? "");
+  const [error, setError] = useState("");
+  const saveMut = useMutation({
+    mutationFn: () => api.setVanityCode({ token, groupId: group.id, code: code.trim() ? code.trim().toLowerCase() : null }),
+    onSuccess: (res) => {
+      setError("");
+      setCode(res.vanityCode ?? "");
+      notify(res.vanityCode ? `Código personalizado definido: FNF-${res.vanityCode}` : "Código personalizado removido.");
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Não foi possível salvar o código."),
+  });
+  const vanity = group.vanityCode ?? "";
+  return (
+    <section className="space-y-2">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Convite personalizado</p>
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-xs font-bold">FNF-</span>
+        <input
+          value={code}
+          onChange={(e) => setCode(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 25))}
+          placeholder="nego"
+          aria-label="Código personalizado do convite"
+          className={inputCls + " flex-1 min-w-[140px]"}
+        />
+        <button type="button" onClick={() => saveMut.mutate()} disabled={saveMut.isPending} className={btnPrimary + " text-xs"}>
+          {saveMut.isPending ? "Salvando…" : "Salvar código"}
+        </button>
+      </div>
+      {error && <p className="text-xs text-rose-300">{error}</p>}
+      <p className="text-[11px] text-[var(--dim)]">3–25 caracteres: só minúsculas, números e hífen, sem hífen no início ou no fim. Vazio remove o código. Único no mundo inteiro.</p>
+      {vanity && (
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="mono text-xs font-bold break-all">FNF-{vanity}</span>
+          <button
+            type="button"
+            onClick={() => {
+              const url = `${window.location.origin}/invite/FNF-${vanity}`;
+              void navigator.clipboard?.writeText(url).catch(() => undefined);
+              notify("Link personalizado copiado");
+            }}
+            className={btnGhost + " text-xs"}
+          >
+            🔗 Copiar link personalizado
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard?.writeText(`finfo://invite/FNF-${vanity}`).catch(() => undefined);
+              notify("Deep link copiado");
+            }}
+            className={btnGhost + " text-xs"}
+          >
+            📲 Copiar finfo://
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Modelo do servidor (1.0.16 — Pacote 10, P1-9): criar
+// modelo a partir deste grupo, listar (com "desatualizado" quando o
+// original mudou), prévia antes de criar e usar o modelo para criar um
+// grupo novo. O snapshot leva categorias, salas, cargos e permissões —
+// não leva membros, mensagens nem convites.
+// ---------------------------------------------------------------------------
+function TemplateTab({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const templatesQuery = useQuery({
+    queryKey: ["templates", group.id],
+    queryFn: () => api.listTemplates({ token, groupId: group.id }),
+  });
+  const previewQuery = useQuery({
+    queryKey: ["template-preview", selectedId],
+    queryFn: () => api.getTemplatePreview({ token, templateId: selectedId ?? "" }),
+    enabled: Boolean(selectedId),
+  });
+  const createMut = useMutation({
+    mutationFn: () => api.createTemplate({ token, groupId: group.id, name: name.trim(), description: description.trim() || undefined }),
+    onSuccess: () => {
+      setName("");
+      setDescription("");
+      notify("Modelo criado a partir deste grupo.");
+      void queryClient.invalidateQueries({ queryKey: ["templates", group.id] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Não foi possível criar o modelo."),
+  });
+  const syncMut = useMutation({
+    mutationFn: (templateId: string) => api.syncTemplate({ token, templateId }),
+    onSuccess: () => {
+      notify("Modelo sincronizado com o grupo atual.");
+      void queryClient.invalidateQueries({ queryKey: ["templates", group.id] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Não foi possível sincronizar o modelo."),
+  });
+  const deleteMut = useMutation({
+    mutationFn: (templateId: string) => api.deleteTemplate({ token, templateId }),
+    onSuccess: () => {
+      setConfirmDeleteId(null);
+      if (selectedId) setSelectedId(null);
+      notify("Modelo apagado.");
+      void queryClient.invalidateQueries({ queryKey: ["templates", group.id] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Não foi possível apagar o modelo."),
+  });
+  const useMut = useMutation({
+    mutationFn: () => api.useTemplate({ token, templateId: selectedId ?? "", name: newGroupName.trim() }),
+    onSuccess: (res) => {
+      setSelectedId(null);
+      setNewGroupName("");
+      notify(`Grupo criado a partir do modelo: ${res.groupId}`);
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["templates", group.id] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Não foi possível criar o grupo a partir do modelo."),
+  });
+  const templates = templatesQuery.data?.templates ?? [];
+  const preview = previewQuery.data?.template ?? null;
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Modelo do servidor</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Um modelo clona as categorias, salas, cargos e permissões deste grupo para criar um grupo novo. Membros, mensagens e convites não entram no modelo.
+      </p>
+      <div className="space-y-2 rounded-xl bg-black/30 border border-[var(--border)] p-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Criar modelo deste grupo</h5>
+        <input value={name} onChange={(e) => setName(e.target.value.slice(0, 60))} placeholder="Título do modelo" aria-label="Título do modelo" className={inputCls} />
+        <input value={description} onChange={(e) => setDescription(e.target.value.slice(0, 500))} placeholder="Descrição do modelo (opcional)" aria-label="Descrição do modelo" className={inputCls} />
+        <button type="button" onClick={() => createMut.mutate()} disabled={createMut.isPending || !name.trim()} className={btnPrimary}>
+          {createMut.isPending ? "Criando…" : "Gerar modelo"}
+        </button>
+      </div>
+      {templatesQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando modelos…</p>
+      ) : templates.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Este grupo ainda não tem modelo.</p>
+      ) : (
+        <div className="space-y-2">
+          {templates.map((t) => (
+            <div key={t.id} className="rounded-xl bg-black/30 border border-[var(--border)] p-3 space-y-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <button type="button" onClick={() => { setSelectedId(selectedId === t.id ? null : t.id); setNewGroupName(""); }} className="font-bold text-sm text-left hover:underline" aria-label={`Prévia do modelo ${t.name}`}>
+                  {t.name}
+                </button>
+                {t.outdated && <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 font-bold">Desatualizado — o grupo mudou</span>}
+                <span className="text-[11px] text-[var(--dim)]">
+                  {t.categories} {t.categories === 1 ? "categoria" : "categorias"} · {t.rooms} {t.rooms === 1 ? "sala" : "salas"} · {t.roles} {t.roles === 1 ? "cargo" : "cargos"}
+                </span>
+              </div>
+              {t.description && <p className="text-xs text-[var(--dim)]">{t.description}</p>}
+              <div className="flex gap-2 flex-wrap">
+                <button type="button" onClick={() => { setSelectedId(selectedId === t.id ? null : t.id); setNewGroupName(""); }} className={btnGhost + " text-xs"}>
+                  {selectedId === t.id ? "Fechar prévia" : "👁️ Prévia"}
+                </button>
+                {t.outdated && (
+                  <button type="button" onClick={() => syncMut.mutate(t.id)} disabled={syncMut.isPending} className={btnGhost + " text-xs"}>
+                    🔄 Sincronizar modelo
+                  </button>
+                )}
+                {confirmDeleteId === t.id ? (
+                  <>
+                    <button type="button" onClick={() => deleteMut.mutate(t.id)} disabled={deleteMut.isPending} className="px-3 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold disabled:opacity-50">
+                      Confirmar exclusão
+                    </button>
+                    <button type="button" onClick={() => setConfirmDeleteId(null)} className={btnGhost + " text-xs"}>
+                      Cancelar
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" onClick={() => setConfirmDeleteId(t.id)} className={btnGhost + " text-xs"}>
+                    🗑️ Apagar
+                  </button>
+                )}
+              </div>
+              {selectedId === t.id && (
+                <div className="rounded-lg bg-black/40 border border-[var(--border)] p-3 space-y-2">
+                  {previewQuery.isPending ? (
+                    <p className="text-xs text-[var(--dim)]">Carregando prévia…</p>
+                  ) : preview ? (
+                    <>
+                      <p className="text-xs font-bold">O grupo novo vai nascer com:</p>
+                      <p className="text-xs text-[var(--dim)]">
+                        Categorias: {preview.categories.length > 0 ? preview.categories.map((c) => c.name).join(", ") : "nenhuma"}
+                      </p>
+                      <p className="text-xs text-[var(--dim)]">
+                        Salas: {preview.rooms.length > 0 ? preview.rooms.map((r) => `#${r.name}`).join(", ") : "nenhuma"}
+                      </p>
+                      <p className="text-xs text-[var(--dim)]">
+                        Cargos: {preview.roles.length > 0 ? preview.roles.map((r) => r.name).join(", ") : "nenhum"}
+                      </p>
+                      <div className="flex gap-2 flex-wrap items-center">
+                        <input value={newGroupName} onChange={(e) => setNewGroupName(e.target.value.slice(0, 60))} placeholder="Nome do grupo novo" aria-label="Nome do grupo novo" className={inputCls + " flex-1 min-w-[180px]"} />
+                        <button type="button" onClick={() => useMut.mutate()} disabled={useMut.isPending || newGroupName.trim().length < 2} className={btnPrimary}>
+                          {useMut.isPending ? "Criando…" : "Criar grupo a partir do modelo"}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-xs text-rose-300">Não consegui carregar a prévia deste modelo.</p>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Análises do Servidor (1.0.16 — Pacote 10, P1-12):
+// gráficos simples a partir dos dados que já existem — entradas por dia,
+// mensagens por canal, membros ativos e retenção de 7/30 dias. Sem o
+// limite de 500 membros do Discord e SEM dados de localização: o FinFo
+// não coleta localização (e não deve coletar).
+// ---------------------------------------------------------------------------
+function AnalyticsTab({ group, token }: { group: Group; token: string }) {
+  const [days, setDays] = useState<7 | 30>(30);
+  const analyticsQuery = useQuery({
+    queryKey: ["analytics", group.id, days],
+    queryFn: () => api.getServerAnalytics({ token, groupId: group.id, days }),
+  });
+  const a = analyticsQuery.data;
+  const maxJoins = Math.max(1, ...(a?.joinsByDay.map((j) => j.count) ?? [0]));
+  const maxMsgs = Math.max(1, ...(a?.messagesByRoom.map((r) => r.count) ?? [0]));
+  const bar = (value: number, max: number, color: string) => (
+    <div className="h-2 rounded-full bg-white/5 overflow-hidden">
+      <div className="h-full rounded-full" style={{ width: `${Math.max(value > 0 ? 4 : 0, (value / max) * 100)}%`, backgroundColor: color }} />
+    </div>
+  );
+  return (
+    <section className="space-y-4">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Análises do Servidor</p>
+      <div className="flex gap-2 flex-wrap items-center">
+        <button type="button" onClick={() => setDays(7)} className={days === 7 ? btnPrimary : btnGhost}>
+          Últimos 7 dias
+        </button>
+        <button type="button" onClick={() => setDays(30)} className={days === 30 ? btnPrimary : btnGhost}>
+          Últimos 30 dias
+        </button>
+      </div>
+      {analyticsQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando análises…</p>
+      ) : analyticsQuery.isError || !a ? (
+        <p className="text-xs text-rose-300">Não consegui carregar as análises deste grupo.</p>
+      ) : (
+        <>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-xl bg-black/30 border border-[var(--border)] p-3">
+              <p className="text-[11px] text-[var(--dim)]">Membros</p>
+              <p className="text-xl font-bold">{a.memberCount}</p>
+            </div>
+            <div className="rounded-xl bg-black/30 border border-[var(--border)] p-3">
+              <p className="text-[11px] text-[var(--dim)]">Mensagens ({a.days}d)</p>
+              <p className="text-xl font-bold">{a.totalMessages}</p>
+            </div>
+            <div className="rounded-xl bg-black/30 border border-[var(--border)] p-3">
+              <p className="text-[11px] text-[var(--dim)]">Membros ativos ({a.days}d)</p>
+              <p className="text-xl font-bold">{a.activeMembers}</p>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Entradas por dia</h5>
+            {a.joinsByDay.map((j) => (
+              <div key={j.day} className="flex items-center gap-2 text-xs">
+                <span className="w-24 shrink-0 text-[var(--dim)] mono">{j.day.slice(5)}</span>
+                <div className="flex-1">{bar(j.count, maxJoins, "#76B900")}</div>
+                <span className="w-8 text-right font-bold">{j.count}</span>
+              </div>
+            ))}
+          </div>
+          <div className="space-y-2">
+            <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Mensagens por canal</h5>
+            {a.messagesByRoom.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Nenhuma mensagem no período.</p>
+            ) : (
+              a.messagesByRoom.map((r) => (
+                <div key={r.roomId} className="flex items-center gap-2 text-xs">
+                  <span className="w-36 shrink-0 truncate">#{r.roomName}</span>
+                  <div className="flex-1">{bar(r.count, maxMsgs, "#38bdf8")}</div>
+                  <span className="w-8 text-right font-bold">{r.count}</span>
+                </div>
+              ))
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {[
+              { label: "Retenção de 7 dias", r: a.retention7 },
+              { label: "Retenção de 30 dias", r: a.retention30 },
+            ].map(({ label, r }) => (
+              <div key={label} className="rounded-xl bg-black/30 border border-[var(--border)] p-3 space-y-1">
+                <p className="text-[11px] text-[var(--dim)]">{label}</p>
+                <p className="text-xl font-bold">{r.pct}%</p>
+                <p className="text-[11px] text-[var(--dim)]">
+                  {r.retained} de {r.eligible} {r.eligible === 1 ? "membro elegível" : "membros elegíveis"} {r.eligible === 1 ? "continuou" : "continuaram"} ativo(s)
+                </p>
+                {bar(r.pct, 100, "#f59e0b")}
+              </div>
+            ))}
+          </div>
+          <p className="text-[11px] text-[var(--dim)] leading-relaxed">
+            O FinFo não coleta localização — não há dados de onde os membros são, nem nesta aba nem em nenhum outro lugar do app.
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
+function MembersAdminTab({
+  group,
+  token,
+  notify,
+  onTimeout,
+  onKick,
+  onBan,
+}: {
+  group: Group;
+  token: string;
+  notify: (msg: string) => void;
+  onTimeout: (m: { userId: string | null; name: string }) => void;
+  onKick: (m: { userId: string | null; name: string }) => void;
+  onBan: (m: { userId: string | null; name: string }) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [query, setQuery] = useState("");
+  const [sortBy, setSortBy] = useState<"joined" | "accountCreated" | "messages" | "name">("joined");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const [filter, setFilter] = useState<"all" | "timedOut" | "newAccount" | "reported">("all");
+  const [page, setPage] = useState(0);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [massBanOpen, setMassBanOpen] = useState(false);
+  const [massBanName, setMassBanName] = useState("");
+  const [massBanReason, setMassBanReason] = useState("");
+  const [massBanning, setMassBanning] = useState(false);
+  const [pruneDays, setPruneDays] = useState<7 | 30>(7);
+  const [pruneRoleId, setPruneRoleId] = useState("");
+  const [pruneResult, setPruneResult] = useState<{ count: number; preview: { userId: string; name: string; lastSeenAt: number | null }[] } | null>(null);
+  const PAGE_SIZE = 20;
+  const membersQuery = useQuery({
+    queryKey: ["members-admin", group.id, query, sortBy, sortDir, filter, page],
+    queryFn: () =>
+      api.listMembersAdmin({
+        token,
+        groupId: group.id,
+        query: query.trim() || undefined,
+        sortBy,
+        sortDir,
+        filter,
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
+      }),
+  });
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["members-admin", group.id] });
+    void queryClient.invalidateQueries({ queryKey: ["state"] });
+  };
+  const assignRoleMut = useMutation({
+    mutationFn: (args: { memberId: string; roleId: string; assign: boolean }) =>
+      api.assignRole({ token, groupId: group.id, ...args }),
+    onSuccess: invalidate,
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao atribuir o cargo."),
+  });
+  const removeTimeoutMut = useMutation({
+    mutationFn: (targetUserId: string) => api.removeTimeout({ token, groupId: group.id, targetUserId }),
+    onSuccess: () => {
+      notify("Castigo removido.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao remover o castigo."),
+  });
+  const pruneMut = useMutation({
+    mutationFn: (args: { confirm: boolean }) =>
+      api.pruneMembers({
+        token,
+        groupId: group.id,
+        days: pruneDays,
+        roleIds: pruneRoleId ? [pruneRoleId] : undefined,
+        confirm: args.confirm,
+      }),
+    onSuccess: (res) => {
+      if (res.pruned > 0) {
+        notify(`${res.pruned} membro(s) inativo(s) removido(s).`);
+        setPruneResult(null);
+        invalidate();
+      } else {
+        setPruneResult({ count: res.count, preview: res.preview });
+      }
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha no prune."),
+  });
+  const rows = membersQuery.data?.members ?? [];
+  const total = membersQuery.data?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const toggleSelect = (userId: string) =>
+    setSelected((prev) => (prev.includes(userId) ? prev.filter((x) => x !== userId) : [...prev, userId]));
+  const massBan = async () => {
+    if (massBanName.trim() !== group.name || !massBanReason.trim() || selected.length === 0) return;
+    setMassBanning(true);
+    try {
+      for (const userId of selected) {
+        await api.banMember({ token, groupId: group.id, targetUserId: userId, reason: massBanReason.trim() });
+      }
+      notify(`${selected.length} membro(s) banido(s).`);
+      setSelected([]);
+      setMassBanOpen(false);
+      setMassBanName("");
+      setMassBanReason("");
+      invalidate();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Falha no banimento em massa.");
+    } finally {
+      setMassBanning(false);
+    }
+  };
+  const fmtDate = (ms: number | null) =>
+    ms === null ? "—" : new Date(ms).toLocaleDateString("pt-BR");
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Membros — visão de moderação</p>
+      <div className="flex gap-2 flex-wrap">
+        <input
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setPage(0);
+          }}
+          type="text"
+          placeholder="Buscar por nome ou usuário…"
+          aria-label="Buscar membros"
+          className={`${inputCls} flex-1 min-w-[180px]`}
+        />
+        <select
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+          aria-label="Ordenar por"
+          className={inputCls + " w-44"}
+        >
+          <option value="joined">Ordenar: entrada</option>
+          <option value="accountCreated">Ordenar: conta criada</option>
+          <option value="messages">Ordenar: mensagens</option>
+          <option value="name">Ordenar: nome</option>
+        </select>
+        <select
+          value={sortDir}
+          onChange={(e) => setSortDir(e.target.value as typeof sortDir)}
+          aria-label="Direção da ordenação"
+          className={inputCls + " w-32"}
+        >
+          <option value="desc">Mais recente</option>
+          <option value="asc">Mais antigo</option>
+        </select>
+        <select
+          value={filter}
+          onChange={(e) => {
+            setFilter(e.target.value as typeof filter);
+            setPage(0);
+          }}
+          aria-label="Filtrar membros"
+          className={inputCls + " w-44"}
+        >
+          <option value="all">Todos</option>
+          <option value="timedOut">Em castigo</option>
+          <option value="newAccount">Conta nova</option>
+          <option value="reported">Denunciados</option>
+        </select>
+      </div>
+      {membersQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando membros…</p>
+      ) : membersQuery.isError ? (
+        <p className="text-xs text-rose-300">Não consegui carregar os membros.</p>
+      ) : rows.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Nenhum membro com estes filtros.</p>
+      ) : (
+        <div className="space-y-1.5">
+          {rows.map((m: AdminMemberRow) => {
+            const timedOut = m.timeoutUntil !== null && m.timeoutUntil > Date.now();
+            const isOwner = group.createdBy !== null && m.userId === group.createdBy;
+            return (
+              <div key={m.memberId} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)]">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    type="checkbox"
+                    checked={m.userId !== null && selected.includes(m.userId)}
+                    disabled={m.userId === null || isOwner}
+                    onChange={() => m.userId && toggleSelect(m.userId)}
+                    aria-label={`Selecionar ${baseMemberName(m.name)} para banimento em massa`}
+                    className="shrink-0"
+                  />
+                  <span className="text-xs font-bold truncate">{baseMemberName(m.name)}</span>
+                  {isOwner && <span className="text-[10px] px-1 py-px rounded border border-amber-400/40 text-amber-200">👑 Dono</span>}
+                  {timedOut && (
+                    <span className="text-[10px] px-1 py-px rounded border border-amber-400/40 text-amber-200" title={`Em castigo até ${new Date(m.timeoutUntil as number).toLocaleString("pt-BR")}`}>
+                      ⏱️ Castigo
+                    </span>
+                  )}
+                  {m.signals.includes("reported") && (
+                    <span className="text-[10px] px-1 py-px rounded border border-rose-400/40 text-rose-200" title={`${m.reportsCount} denúncia(ões) aberta(s) mencionando este membro`}>
+                      🚩 Denunciado ({m.reportsCount})
+                    </span>
+                  )}
+                  {m.signals.includes("newAccount") && (
+                    <span className="text-[10px] px-1 py-px rounded border border-emerald-400/40 text-emerald-200">🆕 Conta nova</span>
+                  )}
+                  <span className="ml-auto text-[11px] text-[var(--muted)]">{m.messageCount} msg</span>
+                </div>
+                <p className="text-[11px] text-[var(--dim)] mt-1">
+                  Entrou em {fmtDate(m.joinedAt)} · conta criada em {fmtDate(m.accountCreatedAt)} · convite: {m.inviteCode ?? "—"} · regras: {m.rulesAccepted ? "aceitas" : m.verified ? "verificado manualmente" : "—"}
+                </p>
+                <div className="flex items-center gap-1.5 flex-wrap mt-2">
+                  {m.roleIds.map((rid) => {
+                    const r = group.roles.find((x) => x.id === rid);
+                    if (!r) return null;
+                    return (
+                      <span key={rid} className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-white/5 border border-[var(--border)]">
+                        <span className="w-2 h-2 rounded-full" style={{ background: r.color }} />
+                        {r.name}
+                        <button
+                          type="button"
+                          title={`Remover o cargo ${r.name}`}
+                          aria-label={`Remover o cargo ${r.name} de ${baseMemberName(m.name)}`}
+                          onClick={() => assignRoleMut.mutate({ memberId: m.memberId, roleId: rid, assign: false })}
+                          className="text-[var(--dim)] hover:text-white px-0.5"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    );
+                  })}
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      if (!e.target.value) return;
+                      assignRoleMut.mutate({ memberId: m.memberId, roleId: e.target.value, assign: true });
+                    }}
+                    aria-label={`Atribuir cargo a ${baseMemberName(m.name)}`}
+                    className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-2 py-1 text-[11px]"
+                  >
+                    <option value="">+ Cargo…</option>
+                    {group.roles
+                      .filter((r) => !m.roleIds.includes(r.id))
+                      .map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="flex gap-1.5 mt-2">
+                  {timedOut ? (
+                    <button
+                      type="button"
+                      onClick={() => m.userId && removeTimeoutMut.mutate(m.userId)}
+                      className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
+                    >
+                      ⏱️ Remover castigo
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onTimeout({ userId: m.userId, name: m.name })}
+                      className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
+                    >
+                      ⏱️ Castigar…
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isOwner}
+                    onClick={() => onKick({ userId: m.userId, name: m.name })}
+                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] disabled:opacity-40"
+                  >
+                    🚪 Expulsar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isOwner}
+                    onClick={() => onBan({ userId: m.userId, name: m.name })}
+                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-rose-200 disabled:opacity-40"
+                  >
+                    🔨 Banir
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <div className="flex items-center gap-2 text-xs text-[var(--dim)]">
+        <span>
+          {total} membro(s) · página {page + 1} de {pages}
+        </span>
+        <button type="button" disabled={page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))} className={btnGhost + " !py-1 !px-2 disabled:opacity-40"}>
+          ← Anterior
+        </button>
+        <button type="button" disabled={page + 1 >= pages} onClick={() => setPage((p) => p + 1)} className={btnGhost + " !py-1 !px-2 disabled:opacity-40"}>
+          Próxima →
+        </button>
+      </div>
+      {selected.length > 0 && (
+        <div className="p-3 rounded-lg bg-black/30 border border-rose-400/30 space-y-2">
+          <p className="text-xs font-bold text-rose-200">{selected.length} membro(s) selecionado(s) para banimento em massa.</p>
+          {!massBanOpen ? (
+            <button type="button" onClick={() => setMassBanOpen(true)} className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold">
+              🔨 Banir selecionados…
+            </button>
+          ) : (
+            <div className="space-y-2">
+              <p className="text-xs text-[var(--dim)]">
+                Para confirmar, digite o nome do grupo (<strong className="text-white">{group.name}</strong>) e o motivo. O FinFo não tem 2FA — a confirmação é o nome do grupo.
+              </p>
+              <input
+                value={massBanName}
+                onChange={(e) => setMassBanName(e.target.value)}
+                type="text"
+                placeholder={group.name}
+                aria-label="Digite o nome do grupo para confirmar"
+                className={inputCls}
+              />
+              <input
+                value={massBanReason}
+                onChange={(e) => setMassBanReason(e.target.value)}
+                type="text"
+                placeholder="Motivo do banimento (obrigatório)"
+                maxLength={500}
+                aria-label="Motivo do banimento em massa"
+                className={inputCls}
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={massBanName.trim() !== group.name || !massBanReason.trim() || massBanning}
+                  onClick={() => void massBan()}
+                  className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
+                >
+                  {massBanning ? "Banindo…" : `Banir ${selected.length} membro(s)`}
+                </button>
+                <button type="button" onClick={() => setMassBanOpen(false)} className={btnGhost}>
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="p-3 rounded-lg bg-black/30 border border-[var(--border)] space-y-2">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Remover membros inativos</p>
+        <p className="text-xs text-[var(--dim)]">
+          Expulsa quem não tem atividade registrada há 7 ou 30 dias. Nunca o dono, nunca quem tem Administrador, nunca bots. Veja a quantidade antes de confirmar.
+        </p>
+        <div className="flex gap-2 flex-wrap">
+          <select
+            value={pruneDays}
+            onChange={(e) => {
+              setPruneDays(Number(e.target.value) as 7 | 30);
+              setPruneResult(null);
+            }}
+            aria-label="Dias sem atividade"
+            className={inputCls + " w-44"}
+          >
+            <option value={7}>Sem atividade há 7 dias</option>
+            <option value={30}>Sem atividade há 30 dias</option>
+          </select>
+          <select
+            value={pruneRoleId}
+            onChange={(e) => {
+              setPruneRoleId(e.target.value);
+              setPruneResult(null);
+            }}
+            aria-label="Filtrar por cargo (opcional)"
+            className={inputCls + " w-44"}
+          >
+            <option value="">Todos os cargos</option>
+            {group.roles.map((r) => (
+              <option key={r.id} value={r.id}>
+                Só {r.name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => pruneMut.mutate({ confirm: false })}
+            disabled={pruneMut.isPending}
+            className={btnGhost}
+          >
+            {pruneMut.isPending ? "Contando…" : "Ver quantos"}
+          </button>
+        </div>
+        {pruneResult && (
+          <div className="space-y-2">
+            <p className="text-xs font-bold">
+              {pruneResult.count === 0
+                ? "Ninguém inativo neste período."
+                : `${pruneResult.count} membro(s) inativo(s) seria(m) removido(s): ${pruneResult.preview.map((p) => p.name).join(", ")}${pruneResult.count > pruneResult.preview.length ? ", …" : ""}`}
+            </p>
+            {pruneResult.count > 0 && (
+              <button
+                type="button"
+                onClick={() => pruneMut.mutate({ confirm: true })}
+                disabled={pruneMut.isPending}
+                className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
+              >
+                {pruneMut.isPending ? "Removendo…" : `Remover ${pruneResult.count} membro(s)`}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** Aba Registro de Auditoria (P0-2): filtro por ação e por ator,
+    paginação. O motivo do castigo e os detalhes de cada ação aparecem
+    na linha. */
+function AuditLogTab({ group, token }: { group: Group; token: string }) {
+  const [actionFilter, setActionFilter] = useState("");
+  const [actorFilter, setActorFilter] = useState("");
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 20;
+  const auditQuery = useQuery({
+    queryKey: ["audit-log", group.id, actionFilter, actorFilter, page],
+    queryFn: () =>
+      api.listAuditLog({
+        token,
+        groupId: group.id,
+        action: actionFilter || undefined,
+        actorId: actorFilter || undefined,
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
+      }),
+  });
+  const entries = auditQuery.data?.entries ?? [];
+  const total = auditQuery.data?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const actionOptions = Object.keys(AUDIT_ACTION_LABELS).sort();
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Registro de Auditoria</p>
+      <div className="flex gap-2 flex-wrap">
+        <select
+          value={actionFilter}
+          onChange={(e) => {
+            setActionFilter(e.target.value);
+            setPage(0);
+          }}
+          aria-label="Filtrar por ação"
+          className={inputCls + " flex-1 min-w-[180px]"}
+        >
+          <option value="">Todas as ações</option>
+          {actionOptions.map((a) => (
+            <option key={a} value={a}>
+              {AUDIT_ACTION_LABELS[a]}
+            </option>
+          ))}
+        </select>
+        <select
+          value={actorFilter}
+          onChange={(e) => {
+            setActorFilter(e.target.value);
+            setPage(0);
+          }}
+          aria-label="Filtrar por autor"
+          className={inputCls + " flex-1 min-w-[180px]"}
+        >
+          <option value="">Todos os autores</option>
+          {group.members
+            .filter((m) => m.userId)
+            .map((m) => (
+              <option key={m.userId as string} value={m.userId as string}>
+                {baseMemberName(m.name)}
+              </option>
+            ))}
+        </select>
+      </div>
+      {auditQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando registro…</p>
+      ) : auditQuery.isError ? (
+        <p className="text-xs text-rose-300">Não consegui carregar o registro de auditoria.</p>
+      ) : entries.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Nenhuma ação registrada com estes filtros.</p>
+      ) : (
+        <div className="space-y-1.5">
+          {entries.map((e) => (
+            <div key={e.id} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)]">
+              <p className="text-xs">
+                <strong>{AUDIT_ACTION_LABELS[e.action] ?? e.action}</strong>{" "}
+                <span className="text-[var(--dim)]">— por {e.actorName}</span>
+                {e.targetName && (
+                  <span className="text-[var(--dim)]"> em {e.targetName}</span>
+                )}
+              </p>
+              {e.reason && <p className="text-xs text-[var(--dim)] mt-0.5">Motivo: {e.reason}</p>}
+              <p className="text-[11px] text-[var(--muted)] mt-1">
+                {formatMessageTime(new Date(e.createdAt).toISOString(), "")}
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-2 text-xs text-[var(--dim)]">
+        <span>
+          {total} registro(s) · página {page + 1} de {pages}
+        </span>
+        <button type="button" disabled={page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))} className={btnGhost + " !py-1 !px-2 disabled:opacity-40"}>
+          ← Anterior
+        </button>
+        <button type="button" disabled={page + 1 >= pages} onClick={() => setPage((p) => p + 1)} className={btnGhost + " !py-1 !px-2 disabled:opacity-40"}>
+          Próxima →
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** Aba Banimentos (P0-3): lista de banidos com busca e desbanir. */
+function BansTab({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const bansQuery = useQuery({
+    queryKey: ["bans", group.id],
+    queryFn: () => api.listBans({ token, groupId: group.id }),
+  });
+  const unbanMut = useMutation({
+    mutationFn: (targetUserId: string) => api.unbanMember({ token, groupId: group.id, targetUserId }),
+    onSuccess: () => {
+      notify("Usuário desbanido.");
+      void queryClient.invalidateQueries({ queryKey: ["bans", group.id] });
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao desbanir."),
+  });
+  const bans = (bansQuery.data?.bans ?? []).filter((b) =>
+    search.trim() ? b.userName.toLowerCase().includes(search.trim().toLowerCase()) : true,
+  );
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Banimentos</p>
+      <input
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        type="text"
+        placeholder="Buscar banido…"
+        aria-label="Buscar banido"
+        className={inputCls}
+      />
+      {bansQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando banidos…</p>
+      ) : bansQuery.isError ? (
+        <p className="text-xs text-rose-300">Não consegui carregar os banidos.</p>
+      ) : bans.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Sem banimentos.</p>
+      ) : (
+        <div className="space-y-1.5">
+          {bans.map((b) => (
+            <div key={b.userId} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)] flex items-center gap-2 flex-wrap">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold truncate">{b.userName}</p>
+                <p className="text-xs text-[var(--dim)]">Motivo: {b.reason}</p>
+                <p className="text-[11px] text-[var(--muted)]">
+                  Banido por {b.bannedByName} em {new Date(b.createdAt).toLocaleDateString("pt-BR")}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={unbanMut.isPending}
+                onClick={() => unbanMut.mutate(b.userId)}
+                className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] disabled:opacity-50"
+              >
+                Desbanir
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** Aba AutoMod (P0-5 — Pacote 3): as 4 regras padrão do Discord, com
+    criar/editar/ligar-desligar/apagar. O canal de alerta é definido na
+    aba Segurança; sem ele, os alertas só vão para o banner e o registro. */
+function AutomodTab({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const [name, setName] = useState("");
+  const [type, setType] = useState<"palavras" | "spam" | "link">("palavras");
+  const [pattern, setPattern] = useState("");
+  const [action, setAction] = useState<"block" | "warn" | "timeout">("block");
+  const [timeoutDuration, setTimeoutDuration] = useState(600);
+  const rulesQuery = useQuery({
+    queryKey: ["automod-rules", group.id],
+    queryFn: () => api.listAutomodRules({ token, groupId: group.id }),
+  });
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["automod-rules", group.id] });
+  };
+  const createMut = useMutation({
+    mutationFn: () =>
+      api.createAutomodRule({
+        token,
+        groupId: group.id,
+        name: name.trim(),
+        type,
+        pattern: pattern.split(",").map((p) => p.trim()).filter(Boolean),
+        action,
+        timeoutDuration: action === "timeout" ? timeoutDuration : undefined,
+      }),
+    onSuccess: () => {
+      notify("Regra do AutoMod criada.");
+      setName("");
+      setPattern("");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao criar a regra."),
+  });
+  const updateMut = useMutation({
+    mutationFn: (args: { ruleId: string; enabled?: boolean; pattern?: string[]; action?: "block" | "warn" | "timeout"; timeoutDuration?: number }) =>
+      api.updateAutomodRule({ token, groupId: group.id, ...args }),
+    onSuccess: () => {
+      notify("Regra atualizada.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao atualizar a regra."),
+  });
+  const deleteMut = useMutation({
+    mutationFn: (ruleId: string) => api.deleteAutomodRule({ token, groupId: group.id, ruleId }),
+    onSuccess: () => {
+      notify("Regra apagada.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao apagar a regra."),
+  });
+  const rules = rulesQuery.data?.rules ?? [];
+  const typeLabel: Record<string, string> = { palavras: "Palavras", spam: "Spam", link: "Links" };
+  const actionLabel: Record<string, string> = { block: "Bloquear", warn: "Avisar", timeout: "Castigar" };
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">AutoMod</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Filtros automáticos do grupo — as 4 regras padrão do Discord. Mensagem bloqueada: só o autor vê o aviso (resposta
+        efêmera); o canal de alerta recebe o post do AutoMod e o registro de auditoria ganha a linha. Defina o canal de alerta
+        na aba Segurança.
+      </p>
+      {rulesQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando regras…</p>
+      ) : rulesQuery.isError ? (
+        <p className="text-xs text-rose-300">Não consegui carregar as regras do AutoMod.</p>
+      ) : rules.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Nenhuma regra — recarregue para semear as 4 padrão.</p>
+      ) : (
+        <div className="space-y-1.5">
+          {rules.map((r) => (
+            <div key={r.id} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)]">
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-xs font-bold flex-1 min-w-[120px]">{r.name}</p>
+                <span className="text-[11px] text-[var(--dim)]">{typeLabel[r.type] ?? r.type}</span>
+                <span className="text-[11px] text-[var(--dim)]">{actionLabel[r.action] ?? r.action}</span>
+                {r.action === "timeout" && r.timeoutDuration && (
+                  <span className="text-[11px] text-[var(--dim)]">{r.timeoutDuration >= 3600 ? `${r.timeoutDuration / 3600}h` : `${r.timeoutDuration / 60}min`}</span>
+                )}
+                <label className="flex items-center gap-1 text-[11px] text-[var(--dim)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={r.enabled}
+                    disabled={updateMut.isPending}
+                    onChange={(e) => updateMut.mutate({ ruleId: r.id, enabled: e.target.checked })}
+                  />
+                  Ativa
+                </label>
+                <button
+                  type="button"
+                  disabled={deleteMut.isPending}
+                  onClick={() => deleteMut.mutate(r.id)}
+                  className="px-2 py-1 rounded-lg bg-white/5 hover:bg-rose-500/20 text-[11px] text-rose-300 disabled:opacity-50"
+                >
+                  Apagar
+                </button>
+              </div>
+              <p className="text-[11px] text-[var(--muted)] mt-1 break-words">
+                {r.type === "link" ? "Qualquer link dispara." : r.pattern.length > 0 ? r.pattern.join(", ") : "Sem palavras — edite a regra para preencher a lista."}
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="p-3 rounded-lg bg-black/30 border border-[var(--border)] space-y-2">
+        <p className="text-xs font-bold">Nova regra</p>
+        <input value={name} onChange={(e) => setName(e.target.value)} type="text" placeholder="Nome da regra" aria-label="Nome da regra" className={inputCls} />
+        <div className="flex gap-2 flex-wrap">
+          <select value={type} onChange={(e) => setType(e.target.value as "palavras" | "spam" | "link")} aria-label="Tipo da regra" className={inputCls + " flex-1 min-w-[120px]"}>
+            <option value="palavras">Palavras</option>
+            <option value="spam">Spam</option>
+            <option value="link">Links</option>
+          </select>
+          <select value={action} onChange={(e) => setAction(e.target.value as "block" | "warn" | "timeout")} aria-label="Ação da regra" className={inputCls + " flex-1 min-w-[120px]"}>
+            <option value="block">Bloquear</option>
+            <option value="warn">Avisar</option>
+            <option value="timeout">Castigar</option>
+          </select>
+          {action === "timeout" && (
+            <select value={timeoutDuration} onChange={(e) => setTimeoutDuration(Number(e.target.value))} aria-label="Duração do castigo" className={inputCls + " flex-1 min-w-[120px]"}>
+              <option value={60}>60 s</option>
+              <option value={300}>5 min</option>
+              <option value={600}>10 min</option>
+              <option value={3600}>1 h</option>
+              <option value={86400}>1 dia</option>
+              <option value={604800}>1 semana</option>
+            </select>
+          )}
+        </div>
+        {type !== "link" && (
+          <input
+            value={pattern}
+            onChange={(e) => setPattern(e.target.value)}
+            type="text"
+            placeholder={type === "palavras" ? "Palavras separadas por vírgula" : "Limites: mentions:5, repeat:3"}
+            aria-label="Padrão da regra"
+            className={inputCls}
+          />
+        )}
+        <button
+          type="button"
+          disabled={!name.trim() || createMut.isPending}
+          onClick={() => createMut.mutate()}
+          className={btnPrimary + " disabled:opacity-40"}
+        >
+          {createMut.isPending ? "Criando…" : "Criar regra"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** Níveis de verificação (1.0.16 — P0-9, Pacote 4, ADAPTADOS ao
+    FinFo): 0–3, cumulativos como no Discord. NÃO há nível de telefone
+    — o FinFo não verifica telefone. Nível 1 = conta Google (e-mail
+    verificado pelo Google); conta por usuário/senha não tem e-mail
+    verificado. */
+const VERIFICATION_LEVELS = [
+  { level: 0, label: "Nenhum", desc: "Sem verificação — qualquer membro pode falar e entrar na voz." },
+  { level: 1, label: "Baixo", desc: "E-mail verificado — só quem tem conta Google (e-mail verificado pelo Google)." },
+  { level: 2, label: "Médio", desc: "E-mail verificado e conta criada há mais de 5 minutos." },
+  { level: 3, label: "Alto", desc: "E-mail verificado, conta criada há mais de 5 minutos e membro do grupo há mais de 10 minutos." },
+] as const;
+
+/** Aba Segurança (art. 30 — Pacote 3): canal de alerta, limiares de
+    rajada, status ao vivo, pausas de convites/DMs e histórico com
+    resolução com nota. Pacote 4 (P0-8/P0-9): regras do servidor, nível
+    de verificação, verificação manual e link para o AutoMod. */
+function SecurityTab({ group, token, notify, canEditRules, onOpenAutomod }: { group: Group; token: string; notify: (msg: string) => void; canEditRules: boolean; onOpenAutomod: () => void }) {
+  const queryClient = useQueryClient();
+  const [alertChannel, setAlertChannel] = useState(group.alertChannelId ?? "");
+  const [joinThreshold, setJoinThreshold] = useState(5);
+  const [joinWindow, setJoinWindow] = useState(10);
+  const [dmThreshold, setDmThreshold] = useState(10);
+  const [dmWindow, setDmWindow] = useState(10);
+  const [pauseReason, setPauseReason] = useState("");
+  const [resolveNote, setResolveNote] = useState("");
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  // Regras do servidor (P0-8): rascunho da lista (texto por regra),
+  // canal de regras e nível de verificação — inicializados do estado.
+  const [rulesDraft, setRulesDraft] = useState<string[]>(group.rules.map((r) => r.text));
+  const [rulesChannel, setRulesChannel] = useState(group.rulesChannelId ?? "");
+  const [newRule, setNewRule] = useState("");
+  const [verificationLevel, setVerificationLevel] = useState(group.verificationLevel ?? 0);
+  const statusQuery = useQuery({
+    queryKey: ["security-status", group.id],
+    queryFn: () => api.getSecurityStatus({ token, groupId: group.id }),
+  });
+  const historyQuery = useQuery({
+    queryKey: ["security-actions", group.id],
+    queryFn: () => api.listSecurityActions({ token, groupId: group.id }),
+  });
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["security-status", group.id] });
+    void queryClient.invalidateQueries({ queryKey: ["security-actions", group.id] });
+    void queryClient.invalidateQueries({ queryKey: ["state"] });
+  };
+  const status = statusQuery.data;
+  const alertMut = useMutation({
+    mutationFn: (roomId: string | null) => api.setAlertChannel({ token, groupId: group.id, roomId }),
+    onSuccess: () => {
+      notify("Canal de alerta salvo.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar o canal de alerta."),
+  });
+  const settingsMut = useMutation({
+    mutationFn: () =>
+      api.setSecuritySettings({
+        token,
+        groupId: group.id,
+        joinBurstThreshold: joinThreshold,
+        joinBurstWindowMinutes: joinWindow,
+        dmBurstThreshold: dmThreshold,
+        dmBurstWindowMinutes: dmWindow,
+      }),
+    onSuccess: () => {
+      notify("Limiares salvos.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar os limiares."),
+  });
+  const pauseInvitesMut = useMutation({
+    mutationFn: () => api.pauseInvites({ token, groupId: group.id, durationMinutes: 60, reason: pauseReason.trim() || undefined }),
+    onSuccess: () => {
+      notify("Convites pausados por 1 h.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao pausar os convites."),
+  });
+  const pauseDMsMut = useMutation({
+    mutationFn: () => api.pauseDMs({ token, groupId: group.id, durationMinutes: 60, reason: pauseReason.trim() || undefined }),
+    onSuccess: () => {
+      notify("DMs pausadas por 1 h.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao pausar as DMs."),
+  });
+  const resolveMut = useMutation({
+    mutationFn: (actionId: string) => api.resolveSecurityAction({ token, actionId, note: resolveNote.trim() }),
+    onSuccess: () => {
+      notify("Ação marcada como resolvida.");
+      setResolvingId(null);
+      setResolveNote("");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao resolver."),
+  });
+  // Regras do servidor + verificação manual (P0-8/P0-9): salvar regras
+  // e canal, salvar nível, listar membros pendentes de aceite e
+  // verificar manualmente. O gate das regras no servidor é Gerenciar
+  // Servidor; a verificação manual aceita qualquer moderador.
+  const pendingQuery = useQuery({
+    queryKey: ["members-admin", group.id, "pending-rules"],
+    queryFn: () => api.listMembersAdmin({ token, groupId: group.id, limit: 100 }),
+  });
+  const rulesMut = useMutation({
+    mutationFn: () =>
+      api.setServerRules({
+        token,
+        groupId: group.id,
+        rules: rulesDraft.map((r) => r.trim()).filter(Boolean),
+        rulesChannelId: rulesChannel || null,
+      }),
+    onSuccess: () => {
+      notify("Regras do servidor salvas.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar as regras."),
+  });
+  const levelMut = useMutation({
+    mutationFn: () => api.setVerificationLevel({ token, groupId: group.id, level: verificationLevel }),
+    onSuccess: (res) => {
+      notify(`Nível de verificação salvo: ${res.label}.`);
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar o nível de verificação."),
+  });
+  const verifyMut = useMutation({
+    mutationFn: (targetUserId: string) => api.verifyMember({ token, groupId: group.id, targetUserId, verified: true }),
+    onSuccess: () => {
+      notify("Membro verificado manualmente — não precisa mais aceitar as regras.");
+      void queryClient.invalidateQueries({ queryKey: ["members-admin", group.id, "pending-rules"] });
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao verificar o membro."),
+  });
+  const settings = status?.settings;
+  const actions = historyQuery.data?.actions ?? [];
+  const pendingMembers = (pendingQuery.data?.members ?? []).filter((m) => !m.rulesAccepted && !m.verified);
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Segurança — Alertas de Atividade e Ações</p>
+      {statusQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando segurança…</p>
+      ) : !status?.canView ? (
+        <p className="text-xs text-rose-300">Só quem tem Administrador, Expulsar, Banir ou Gerenciar Servidor vê esta aba.</p>
+      ) : (
+        <>
+          {(status.alerts.length > 0 || status.actions.length > 0) && (
+            <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/40 space-y-1">
+              {status.alerts.map((a) => (
+                <p key={a.kind} className="text-xs text-amber-100">
+                  ⚠️ Atividade incomum: {a.kind === "join_burst" ? `${a.count} entradas` : `${a.count} DMs entre não-amigos`} nos últimos{" "}
+                  {a.windowMinutes} min.
+                </p>
+              ))}
+              {status.actions.map((a) => (
+                <p key={a.id} className="text-xs text-amber-100">
+                  ⏸️ {a.type === "pause_invites" ? "Convites pausados" : "DMs pausadas"} até {new Date(a.until).toLocaleString("pt-BR")}
+                  {a.reason ? ` — ${a.reason}` : ""}
+                </p>
+              ))}
+            </div>
+          )}
+          <div className="space-y-2">
+            <p className="text-xs font-bold">Regras do servidor</p>
+            <p className="text-[11px] text-[var(--muted)]">
+              Enquanto o grupo tem regras, novos membros precisam lê-las e aceitá-las antes de poder falar, reagir ou enviar mensagens diretas a membros do grupo. Sem regras, não há essa trava.
+            </p>
+            {canEditRules ? (
+              <>
+                <div className="space-y-1.5">
+                  {rulesDraft.map((r, i) => (
+                    <div key={i} className="flex gap-1.5 items-start">
+                      <span className="text-xs text-[var(--dim)] font-bold pt-2 shrink-0 w-5 text-right">{i + 1}.</span>
+                      <textarea
+                        value={r}
+                        onChange={(e) => setRulesDraft((old) => old.map((x, j) => (j === i ? e.target.value : x)))}
+                        maxLength={500}
+                        rows={2}
+                        aria-label={`Regra ${i + 1}`}
+                        className={inputCls + " flex-1 min-w-0 resize-y"}
+                      />
+                      <button type="button" onClick={() => setRulesDraft((old) => old.filter((_, j) => j !== i))} aria-label={`Remover regra ${i + 1}`} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs shrink-0">
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                  {rulesDraft.length === 0 && <p className="text-xs text-[var(--dim)]">Nenhuma regra — o grupo não exige aceite.</p>}
+                </div>
+                {rulesDraft.length < 16 && (
+                  <div className="flex gap-2">
+                    <input
+                      value={newRule}
+                      onChange={(e) => setNewRule(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        e.preventDefault();
+                        const v = newRule.trim().slice(0, 500);
+                        if (v) {
+                          setRulesDraft((old) => [...old, v]);
+                          setNewRule("");
+                        }
+                      }}
+                      type="text"
+                      maxLength={500}
+                      placeholder="Nova regra… (Enter para adicionar, máx. 16)"
+                      aria-label="Nova regra do servidor"
+                      className={inputCls + " flex-1 min-w-[180px]"}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const v = newRule.trim().slice(0, 500);
+                        if (v) {
+                          setRulesDraft((old) => [...old, v]);
+                          setNewRule("");
+                        }
+                      }}
+                      className={btnGhost + " text-xs"}
+                    >
+                      + Adicionar
+                    </button>
+                  </div>
+                )}
+                <div className="flex gap-2 flex-wrap items-center">
+                  <select
+                    value={rulesChannel}
+                    onChange={(e) => setRulesChannel(e.target.value)}
+                    aria-label="Canal de regras"
+                    className={inputCls + " flex-1 min-w-[180px]"}
+                  >
+                    <option value="">Sem canal de regras (só a tela de aceite)</option>
+                    {group.rooms
+                      .filter((r) => r.type === "text")
+                      .map((r) => (
+                        <option key={r.id} value={r.id}>
+                          #{r.name}
+                        </option>
+                      ))}
+                  </select>
+                  <button type="button" disabled={rulesMut.isPending} onClick={() => rulesMut.mutate()} className={btnPrimary + " disabled:opacity-40"}>
+                    Salvar regras
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="text-xs text-[var(--dim)]">
+                {group.rules.length > 0
+                  ? `${group.rules.length} regra(s) configurada(s) — só quem tem Gerenciar Servidor edita.`
+                  : "Nenhuma regra configurada — só quem tem Gerenciar Servidor cria."}
+              </p>
+            )}
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold">Nível de verificação</p>
+            <p className="text-[11px] text-[var(--muted)]">
+              Trava o envio de mensagens e a entrada na voz até o membro cumprir os requisitos. Admins e moderadores ignoram. Sem nível de telefone: o FinFo não verifica telefone.
+            </p>
+            {canEditRules ? (
+              <div className="flex gap-2 flex-wrap items-center">
+                <select
+                  value={verificationLevel}
+                  onChange={(e) => setVerificationLevel(Number(e.target.value))}
+                  aria-label="Nível de verificação"
+                  className={inputCls + " flex-1 min-w-[220px]"}
+                >
+                  {VERIFICATION_LEVELS.map((v) => (
+                    <option key={v.level} value={v.level}>
+                      {v.label} — {v.desc}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" disabled={levelMut.isPending} onClick={() => levelMut.mutate()} className={btnPrimary + " disabled:opacity-40"}>
+                  Salvar nível
+                </button>
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--dim)]">Nível atual: {VERIFICATION_LEVELS[group.verificationLevel ?? 0]?.label ?? "Nenhum"} — só quem tem Gerenciar Servidor altera.</p>
+            )}
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold">Verificação manual — membros aguardando aceite</p>
+            {pendingQuery.isPending ? (
+              <p className="text-xs text-[var(--dim)]">Carregando membros…</p>
+            ) : group.rules.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Sem regras configuradas — ninguém precisa aceitar nada.</p>
+            ) : pendingMembers.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Ninguém aguardando — todos aceitaram ou foram verificados.</p>
+            ) : (
+              <div className="space-y-1.5">
+                {pendingMembers.map((m) => (
+                  <div key={m.memberId} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-black/30 border border-[var(--border)]">
+                    <span className="text-xs min-w-0 truncate">{m.name}</span>
+                    <button
+                      type="button"
+                      disabled={verifyMut.isPending}
+                      onClick={() => m.userId && verifyMut.mutate(m.userId)}
+                      className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[#BFE97A] text-[11px] font-semibold shrink-0 disabled:opacity-40"
+                    >
+                      ✓ Verificar manualmente
+                    </button>
+                  </div>
+                ))}
+                <p className="text-[11px] text-[var(--muted)]">A verificação manual ignora o aceite das regras para esse membro.</p>
+              </div>
+            )}
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold">AutoMod</p>
+            <p className="text-[11px] text-[var(--muted)]">Filtros automáticos de mensagens do grupo (palavras, spam, links).</p>
+            <button type="button" onClick={onOpenAutomod} className={btnGhost + " text-xs"}>
+              🛡️ Abrir AutoMod →
+            </button>
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold">Canal de alerta</p>
+            <div className="flex gap-2 flex-wrap">
+              <select
+                value={alertChannel}
+                onChange={(e) => setAlertChannel(e.target.value)}
+                aria-label="Canal de alerta"
+                className={inputCls + " flex-1 min-w-[180px]"}
+              >
+                <option value="">Nenhum (só banner e registro)</option>
+                {group.rooms
+                  .filter((r) => r.type === "text")
+                  .map((r) => (
+                    <option key={r.id} value={r.id}>
+                      #{r.name}
+                    </option>
+                  ))}
+              </select>
+              <button type="button" disabled={alertMut.isPending} onClick={() => alertMut.mutate(alertChannel || null)} className={btnPrimary + " disabled:opacity-40"}>
+                Salvar
+              </button>
+            </div>
+            <p className="text-[11px] text-[var(--muted)]">O AutoMod e os alertas de atividade postam neste canal.</p>
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold">Limiares de rajada</p>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[11px] text-[var(--dim)] space-y-1">
+                Entradas para alertar
+                <input type="number" min={2} max={100} value={settings ? joinThreshold : 5} onChange={(e) => setJoinThreshold(Number(e.target.value))} aria-label="Entradas para alertar" className={inputCls + " w-full"} />
+              </label>
+              <label className="text-[11px] text-[var(--dim)] space-y-1">
+                Janela (min)
+                <input type="number" min={1} max={1440} value={settings ? joinWindow : 10} onChange={(e) => setJoinWindow(Number(e.target.value))} aria-label="Janela de entradas em minutos" className={inputCls + " w-full"} />
+              </label>
+              <label className="text-[11px] text-[var(--dim)] space-y-1">
+                DMs entre não-amigos
+                <input type="number" min={2} max={100} value={settings ? dmThreshold : 10} onChange={(e) => setDmThreshold(Number(e.target.value))} aria-label="DMs para alertar" className={inputCls + " w-full"} />
+              </label>
+              <label className="text-[11px] text-[var(--dim)] space-y-1">
+                Janela (min)
+                <input type="number" min={1} max={1440} value={settings ? dmWindow : 10} onChange={(e) => setDmWindow(Number(e.target.value))} aria-label="Janela de DMs em minutos" className={inputCls + " w-full"} />
+              </label>
+            </div>
+            <p className="text-[11px] text-[var(--muted)]">Padrões: 5 entradas em 10 min; 10 DMs entre não-amigos em 10 min.</p>
+            <button type="button" disabled={settingsMut.isPending} onClick={() => settingsMut.mutate()} className={btnPrimary + " disabled:opacity-40"}>
+              Salvar limiares
+            </button>
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold">Pausar (1 h)</p>
+            <input value={pauseReason} onChange={(e) => setPauseReason(e.target.value)} type="text" placeholder="Motivo (opcional)" aria-label="Motivo da pausa" className={inputCls} />
+            <div className="flex gap-2 flex-wrap">
+              <button type="button" disabled={pauseInvitesMut.isPending} onClick={() => pauseInvitesMut.mutate()} className={btnGhost + " disabled:opacity-40"}>
+                ⏸️ Pausar convites
+              </button>
+              <button type="button" disabled={pauseDMsMut.isPending} onClick={() => pauseDMsMut.mutate()} className={btnGhost + " disabled:opacity-40"}>
+                ⏸️ Pausar DMs
+              </button>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold">Histórico de ações</p>
+            {historyQuery.isPending ? (
+              <p className="text-xs text-[var(--dim)]">Carregando histórico…</p>
+            ) : actions.length === 0 ? (
+              <p className="text-xs text-[var(--dim)]">Nenhuma ação de segurança registrada.</p>
+            ) : (
+              <div className="space-y-1.5">
+                {actions.map((a) => (
+                  <div key={a.id} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)]">
+                    <p className="text-xs">
+                      <strong>{a.type === "pause_invites" ? "Pausar convites" : "Pausar DMs"}</strong>{" "}
+                      <span className="text-[var(--dim)]">— por {a.createdByName} · {a.active ? "ativa" : a.resolved ? "resolvida" : "vencida"}</span>
+                    </p>
+                    <p className="text-[11px] text-[var(--muted)] mt-0.5">
+                      Até {new Date(a.until).toLocaleString("pt-BR")}{a.reason ? ` · Motivo: ${a.reason}` : ""}
+                      {a.resolved && a.resolvedNote ? ` · Resolvida: ${a.resolvedNote}` : ""}
+                    </p>
+                    {a.active && (
+                      resolvingId === a.id ? (
+                        <div className="flex gap-2 mt-2 flex-wrap">
+                          <input
+                            value={resolveNote}
+                            onChange={(e) => setResolveNote(e.target.value)}
+                            type="text"
+                            placeholder="Nota de resolução (obrigatória)"
+                            aria-label="Nota de resolução"
+                            className={inputCls + " flex-1 min-w-[180px]"}
+                          />
+                          <button type="button" disabled={!resolveNote.trim() || resolveMut.isPending} onClick={() => resolveMut.mutate(a.id)} className={btnPrimary + " disabled:opacity-40"}>
+                            Resolver
+                          </button>
+                          <button type="button" onClick={() => { setResolvingId(null); setResolveNote(""); }} className={btnGhost}>
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <button type="button" onClick={() => setResolvingId(a.id)} className="mt-2 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]">
+                          Marcar como resolvido
+                        </button>
+                      )
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+/** Aba Comandos (art. 32 — Pacote 3): permissões por comando de
+    aplicativo dos bots instalados no grupo. O seletor "/" esconde os
+    comandos negados para quem está olhando. */
+function CommandOverridesTab({ group, token, notify }: { group: Group; token: string; notify: (msg: string) => void }) {
+  const queryClient = useQueryClient();
+  const [commandId, setCommandId] = useState("");
+  const [targetType, setTargetType] = useState<"role" | "member" | "everyone">("everyone");
+  const [targetId, setTargetId] = useState("");
+  const [allow, setAllow] = useState(true);
+  const commandsQuery = useQuery({
+    queryKey: ["group-commands", group.id],
+    queryFn: () => api.listGroupCommands({ groupId: group.id, token }),
+  });
+  const commands = commandsQuery.data?.commands ?? [];
+  const selectedId = commandId || commands[0]?.id || "";
+  const selected = commands.find((c) => c.id === selectedId);
+  const overridesQuery = useQuery({
+    queryKey: ["command-overrides", group.id, selectedId],
+    queryFn: () => api.listCommandOverrides({ token, groupId: group.id, commandId: selectedId }),
+    enabled: Boolean(selectedId),
+  });
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["command-overrides", group.id, selectedId] });
+    void queryClient.invalidateQueries({ queryKey: ["group-commands", group.id] });
+  };
+  const setMut = useMutation({
+    mutationFn: () =>
+      api.setCommandOverride({ token, groupId: group.id, commandId: selectedId, targetType, targetId: targetType === "everyone" ? "@everyone" : targetId, allow }),
+    onSuccess: () => {
+      notify("Permissão de comando salva.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao salvar a permissão."),
+  });
+  const deleteMut = useMutation({
+    mutationFn: (args: { targetType: "role" | "member" | "everyone"; targetId: string }) =>
+      api.deleteCommandOverride({ token, groupId: group.id, commandId: selectedId, ...args }),
+    onSuccess: () => {
+      notify("Permissão removida.");
+      invalidate();
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Falha ao remover a permissão."),
+  });
+  const overrides = overridesQuery.data?.overrides ?? [];
+  const targetOptions =
+    targetType === "role"
+      ? group.roles.map((r) => ({ id: r.id, label: r.name }))
+      : targetType === "member"
+        ? group.members.filter((m) => m.userId).map((m) => ({ id: m.userId as string, label: baseMemberName(m.name) }))
+        : [{ id: "@everyone", label: "@everyone" }];
+  return (
+    <section className="space-y-3">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Permissões de comandos</p>
+      <p className="text-xs text-[var(--dim)] leading-relaxed">
+        Permissões por comando como exceção às gerais do aplicativo. O dono, o admin do grupo e o admin do app nunca se
+        trancam — e negar o @everyone sem antes liberar explicitamente o próprio cargo é recusado, para ninguém se trancar
+        para fora.
+      </p>
+      {commandsQuery.isPending ? (
+        <p className="text-xs text-[var(--dim)]">Carregando comandos…</p>
+      ) : commands.length === 0 ? (
+        <p className="text-xs text-[var(--dim)]">Nenhum bot instalado neste grupo — instale um bot para gerenciar os comandos dele.</p>
+      ) : (
+        <>
+          <select
+            value={selectedId}
+            onChange={(e) => setCommandId(e.target.value)}
+            aria-label="Comando"
+            className={inputCls + " w-full"}
+          >
+            {commands.map((c) => (
+              <option key={c.id} value={c.id}>
+                /{c.name} — {c.appName} {c.allowed ? "" : "(negado para mim)"}
+              </option>
+            ))}
+          </select>
+          {selected && (
+            <p className="text-xs text-[var(--dim)]">{selected.description || "Sem descrição."}</p>
+          )}
+          {overridesQuery.isPending ? (
+            <p className="text-xs text-[var(--dim)]">Carregando permissões…</p>
+          ) : overrides.length === 0 ? (
+            <p className="text-xs text-[var(--dim)]">Sem exceções — todos podem usar este comando (valem as permissões gerais).</p>
+          ) : (
+            <div className="space-y-1.5">
+              {overrides.map((o) => (
+                <div key={o.id} className="p-2.5 rounded-lg bg-black/30 border border-[var(--border)] flex items-center gap-2 flex-wrap">
+                  <p className="text-xs flex-1 min-w-[120px]">
+                    <strong>{o.targetName}</strong>{" "}
+                    <span className="text-[var(--dim)]">({o.targetType === "everyone" ? "todos" : o.targetType === "role" ? "cargo" : "membro"}) — {o.allow ? "✅ Permitir" : "🚫 Negar"}</span>
+                  </p>
+                  <button
+                    type="button"
+                    disabled={deleteMut.isPending}
+                    onClick={() => deleteMut.mutate({ targetType: o.targetType, targetId: o.targetId })}
+                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-rose-500/20 text-[11px] text-rose-300 disabled:opacity-50"
+                  >
+                    Remover
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="p-3 rounded-lg bg-black/30 border border-[var(--border)] space-y-2">
+            <p className="text-xs font-bold">Nova exceção</p>
+            <div className="flex gap-2 flex-wrap">
+              <select value={targetType} onChange={(e) => { setTargetType(e.target.value as "role" | "member" | "everyone"); setTargetId(""); }} aria-label="Alvo da permissão" className={inputCls + " flex-1 min-w-[120px]"}>
+                <option value="everyone">@everyone</option>
+                <option value="role">Cargo</option>
+                <option value="member">Membro</option>
+              </select>
+              {targetType !== "everyone" && (
+                <select value={targetId} onChange={(e) => setTargetId(e.target.value)} aria-label="Cargo ou membro" className={inputCls + " flex-1 min-w-[140px]"}>
+                  <option value="">Escolher…</option>
+                  {targetOptions.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <select value={allow ? "allow" : "deny"} onChange={(e) => setAllow(e.target.value === "allow")} aria-label="Permitir ou negar" className={inputCls + " flex-1 min-w-[120px]"}>
+                <option value="allow">✅ Permitir</option>
+                <option value="deny">🚫 Negar</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              disabled={(targetType !== "everyone" && !targetId) || setMut.isPending}
+              onClick={() => setMut.mutate()}
+              className={btnPrimary + " disabled:opacity-40"}
+            >
+              {setMut.isPending ? "Salvando…" : "Salvar exceção"}
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+/** Banner de segurança no topo do app (art. 30 — Pacote 3): atividade
+    incomum ou pausa ativa, só para quem pode moderar (admin, Expulsar,
+    Banir ou Gerenciar Servidor). */
+function SecurityBanner({ group, token, onOpenSecurity }: { group: Group; token: string; onOpenSecurity: () => void }) {
+  const queryClient = useQueryClient();
+  const statusQuery = useQuery({
+    queryKey: ["security-status", group.id],
+    queryFn: () => api.getSecurityStatus({ token, groupId: group.id }),
+    refetchInterval: 60_000,
+  });
+  const status = statusQuery.data;
+  const pauseInvitesMut = useMutation({
+    mutationFn: () => api.pauseInvites({ token, groupId: group.id, durationMinutes: 60, reason: "Alerta de atividade" }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["security-status", group.id] });
+      void queryClient.invalidateQueries({ queryKey: ["security-actions", group.id] });
+    },
+  });
+  const pauseDMsMut = useMutation({
+    mutationFn: () => api.pauseDMs({ token, groupId: group.id, durationMinutes: 60, reason: "Alerta de atividade" }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["security-status", group.id] });
+      void queryClient.invalidateQueries({ queryKey: ["security-actions", group.id] });
+    },
+  });
+  if (!status?.canView || (status.alerts.length === 0 && status.actions.length === 0)) return null;
+  const invitesPaused = status.actions.some((a) => a.type === "pause_invites");
+  const dmsPaused = status.actions.some((a) => a.type === "pause_dms");
+  return (
+    <div role="alert" className="mx-3 mt-2 rounded-lg px-3 py-2.5 bg-amber-500/10 border border-amber-500/40 text-xs text-amber-100 flex items-start justify-between gap-3 shrink-0">
+      <div className="leading-relaxed min-w-0">
+        {status.alerts.map((a) => (
+          <p key={a.kind}>
+            <strong>⚠️ Atividade incomum:</strong>{" "}
+            {a.kind === "join_burst"
+              ? `${a.count} entradas no grupo nos últimos ${a.windowMinutes} min.`
+              : `${a.count} DMs entre membros que não são amigos nos últimos ${a.windowMinutes} min.`}
+          </p>
+        ))}
+        {status.actions.map((a) => (
+          <p key={a.id}>
+            <strong>⏸️ {a.type === "pause_invites" ? "Convites pausados" : "DMs pausadas"}</strong> até{" "}
+            {new Date(a.until).toLocaleString("pt-BR")}
+            {a.reason ? ` — ${a.reason}` : ""}
+          </p>
+        ))}
+      </div>
+      <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+        {!invitesPaused && status.alerts.some((a) => a.kind === "join_burst") && (
+          <button type="button" disabled={pauseInvitesMut.isPending} onClick={() => pauseInvitesMut.mutate()} className="px-2 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold disabled:opacity-50">
+            Pausar convites 1h
+          </button>
+        )}
+        {!dmsPaused && status.alerts.some((a) => a.kind === "dm_burst") && (
+          <button type="button" disabled={pauseDMsMut.isPending} onClick={() => pauseDMsMut.mutate()} className="px-2 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold disabled:opacity-50">
+            Pausar DMs 1h
+          </button>
+        )}
+        <button type="button" onClick={onOpenSecurity} className="px-2 py-1.5 rounded bg-white/5 hover:bg-white/10 border border-amber-500/30 font-semibold">
+          Ver segurança
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Abas das Config. do servidor (sidebar estilo Discord, 1.0.14). Membros, Registro de Auditoria e Banimentos chegam na 1.0.16 (P0-6/P0-2/P0-3). AutoMod, Segurança e Comandos chegam no Pacote 3 (P0-5/art. 30/art. 32). */
+// ---------------------------------------------------------------------------
+// Config. de notificação do servidor (1.0.16 — Pacote 7, menu do
+// servidor): silenciar o grupo (com durações), nível de notificação do
+// grupo e ocultar canais silenciados. As mesmas actions do menu de botão
+// direito (setGroupMute / setGroupNotifications / setHideMutedChannels).
+// ---------------------------------------------------------------------------
+function ServerNotificationModal({
+  group,
+  onClose,
+  onSetMute,
+  onSetNotifications,
+  onToggleHideMuted,
+  onToggleSuppressRoleMentions,
+}: {
+  group: Group;
+  onClose: () => void;
+  onSetMute: (mutedUntil: number | null) => void;
+  onSetNotifications: (level: "all" | "mentions" | "none") => void;
+  onToggleHideMuted: () => void;
+  onToggleSuppressRoleMentions: () => void;
+}) {
+  const now = Date.now();
+  const isMuted = group.mySettings?.mutedUntil !== null && (group.mySettings?.mutedUntil ?? 0) > now;
+  const DURATIONS: { label: string; ms: number | null }[] = [
+    { label: "15 minutos", ms: 15 * 60_000 },
+    { label: "1 hora", ms: 60 * 60_000 },
+    { label: "8 horas", ms: 8 * 60 * 60_000 },
+    { label: "24 horas", ms: 24 * 60 * 60_000 },
+    // "Até eu reativar": sem duração no contrato (mutedUntil é um
+    // timestamp ou null) — usa 10 anos como "indefinido" prático.
+    { label: "Até eu reativar", ms: 10 * 365 * 24 * 60 * 60_000 },
+  ];
+  return (
+    <Modal title={`🔔 Notificações — ${group.name}`} onClose={onClose}>
+      <div className="space-y-5">
+        <section className="space-y-2">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Silenciar servidor</h4>
+          {isMuted && (
+            <p className="text-xs text-[var(--dim)]">
+              Silenciado até {new Date(group.mySettings?.mutedUntil ?? 0).toLocaleString("pt-BR")}.
+            </p>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            {DURATIONS.map((d) => (
+              <button key={d.label} type="button" onClick={() => onSetMute(Date.now() + (d.ms ?? 0))} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
+                {d.label}
+              </button>
+            ))}
+            <button type="button" onClick={() => onSetMute(null)} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs">
+              {isMuted ? "🔊 Ativar som" : "🔊 Ativar som ✓"}
+            </button>
+          </div>
+        </section>
+        <section className="space-y-2">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Nível de notificação</h4>
+          <div className="space-y-1">
+            {([
+              ["all", "Todas as mensagens", "Você é notificado de tudo que acontece no grupo."],
+              ["mentions", "Somente menções", "Só quando alguém mencionar você, um cargo seu ou @everyone/@here."],
+              ["none", "Nada", "Nenhuma notificação deste grupo."],
+            ] as const).map(([level, label, desc]) => (
+              <button
+                key={level}
+                type="button"
+                onClick={() => onSetNotifications(level)}
+                className={`w-full text-left px-3 py-2 rounded-xl border ${group.mySettings?.notifications === level ? "bg-[var(--accent)]/10 border-[var(--accent)]/40" : "bg-black/30 border-[var(--border)] hover:bg-white/5"}`}
+              >
+                <span className="block text-sm font-semibold">
+                  {label}
+                  {group.mySettings?.notifications === level ? " ✓" : ""}
+                </span>
+                <span className="block text-[11px] text-[var(--dim)] mt-0.5">{desc}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+        <section className="space-y-2">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Canais</h4>
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={group.mySettings?.hideMutedChannels ?? false}
+            onClick={onToggleHideMuted}
+            className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border border-[var(--border)] bg-black/30 text-left"
+          >
+            <span>
+              <span className="block text-sm font-semibold">🙈 Ocultar canais silenciados</span>
+              <span className="block text-[11px] text-[var(--dim)] mt-0.5">Canais que você silenciou somem da lista de canais deste grupo.</span>
+            </span>
+            <span className={`relative w-11 h-6 rounded-full shrink-0 transition ${(group.mySettings?.hideMutedChannels ?? false) ? "bg-[var(--accent)]" : "bg-white/15"}`}>
+              <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${(group.mySettings?.hideMutedChannels ?? false) ? "left-[22px]" : "left-0.5"}`} />
+            </span>
+          </button>
+        </section>
+        <section className="space-y-2">
+          <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Menções de cargo</h4>
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={group.mySettings?.suppressRoleMentions ?? false}
+            onClick={onToggleSuppressRoleMentions}
+            className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border border-[var(--border)] bg-black/30 text-left"
+          >
+            <span>
+              <span className="block text-sm font-semibold">🔕 Suprimir pings de @cargo</span>
+              <span className="block text-[11px] text-[var(--dim)] mt-0.5">Menções de cargos seus e @everyone/@here não chegam na aba Menções deste grupo. Menções diretas a você continuam chegando.</span>
+            </span>
+            <span className={`relative w-11 h-6 rounded-full shrink-0 transition ${(group.mySettings?.suppressRoleMentions ?? false) ? "bg-[var(--accent)]" : "bg-white/15"}`}>
+              <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${(group.mySettings?.suppressRoleMentions ?? false) ? "left-[22px]" : "left-0.5"}`} />
+            </span>
+          </button>
+        </section>
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Diretório de Apps (1.0.16 — Pacote 7): os apps instalados no grupo
+// (comandos via listGroupCommands) + "Usar" (insere "/comando" no chat).
+// Instalar app novo é pelo portal do desenvolvedor (OAuth2) — o botão
+// leva para lá. Sem apps instalados, o estado vazio é honesto.
+// ---------------------------------------------------------------------------
+function AppsDirectoryModal({
+  groupId,
+  groupName,
+  token,
+  notify,
+  onClose,
+  onUseCommand,
+  onOpenDevPortal,
+}: {
+  groupId: string;
+  groupName: string;
+  token: string;
+  notify: (msg: string) => void;
+  onClose: () => void;
+  onUseCommand: (name: string) => void;
+  onOpenDevPortal: () => void;
+}) {
+  const commandsQuery = useQuery({
+    queryKey: ["group-commands", groupId],
+    queryFn: () => api.listGroupCommands({ groupId, token }),
+  });
+  const commands = commandsQuery.data?.commands ?? [];
+  const apps = new Map<string, { appName: string; commands: { id: string; name: string; description: string }[] }>();
+  for (const c of commands) {
+    const entry = apps.get(c.appId) ?? { appName: c.appName, commands: [] };
+    entry.commands.push({ id: c.id, name: c.name, description: c.description });
+    apps.set(c.appId, entry);
+  }
+  return (
+    <Modal title={`▦ Diretório de Apps — ${groupName}`} onClose={onClose}>
+      <div className="space-y-3">
+        {commandsQuery.isPending ? (
+          <p className="text-xs text-[var(--dim)]">Carregando apps instalados…</p>
+        ) : commandsQuery.isError ? (
+          <p className="text-xs text-rose-300">Não foi possível carregar os apps instalados.</p>
+        ) : apps.size === 0 ? (
+          <p className="text-xs text-[var(--dim)] leading-relaxed">
+            Nenhum app instalado neste grupo ainda. Os apps chegam aqui por OAuth2, no portal do desenvolvedor.
+          </p>
+        ) : (
+          [...apps.values()].map((app) => (
+            <section key={app.appName} className="rounded-xl border border-[var(--border)] bg-black/30 p-3 space-y-1.5">
+              <p className="text-sm font-bold">{app.appName}</p>
+              {app.commands.map((c) => (
+                <div key={c.id} className="flex items-center justify-between gap-2">
+                  <p className="text-xs min-w-0">
+                    <span className="font-semibold">/{c.name}</span>
+                    <span className="text-[var(--dim)]"> — {c.description || "Sem descrição"}</span>
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onUseCommand(c.name)}
+                    className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[#BFE97A] text-xs font-semibold shrink-0"
+                  >
+                    Usar
+                  </button>
+                </div>
+              ))}
+            </section>
+          ))
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            onOpenDevPortal();
+            notify("🧑‍💻 Portal do desenvolvedor aberto.");
+          }}
+          className={btnGhost}
+        >
+          🧑‍💻 Abrir portal do desenvolvedor
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+type ServerSettingsTab =
+  | "overview"
+  | "invites"
+  | "roles"
+  | "tags"
+  | "transfer"
+  | "reports"
+  | "delete"
+  | "members"
+  | "audit"
+  | "bans"
+  | "automod"
+  | "security"
+  | "commands"
+  // Pacote 7 (1.0.16): shell completo das Config. do servidor, na ordem
+  // da inspeção (seção 11) — Tag, Engajamento, Vantagens de Impulso,
+  // Emoji, Figurinhas, Efeitos sonoros, Acesso, Integrações, Habilitar
+  // comunidade e Modelo do servidor.
+  | "tag"
+  | "engagement"
+  | "boosts"
+  | "emoji"
+  | "stickers"
+  | "soundboard"
+  | "access"
+  | "integrations"
+  | "community"
+  | "template"
+  // Pacote 9 (1.0.16 — P1-1): Onboarding — "Canais e Cargos" (aba
+  // para trocar as respostas depois) + configuração das perguntas.
+  | "onboarding"
+  // Pacote 10 (1.0.16 — P1-12): Análises do Servidor (básicas, sem o
+  // limite de 500 membros do Discord e sem localização).
+  | "analytics";
 type UpdateStatus = "idle" | "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
 
 function SystemSettings({
@@ -16014,6 +24065,13 @@ function SystemSettings({
   onSaveAbout,
   savingAbout,
   lgpd,
+  textSize,
+  onTextSize,
+  reduceMotion,
+  onToggleReduceMotion,
+  highContrast,
+  onToggleHighContrast,
+  onOpenDevPortal,
 }: {
   tab: SettingsTab;
   onTab: (t: SettingsTab) => void;
@@ -16070,17 +24128,37 @@ function SystemSettings({
   /** Bloco LGPD do estado (versão da política, DPO e registro de
    * consentimento da conta); null enquanto o estado carrega. */
   lgpd: State["lgpd"] | null;
+  /** Acessibilidade (Pacote 7): tamanho do texto, movimento reduzido e
+   * alto contraste — prefs pessoais em localStorage, aplicadas no
+   * container raiz do app. */
+  textSize: "normal" | "grande" | "extra";
+  onTextSize: (t: "normal" | "grande" | "extra") => void;
+  reduceMotion: boolean;
+  onToggleReduceMotion: () => void;
+  highContrast: boolean;
+  onToggleHighContrast: () => void;
+  /** Abre o portal do desenvolvedor (aba "Desenvolvedor"). */
+  onOpenDevPortal: () => void;
 }) {
   const tabs: { id: SettingsTab; label: string }[] = [
     // "Geral" só existe no app instalado — no web não há inicialização
     // com o Windows nem login persistente do app para configurar aqui.
     ...(isDesktop ? [{ id: "general" as const, label: "⚙️ Geral" }] : []),
-    { id: "account", label: "👤 Minha Conta" },
+    { id: "account", label: "👤 Conta" },
+    { id: "privacy", label: "🔒 Dados e privacidade" },
+    { id: "messages", label: "💬 Permissões de mensagens" },
+    { id: "notifications", label: "🔔 Notificações" },
     { id: "voice", label: "🎙️ Voz e Vídeo" },
     { id: "appearance", label: "🎨 Aparência" },
-    { id: "privacy", label: "🔒 Privacidade" },
+    { id: "accessibility", label: "♿ Acessibilidade" },
+    { id: "system", label: "⌨️ Sistema" },
+    { id: "language", label: "🌐 Idioma e Horário" },
+    { id: "activity", label: "🎮 Privacidade nas atividades" },
+    { id: "connections", label: "🔗 Apps conectados" },
     { id: "updates", label: "🔄 Atualizações" },
   ];
+  // "Sair" com confirmação em dois passos (Pacote 7).
+  const [confirmLogout, setConfirmLogout] = useState(false);
   const updateStatusText =
     updateStatus === "idle"
       ? "Ainda não verificado nesta sessão — o app verifica sozinho logo depois de abrir."
@@ -16123,9 +24201,41 @@ function SystemSettings({
             </button>
           ))}
           <div className="flex-1" />
+          <button
+            type="button"
+            onClick={() => { onClose(); onOpenDevPortal(); }}
+            className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--dim)] hover:bg-white/5 hover:text-white"
+          >
+            🧑‍💻 Desenvolvedor
+          </button>
+          {confirmLogout ? (
+            <div className="space-y-1.5 px-1 py-1">
+              <p className="text-xs text-rose-300 font-semibold px-2">Sair da conta?</p>
+              <div className="flex gap-1.5">
+                <button type="button" onClick={onLogout} className="flex-1 px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
+                  Sim, sair
+                </button>
+                <button type="button" onClick={() => setConfirmLogout(false)} className="flex-1 px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button type="button" onClick={() => setConfirmLogout(true)} className="w-full text-left px-3 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/10">
+              🚪 Sair
+            </button>
+          )}
           <button type="button" onClick={onClose} className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--dim)] hover:bg-white/5 hover:text-white">
             ✕ Fechar <span className="text-[11px]">(Esc)</span>
           </button>
+          <div className="px-3 pt-2 pb-1 text-[11px] text-[var(--dim)] space-y-1 border-t border-[var(--border)]">
+            <p>FinFo v{appVersion ?? "…"}</p>
+            <p className="flex gap-2">
+              <a href="/privacidade" target="_blank" rel="noreferrer" className="hover:underline">Política de privacidade</a>
+              <span>·</span>
+              <a href="/termos" target="_blank" rel="noreferrer" className="hover:underline">Termos</a>
+            </p>
+          </div>
         </aside>
         <div className="flex-1 min-w-0 overflow-y-auto custom-scroll p-5">
           {tab === "general" && (
@@ -16332,6 +24442,13 @@ function SystemSettings({
               </section>
 
               <section className="space-y-3">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Entrada de voz</h5>
+                <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+                  O FinFo usa detecção de voz automática (atividade de voz). Apertar para falar (PTT) chega na 1.1.0. Não há teste de microfone nem ajuste de sensibilidade de entrada — o cancelamento de eco já vem ligado na captura.
+                </p>
+              </section>
+
+              <section className="space-y-3">
                 <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Sons de entrada e saída</h5>
                 <button
                   type="button"
@@ -16440,6 +24557,9 @@ function SystemSettings({
                   </button>
                 ))}
               </div>
+              <p className="text-[11px] text-[var(--dim)] px-1 leading-relaxed">
+                Só existe o tema escuro no FinFo (proposta Clean, 1.0.9 — o verde é o único destaque). Não há temas Claro, Cinza nem Ônix, e o modo streamer não existe.
+              </p>
               <section className="space-y-3">
                 <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Efeitos de Powers no chat</h5>
                 <button
@@ -16469,6 +24589,22 @@ function SystemSettings({
               onOpenAccount={() => onTab("account")}
             />
           )}
+          {tab === "messages" && <MessagesPermissionsPanel token={token} notify={notify} />}
+          {tab === "notifications" && <NotificationsPanel voice={voice} />}
+          {tab === "accessibility" && (
+            <AccessibilityPanel
+              textSize={textSize}
+              onTextSize={onTextSize}
+              reduceMotion={reduceMotion}
+              onToggleReduceMotion={onToggleReduceMotion}
+              highContrast={highContrast}
+              onToggleHighContrast={onToggleHighContrast}
+            />
+          )}
+          {tab === "system" && <SystemShortcutsPanel />}
+          {tab === "language" && <LanguagePanel />}
+          {tab === "activity" && <ActivityPrivacyPanel token={token} notify={notify} />}
+          {tab === "connections" && <ConnectionsPanel account={account} token={token} notify={notify} onOpenDevPortal={() => { onClose(); onOpenDevPortal(); }} />}
           {tab === "updates" && (
             <div className="space-y-6">
               <div>
@@ -16540,6 +24676,492 @@ function SystemSettings({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Permissões de mensagens (1.0.16 — Pacote 7): quem eu
+// bloqueei/ignorei (com desbloqueio) + o estado honesto do resto —
+// filtros de conteúdo e spam são do AutoMod do servidor (não há filtro
+// por usuário), DMs e pedidos de amizade não têm configuração por
+// usuário no FinFo.
+// ---------------------------------------------------------------------------
+function MessagesPermissionsPanel({ token, notify }: { token: string; notify: (msg: string) => void }) {
+  const blocksQuery = useQuery({
+    queryKey: ["my-blocks"],
+    queryFn: () => api.listBlocks({ token }),
+  });
+  const unblockMut = useMutation({
+    mutationFn: async (targetUserId: string) => api.unblockUser({ targetUserId, token }),
+    onSuccess: () => {
+      void blocksQuery.refetch();
+      notify("Usuário desbloqueado.");
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : "Não foi possível desbloquear."),
+  });
+  const blocks = blocksQuery.data?.blocks ?? [];
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">💬 Permissões de mensagens</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">Quem pode falar com você e o que é filtrado.</p>
+      </div>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Bloqueados e ignorados</h5>
+        {blocksQuery.isPending ? (
+          <p className="text-xs text-[var(--dim)]">Carregando…</p>
+        ) : blocks.length === 0 ? (
+          <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+            Você não bloqueou nem ignorou ninguém. Para bloquear alguém, clique com o botão direito no nome dele e escolha Bloquear (ou Ignorar, que só esconde para você).
+          </p>
+        ) : (
+          <div className="space-y-1.5">
+            {blocks.map((b) => (
+              <div key={b.targetUserId} className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/30 border border-[var(--border)]">
+                <p className="text-xs min-w-0">
+                  <span className="font-semibold">{b.name}</span>
+                  <span className="text-[var(--dim)]"> @{b.username} · {b.kind === "block" ? "bloqueado" : "ignorado"}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => unblockMut.mutate(b.targetUserId)}
+                  disabled={unblockMut.isPending}
+                  className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-xs shrink-0 disabled:opacity-50"
+                >
+                  Desbloquear
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <p className="text-[11px] text-[var(--dim)] px-1">Bloquear também recusa as mensagens privadas, os pedidos de amizade, as chamadas e os pedidos de transmissão dessa pessoa. Ignorar só esconde para você.</p>
+      </section>
+      <section className="space-y-2">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Filtros de conteúdo e spam</h5>
+        <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+          O FinFo não tem filtro de conteúdo por usuário — o filtro é o AutoMod de cada grupo (Config. do servidor → AutoMod), configurado pelo admin.
+        </p>
+      </section>
+      <section className="space-y-2">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Mensagens diretas e pedidos de amizade</h5>
+        <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+          Qualquer membro de um grupo em comum pode te mandar mensagem direta ou pedido de amizade — não há uma configuração de "só amigos" no FinFo. Para não receber de alguém específico, bloqueie a pessoa acima.
+        </p>
+      </section>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Notificações (1.0.16 — Pacote 7): visão geral, sons com
+// prévia (os sons de voz), insígnias e e-mail. Os níveis por grupo ficam
+// no sino do cabeçalho do chat e no menu do servidor.
+// ---------------------------------------------------------------------------
+function NotificationsPanel({ voice }: { voice: VoiceApi }) {
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">🔔 Notificações</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">Como o FinFo te avisa — sons, selos e o nível de cada grupo.</p>
+      </div>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Visão geral</h5>
+        <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+          O nível de notificação é por grupo (Todas as mensagens, Somente menções ou Nada) e fica no sino do cabeçalho do chat ou em Config. de notificação no menu do servidor. Canais silenciados individualmente param de notificar — o sino do canal fica em Config. de notificação, no cabeçalho.
+        </p>
+      </section>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Sons</h5>
+        <button
+          type="button"
+          onClick={voice.toggleVoiceSounds}
+          aria-pressed={voice.voiceSounds}
+          className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
+            voice.voiceSounds ? "bg-[var(--accent)]/10 border-[var(--accent)]/30" : "bg-black/30 border-[var(--border)]"
+          }`}
+        >
+          <span>
+            <span className="block text-sm font-semibold">🔔 Sons de entrada/saída da voz</span>
+            <span className="block text-[11px] text-[var(--dim)] mt-0.5">Toca um som quando alguém entra ou sai da voz. Não toca quando você está ensurdecido.</span>
+          </span>
+          <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-[#BFE97A]" : "text-[var(--dim)]"}`}>
+            {voice.voiceSounds ? "Ligados" : "Desligados"}
+          </span>
+        </button>
+        <div className="grid grid-cols-1 gap-3">
+          <div>
+            <label htmlFor="notif-join-sound" className="block text-xs font-semibold mb-1">Som de entrada (alguém entra na voz)</label>
+            <div className="flex gap-2">
+              <select
+                id="notif-join-sound"
+                aria-label="Som de entrada da voz"
+                value={voice.joinSound}
+                onChange={(e) => voice.setJoinSound(e.target.value)}
+                disabled={!voice.voiceSounds}
+                className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+              >
+                {VOICE_CUE_SOUNDS.map((s) => (
+                  <option key={s.id} value={s.id}>{s.label}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => voice.previewVoiceCue("join")}
+                disabled={!voice.voiceSounds || voice.joinSound === "none"}
+                title="Ouvir o som de entrada escolhido"
+                className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] text-sm disabled:opacity-40"
+              >
+                ▶️ Ouvir
+              </button>
+            </div>
+          </div>
+          <div>
+            <label htmlFor="notif-leave-sound" className="block text-xs font-semibold mb-1">Som de saída (alguém sai da voz)</label>
+            <div className="flex gap-2">
+              <select
+                id="notif-leave-sound"
+                aria-label="Som de saída da voz"
+                value={voice.leaveSound}
+                onChange={(e) => voice.setLeaveSound(e.target.value)}
+                disabled={!voice.voiceSounds}
+                className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+              >
+                {VOICE_CUE_SOUNDS.map((s) => (
+                  <option key={s.id} value={s.id}>{s.label}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => voice.previewVoiceCue("leave")}
+                disabled={!voice.voiceSounds || voice.leaveSound === "none"}
+                title="Ouvir o som de saída escolhido"
+                className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-[var(--border)] text-sm disabled:opacity-40"
+              >
+                ▶️ Ouvir
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section className="space-y-2">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Insígnias</h5>
+        <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+          O FinFo mostra o selo de salas não lidas na Caixa de Entrada (topo da janela) e o selo de notificações pendentes no sino do cabeçalho do chat. Não há insígnia por grupo no trilho.
+        </p>
+      </section>
+      <section className="space-y-2">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">E-mail</h5>
+        <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+          O FinFo não envia notificações por e-mail — os avisos aparecem dentro do app.
+        </p>
+      </section>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Acessibilidade (1.0.16 — Pacote 7): tamanho do texto
+// (reescala as vars --text-* do Tailwind), movimento reduzido e alto
+// contraste — todos reais, aplicados no container raiz. Densidade e
+// texto-para-voz são honestos "não tem".
+// ---------------------------------------------------------------------------
+function AccessibilityPanel({
+  textSize,
+  onTextSize,
+  reduceMotion,
+  onToggleReduceMotion,
+  highContrast,
+  onToggleHighContrast,
+}: {
+  textSize: "normal" | "grande" | "extra";
+  onTextSize: (t: "normal" | "grande" | "extra") => void;
+  reduceMotion: boolean;
+  onToggleReduceMotion: () => void;
+  highContrast: boolean;
+  onToggleHighContrast: () => void;
+}) {
+  const toggle = (label: string, desc: string, checked: boolean, onToggle: () => void, ariaLabel: string) => (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      onClick={onToggle}
+      className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border border-[var(--border)] bg-black/30 text-left"
+    >
+      <span>
+        <span className="block text-sm font-semibold">{label}</span>
+        <span className="block text-[11px] text-[var(--dim)] mt-0.5">{desc}</span>
+      </span>
+      <span className={`relative w-11 h-6 rounded-full shrink-0 transition ${checked ? "bg-[var(--accent)]" : "bg-white/15"}`}>
+        <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${checked ? "left-[22px]" : "left-0.5"}`} />
+      </span>
+    </button>
+  );
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">♿ Acessibilidade</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">Leitura, movimento e contraste — as escolhas ficam salvas neste navegador.</p>
+      </div>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Tamanho do texto</h5>
+        <div className="flex gap-1.5" role="group" aria-label="Tamanho do texto">
+          {([
+            ["normal", "Normal"],
+            ["grande", "Grande"],
+            ["extra", "Extra grande"],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => onTextSize(id)}
+              aria-pressed={textSize === id}
+              className={`flex-1 px-3 py-2 rounded-xl border text-sm font-semibold ${
+                textSize === id ? "bg-[var(--accent)]/10 border-[var(--accent)]/40" : "bg-black/30 border-[var(--border)] hover:bg-white/5"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="text-[11px] text-[var(--dim)] px-1">Vale para todo o app — chat, lista de membros e menus.</p>
+      </section>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Movimento e contraste</h5>
+        {toggle("Movimento reduzido", "Desliga as animações do app (gradientes, pulsos e transições).", reduceMotion, onToggleReduceMotion, "Movimento reduzido")}
+        {toggle("Alto contraste", "Clareia os textos e as bordas para facilitar a leitura.", highContrast, onToggleHighContrast, "Alto contraste")}
+      </section>
+      <section className="space-y-2">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Densidade visual e texto-para-voz</h5>
+        <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+          O FinFo tem uma densidade só (a do layout aprovado) — não há modo compacto. Texto-para-voz (ler mensagens em voz alta) ainda não existe no FinFo.
+        </p>
+      </section>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Sistema (1.0.16 — Pacote 7): atalhos de teclado PADRÃO
+// do FinFo — só os que existem de verdade. Atalhos personalizados não
+// existem no navegador.
+// ---------------------------------------------------------------------------
+function SystemShortcutsPanel() {
+  const SHORTCUTS: [string, string][] = [
+    ["Ctrl+K", "Troca rápida — pular para grupo, DM ou canal"],
+    ["Enter", "Enviar a mensagem"],
+    ["Esc", "Fechar menus, painéis e o seletor de emoji"],
+    ["@", "Mencionar um membro (digite @ no chat)"],
+    ["/", "Usar um comando de app (digite / no chat)"],
+    ["Ctrl+V", "Colar um print no chat"],
+  ];
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">⌨️ Sistema</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">Atalhos de teclado do FinFo.</p>
+      </div>
+      <section className="space-y-1.5">
+        {SHORTCUTS.map(([keys, desc]) => (
+          <div key={keys} className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-black/30 border border-[var(--border)] text-xs">
+            <span className="text-[var(--dim)]">{desc}</span>
+            <kbd className="font-mono font-bold bg-white/10 rounded px-2 py-0.5 shrink-0">{keys}</kbd>
+          </div>
+        ))}
+      </section>
+      <p className="text-xs text-[var(--dim)] px-1 leading-relaxed">
+        Atalhos personalizados não existem no FinFo — no navegador não há como registrar combinações próprias.
+      </p>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Idioma e Horário (1.0.16 — Pacote 7): só pt-BR, formato
+// 24h. Sem seletor morto — é informativo até haver outro idioma.
+// ---------------------------------------------------------------------------
+function LanguagePanel() {
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">🌐 Idioma e Horário</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">O idioma e o formato de hora do seu FinFo.</p>
+      </div>
+      <section className="space-y-1.5">
+        <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] text-xs">
+          <span className="text-[var(--dim)]">Idioma</span>
+          <span className="font-semibold">Português (Brasil)</span>
+        </div>
+        <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] text-xs">
+          <span className="text-[var(--dim)]">Formato de hora</span>
+          <span className="font-semibold">24 horas</span>
+        </div>
+      </section>
+      <p className="text-xs text-[var(--dim)] px-1 leading-relaxed">
+        O FinFo só existe em português (Brasil) e usa o formato de 24 horas. Outros idiomas e o formato de 12 horas chegam junto com a internacionalização — não há opção para trocar por enquanto.
+      </p>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Privacidade nas atividades (1.0.16 — Pacote 7): o que
+// eu compartilho (Rich Presence — jogo/atividade) e onde (todos os
+// grupos; não há escolha por grupo). Liga no setMyPresence existente.
+// ---------------------------------------------------------------------------
+function ActivityPrivacyPanel({ token, notify }: { token: string; notify: (msg: string) => void }) {
+  const [name, setName] = useState("");
+  const [details, setDetails] = useState("");
+  const [stateText, setStateText] = useState("");
+  // Presença rica (1.0.16 — Pacote 10, P1-19): jogo e música em campo
+  // livre — sem detecção automática e sem Spotify: você digita.
+  const [game, setGame] = useState("");
+  const [music, setMusic] = useState("");
+  const [error, setError] = useState("");
+  const saveMut = useMutation({
+    mutationFn: async () =>
+      api.setMyPresence({
+        name: name.trim() || undefined,
+        details: details.trim() || undefined,
+        state: stateText.trim() || undefined,
+        game: game.trim() || undefined,
+        music: music.trim() || undefined,
+        token,
+      }),
+    onSuccess: () => {
+      setError("");
+      notify("🎮 Atividade atualizada — aparece na lista de membros.");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Não foi possível atualizar a atividade."),
+  });
+  const clearMut = useMutation({
+    mutationFn: async () => api.setMyPresence({ token }),
+    onSuccess: () => {
+      setName("");
+      setDetails("");
+      setStateText("");
+      setGame("");
+      setMusic("");
+      setError("");
+      notify("Atividade limpa — nada aparece na lista de membros.");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "Não foi possível limpar a atividade."),
+  });
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">🎮 Privacidade nas atividades</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">O que você compartilha sobre o que está fazendo.</p>
+      </div>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Que atividade eu compartilho</h5>
+        <div className="space-y-2">
+          <input value={name} onChange={(e) => setName(e.target.value.slice(0, 128))} placeholder="O que você está jogando/fazendo (ex.: Jogo da Velha)" aria-label="Atividade atual" className={inputCls} />
+          <input value={details} onChange={(e) => setDetails(e.target.value.slice(0, 128))} placeholder="Detalhes (opcional)" aria-label="Detalhes da atividade" className={inputCls} />
+          <input value={stateText} onChange={(e) => setStateText(e.target.value.slice(0, 128))} placeholder="Estado (opcional)" aria-label="Estado da atividade" className={inputCls} />
+          <input value={game} onChange={(e) => setGame(e.target.value.slice(0, 128))} placeholder="🎮 Jogo atual (campo livre, ex.: Tibia)" aria-label="Jogo atual" className={inputCls} />
+          <input value={music} onChange={(e) => setMusic(e.target.value.slice(0, 128))} placeholder="🎵 Música que estou ouvindo (campo livre)" aria-label="Música atual" className={inputCls} />
+        </div>
+        <p className="text-[11px] text-[var(--dim)] leading-relaxed">
+          O jogo e a música são campos livres — você digita o que está jogando/ouvindo. Não há detecção automática nem integração com o Spotify: nada é lido do seu computador.
+        </p>
+        {error && <p className="text-xs text-rose-300">{error}</p>}
+        <div className="flex gap-2 flex-wrap">
+          <button type="button" onClick={() => saveMut.mutate()} disabled={saveMut.isPending || (!name.trim() && !game.trim() && !music.trim())} className={btnPrimary}>
+            {saveMut.isPending ? "Salvando…" : "Compartilhar atividade"}
+          </button>
+          <button type="button" onClick={() => clearMut.mutate()} disabled={clearMut.isPending} className={btnGhost}>
+            Parar de compartilhar
+          </button>
+        </div>
+      </section>
+      <section className="space-y-2">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Onde eu compartilho</h5>
+        <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
+          A atividade aparece na lista de membros de <strong className="text-[var(--text)]">todos os grupos</strong> que você participa — não há escolha por grupo nem por jogo no FinFo. Atividades de apps (botões "Jogar" na voz) definem a presença sozinhas enquanto duram.
+        </p>
+      </section>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Configurações → Apps conectados (1.0.16 — Pacote 7): só a conexão
+// Google (o login do FinFo) + os aplicativos autorizados da plataforma
+// de dev (apps que você criou). Sem as 22 plataformas do Discord.
+// ---------------------------------------------------------------------------
+function ConnectionsPanel({
+  account,
+  token,
+  notify,
+  onOpenDevPortal,
+}: {
+  account: AccountInfo;
+  token: string;
+  notify: (msg: string) => void;
+  onOpenDevPortal: () => void;
+}) {
+  const appsQuery = useQuery({
+    queryKey: ["my-dev-apps"],
+    queryFn: () => api.listDevApps({ token }),
+  });
+  const apps = appsQuery.data?.apps ?? [];
+  return (
+    <div className="space-y-6">
+      <div>
+        <h4 className="font-bold text-base">🔗 Apps conectados</h4>
+        <p className="text-xs text-[var(--dim)] mt-0.5">Contas conectadas e aplicativos autorizados.</p>
+      </div>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Conexões</h5>
+        <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold">Google</p>
+            <p className="text-[11px] text-[var(--dim)] mt-0.5">
+              {account.provider === "google"
+                ? `Conectado — login por Google (${account.email ?? "sem e-mail"})`
+                : "Não conectado — esta conta entra por usuário e senha."}
+            </p>
+          </div>
+          <span className={`text-xs font-bold shrink-0 ${account.provider === "google" ? "text-[#BFE97A]" : "text-[var(--dim)]"}`}>
+            {account.provider === "google" ? "✓ Conectado" : "—"}
+          </span>
+        </div>
+        <p className="text-[11px] text-[var(--dim)] px-1 leading-relaxed">
+          O FinFo só tem uma conexão — o Google, usado no login. Não há Twitch, YouTube, Spotify nem as outras plataformas do Discord; conectar uma conta nova é na tela de login.
+        </p>
+      </section>
+      <section className="space-y-3">
+        <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Aplicativos autorizados</h5>
+        {appsQuery.isPending ? (
+          <p className="text-xs text-[var(--dim)]">Carregando…</p>
+        ) : apps.length === 0 ? (
+          <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)]">
+            Você não criou nenhum aplicativo na plataforma de dev do FinFo ainda.
+          </p>
+        ) : (
+          <div className="space-y-1.5">
+            {apps.map((a) => (
+              <div key={a.id} className="px-3 py-2 rounded-xl bg-black/30 border border-[var(--border)]">
+                <p className="text-xs font-semibold">{a.name}</p>
+                <p className="text-[11px] text-[var(--dim)] truncate">{a.description || "Sem descrição"}</p>
+              </div>
+            ))}
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            onOpenDevPortal();
+            notify("🧑‍💻 Portal do desenvolvedor aberto.");
+          }}
+          className={btnGhost}
+        >
+          🧑‍💻 Abrir portal do desenvolvedor
+        </button>
+      </section>
     </div>
   );
 }

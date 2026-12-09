@@ -261,6 +261,14 @@ export function UserContextMenu({
   myHighestRolePosition,
   canManageRoles,
   onToggleRole,
+  canKick,
+  canBan,
+  canTimeout,
+  isTimedOut,
+  onKick,
+  onBan,
+  onTimeout,
+  onRemoveTimeout,
 }: {
   x: number;
   y: number;
@@ -318,6 +326,18 @@ export function UserContextMenu({
   canManageRoles: boolean;
   /** Marca/desmarca um cargo no membro. */
   onToggleRole: (roleId: string) => void;
+  /** Moderação (1.0.16 — P0-3/P0-4): só aparecem as ações que o
+      usuário pode executar (o servidor reforça permissão +
+      hierarquia). Sem nenhuma, a seção nem renderiza. */
+  canKick?: boolean;
+  canBan?: boolean;
+  canTimeout?: boolean;
+  /** O membro já está em castigo (mostra "Remover castigo"). */
+  isTimedOut?: boolean;
+  onKick?: () => void;
+  onBan?: () => void;
+  onTimeout?: () => void;
+  onRemoveTimeout?: () => void;
 }) {
   // Nome sem o sufixo de cargo ("(Fundador)" não aparece na interface,
   // 1.0.14 — o selo de fundador vive no cartão de perfil).
@@ -426,6 +446,23 @@ export function UserContextMenu({
               </>
             )}
           </CtxSub>
+          {/* Moderação (1.0.16 — P0-3/P0-4): só as ações permitidas
+              aparecem; as demais nem são oferecidas (o servidor reforça
+              permissão + hierarquia, e nunca o dono nem a si mesmo). */}
+          {(canKick || canBan || canTimeout) && (
+            <>
+              <CtxSep />
+              {canTimeout && (
+                isTimedOut ? (
+                  <CtxItem onClick={() => onRemoveTimeout?.()}>⏱️ Remover castigo</CtxItem>
+                ) : (
+                  <CtxItem onClick={() => onTimeout?.()}>⏱️ Castigar…</CtxItem>
+                )
+              )}
+              {canKick && <CtxItem onClick={() => onKick?.()}>🚪 Expulsar</CtxItem>}
+              {canBan && <CtxItem onClick={() => onBan?.()}>🔨 Banir…</CtxItem>}
+            </>
+          )}
           <CtxSub label="➕ Convidar para o servidor" openLeft={openLeft}>
             {myGroups.length === 0 ? (
               <CtxCaption>Você não tem grupos para convidar.</CtxCaption>
@@ -511,6 +548,7 @@ export function GroupContextMenu({
   onReport,
   onLeave,
   onCopyInfo,
+  onOpenHub,
 }: {
   x: number;
   y: number;
@@ -535,6 +573,8 @@ export function GroupContextMenu({
   onReport: () => void;
   onLeave: () => void;
   onCopyInfo: (what: "id" | "name" | "invite" | "members") => void;
+  // Central do Servidor (1.0.16 — Pacote 10, P1-18).
+  onOpenHub: () => void;
 }) {
   const openLeft = x > window.innerWidth - 560;
   const now = Date.now();
@@ -555,6 +595,7 @@ export function GroupContextMenu({
   return (
     <ContextMenuShell x={x} y={y} label={`Opções do servidor ${group.name}`} onClose={onClose} estimatedHeight={560}>
       <CtxItem onClick={onMarkRead}>✓ Marcar como lida</CtxItem>
+      <CtxItem onClick={onOpenHub}>🏠 Central do Servidor</CtxItem>
       <CtxItem onClick={onCopyInvite}>🔗 Convidar para o servidor</CtxItem>
       <CtxSub label={`🔇 Silenciar servidor${isMuted ? " ✓" : ""}`} openLeft={openLeft}>
         {isMuted && <CtxCaption>Silenciado até {muteUntilLabel}.</CtxCaption>}
@@ -695,20 +736,56 @@ export function FolderContextMenu({
   x,
   y,
   folderName,
+  color,
   onClose,
   onRename,
   onDelete,
+  onSetColor,
+  onMarkRead,
 }: {
   x: number;
   y: number;
   folderName: string;
+  color: string | null;
   onClose: () => void;
   onRename: () => void;
   onDelete: () => void;
+  // Cor da pasta + marcar como lida (1.0.16 — Pacote 10, P1-16).
+  onSetColor: (color: string | null) => void;
+  onMarkRead: () => void;
 }) {
+  // Paleta de cores da pasta (mesma ideia do Discord: cor identifica a
+  // pasta no trilho). "Sem cor" volta ao cinza padrão.
+  const COLORS = ["#f43f5e", "#f59e0b", "#22c55e", "#38bdf8", "#a78bfa", "#ec4899"];
   return (
-    <ContextMenuShell x={x} y={y} label={`Opções da pasta ${folderName}`} onClose={onClose} estimatedHeight={160}>
+    <ContextMenuShell x={x} y={y} label={`Opções da pasta ${folderName}`} onClose={onClose} estimatedHeight={260}>
       <CtxItem onClick={onRename}>✏️ Renomear pasta</CtxItem>
+      <CtxItem onClick={onMarkRead}>✓ Marcar pasta como lida</CtxItem>
+      <CtxSep />
+      <CtxCaption>🎨 Cor da pasta</CtxCaption>
+      <div className="flex gap-1.5 px-3 py-1.5 flex-wrap">
+        {COLORS.map((c) => (
+          <button
+            key={c}
+            type="button"
+            onClick={() => onSetColor(c)}
+            title={`Cor ${c}`}
+            aria-label={`Cor da pasta ${c}`}
+            className={`w-6 h-6 rounded-full border-2 ${color === c ? "border-white" : "border-transparent"}`}
+            style={{ backgroundColor: c }}
+          />
+        ))}
+        <button
+          type="button"
+          onClick={() => onSetColor(null)}
+          title="Sem cor"
+          aria-label="Remover cor da pasta"
+          className={`w-6 h-6 rounded-full border-2 ${color === null ? "border-white" : "border-white/30"} bg-[var(--surface-3)] text-[10px]`}
+        >
+          ✕
+        </button>
+      </div>
+      <CtxSep />
       <CtxItem danger onClick={onDelete}>
         🗑️ Excluir pasta
       </CtxItem>

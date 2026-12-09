@@ -424,3 +424,38 @@
   width: 100%;
   aspect-ratio: auto;
 }
+
+/* Acessibilidade (1.0.16 — Pacote 7): o Tailwind v4 lê os tamanhos de
+   texto das vars --text-*; redefini-las no container raiz reescala
+   TODO o texto do app (não só o chat). Movimento reduzido zera
+   animações/transições; alto contraste clareia os cinzas. */
+.a11y-text-lg {
+  --text-xs: 14px; --text-xs--line-height: 18px;
+  --text-sm: 16px; --text-sm--line-height: 22px;
+  --text-base: 18px; --text-base--line-height: 26px;
+  --text-lg: 20px; --text-lg--line-height: 28px;
+  --text-xl: 24px; --text-xl--line-height: 32px;
+  --text-2xl: 28px; --text-2xl--line-height: 36px;
+}
+.a11y-text-xl {
+  --text-xs: 16px; --text-xs--line-height: 20px;
+  --text-sm: 18px; --text-sm--line-height: 24px;
+  --text-base: 20px; --text-base--line-height: 28px;
+  --text-lg: 24px; --text-lg--line-height: 32px;
+  --text-xl: 28px; --text-xl--line-height: 36px;
+  --text-2xl: 32px; --text-2xl--line-height: 40px;
+}
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+.high-contrast {
+  --text: #ffffff;
+  --dim: #c6cbd4;
+  --muted: #aeb4bf;
+  --border: #4a4f59;
+  --border-strong: #626874;
+}
