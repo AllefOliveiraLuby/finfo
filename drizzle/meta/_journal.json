@@ -176,6 +176,69 @@
    "when": 1796745600010,
    "tag": "0025_user_avatar_url",
    "breakpoints": true
+  },
+  {
+   "idx": 25,
+   "version": "6",
+   "when": 1796745600011,
+   "tag": "0026_channel_permissions",
+   "breakpoints": true
+  },
+  {
+   "idx": 26,
+   "version": "6",
+   "when": 1796745600012,
+   "tag": "0027_moderation",
+   "breakpoints": true
+  },
+  {
+   "idx": 27,
+   "version": "6",
+   "when": 1796745600013,
+   "tag": "0028_automod_security",
+   "breakpoints": true
+  },
+  {
+   "idx": 28,
+   "version": "6",
+   "when": 1796745600014,
+   "tag": "0029_server_rules_verification",
+   "breakpoints": true
+  },
+  {
+   "idx": 29,
+   "version": "6",
+   "when": 1796745600015,
+   "tag": "0030_channel_topic_role_mentionable",
+   "breakpoints": true
+  },
+  {
+   "idx": 30,
+   "version": "6",
+   "when": 1796745600016,
+   "tag": "0031_server_tag_engagement_emojis",
+   "breakpoints": true
+  },
+  {
+   "idx": 31,
+   "version": "6",
+   "when": 1796745600017,
+   "tag": "0032_threads_favorites_reminders_events",
+   "breakpoints": true
+  },
+  {
+   "idx": 32,
+   "version": "6",
+   "when": 1796745600018,
+   "tag": "0033_pacote9_onboarding_webhooks_stage_spoiler_join_welcome",
+   "breakpoints": true
+  },
+  {
+   "idx": 33,
+   "version": "6",
+   "when": 1796745600019,
+   "tag": "0034_pacote10_templates_vanity_folders_collapse",
+   "breakpoints": true
   }
  ]
 }
