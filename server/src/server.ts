@@ -11,7 +11,7 @@
 //   presença + sinalização, como antes. A TELA (Go Live) usa o SFU LiveKit
 //   quando configurado (POST /livekit/token) e cai para P2P quando não.
 import { join } from "node:path";
-import { Actions, sweepTemporaryMembers } from "./actions";
+import { Actions, canPublishInStage, sweepTemporaryMembers } from "./actions";
 import { db } from "./db";
 import { POWERS_CATALOG } from "./powers";
 import * as schema from "./schema";
@@ -406,6 +406,13 @@ const server = Bun.serve<{ connId: string }>({
           .where(and(eq(schema.members.groupId, voiceRoom.groupId), eq(schema.members.userId, user.id)));
         if (!memberRows[0]) return json({ error: "Você não é membro deste grupo." }, 403);
         if (wantsPublish) {
+          // 1.0.16 (Pacote 9 — P1-3): no palco, só orador ou
+          // moderador publica — a plateia recebe só assinatura, mesmo
+          // com presença fresca na voz (o token de espectador não
+          // publica nada).
+          if (voiceRoom.type === "stage" && !(await canPublishInStage(user.id, roomId))) {
+            return json({ error: "Na plateia do palco, só oradores transmitem. Peça para falar levantando a mão." }, 403);
+          }
           // 1.0.12: publicar exige presença fresca na voz com aquele
           // peerId OU uma sessão de compartilhamento fresca criada pelo
           // próprio usuário (startShareSession) — o direito continua
@@ -453,6 +460,64 @@ const server = Bun.serve<{ connId: string }>({
 
     if (req.method === "POST" && url.pathname === "/actions") {
       return handleAction(req);
+    }
+
+    // Webhooks (1.0.16 — Pacote 9, P1-2): POST /webhooks/:id/:token
+    // aceita o formato do Discord (content, embeds, username,
+    // avatar_url) e publica a mensagem no canal do webhook. Não é
+    // uma action — não tem sessão de usuário; o token da URL é o
+    // segredo. Id ou token errado responde 404 sem revelar qual
+    // errou. O avatar_url é aceito e ignorado (o FinFo mostra o
+    // peão 🔗 nas mensagens de webhook); embeds viram linhas de
+    // texto (título em negrito + descrição).
+    if (req.method === "POST" && url.pathname.startsWith("/webhooks/")) {
+      const parts = url.pathname.split("/").filter(Boolean);
+      if (parts.length === 3) {
+        const [, webhookId, token] = parts as [string, string, string];
+        try {
+          let body: unknown;
+          try {
+            body = await req.json();
+          } catch {
+            return json({ error: "Corpo da requisição inválido (esperado JSON)." }, 400);
+          }
+          const data = (body ?? {}) as { content?: unknown; embeds?: unknown; username?: unknown; avatar_url?: unknown };
+          const hook = (await db.select().from(schema.webhooks).where(eq(schema.webhooks.id, webhookId)))[0];
+          if (!hook || hook.token !== token) return json({ error: "Webhook não encontrado." }, 404);
+          const content = typeof data.content === "string" ? data.content.trim() : "";
+          const embeds = Array.isArray(data.embeds) ? data.embeds.slice(0, 10) : [];
+          const embedLines: string[] = [];
+          for (const e of embeds) {
+            if (!e || typeof e !== "object") continue;
+            const em = e as { title?: unknown; description?: unknown };
+            if (typeof em.title === "string" && em.title.trim()) embedLines.push(`**${em.title.trim().slice(0, 256)}**`);
+            if (typeof em.description === "string" && em.description.trim()) embedLines.push(em.description.trim().slice(0, 2000));
+          }
+          const text = [content, ...embedLines].filter(Boolean).join("\n").slice(0, 4000);
+          if (!text) return json({ error: "Envie content ou embeds." }, 400);
+          const room = (await db.select().from(schema.rooms).where(eq(schema.rooms.id, hook.channelId)))[0];
+          if (!room) return json({ error: "Canal do webhook não encontrado." }, 404);
+          const username =
+            typeof data.username === "string" && data.username.trim()
+              ? data.username.trim().slice(0, 80)
+              : hook.name;
+          const inserted = await db
+            .insert(schema.messages)
+            .values({
+              roomId: hook.channelId,
+              senderId: `webhook-${hook.id}`,
+              senderName: username,
+              pawn: "🔗",
+              magic: null,
+              text,
+              createdAt: Date.now(),
+            })
+            .returning({ id: schema.messages.id });
+          return json({ ok: true, id: inserted[0]?.id ?? null, channelId: hook.channelId });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : "Erro interno." }, 400);
+        }
+      }
     }
 
     // OAuth2 da Plataforma de Desenvolvedores (Fase 1): consentimento,

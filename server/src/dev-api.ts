@@ -211,6 +211,15 @@ function publicGroup(g: GroupRow): { id: string; name: string; icon: string; isS
   return { id: g.id, name: g.name, icon: g.icon, isSupreme: g.isSupreme === 1 };
 }
 
+// Nome sem o sufixo de cargo ("Nome (Fundador)" -> "Nome", 1.0.14).
+// Espelho local do stripRoleSuffix de actions.ts: o sufixo continua no
+// banco nas linhas legadas, mas nunca aparece na interface nem em
+// mensagens novas (1.0.16, correção do print do Allef).
+function stripRoleSuffix(name: string): string {
+  const idx = name.indexOf(" (");
+  return (idx >= 0 ? name.slice(0, idx) : name).trim();
+}
+
 function publicMessage(m: MessageRow): {
   id: number;
   senderId: string;
@@ -232,7 +241,7 @@ function publicMessage(m: MessageRow): {
   return {
     id: m.id,
     senderId: m.senderId,
-    senderName: m.senderName,
+    senderName: stripRoleSuffix(m.senderName),
     pawn: m.pawn,
     text: m.text,
     image: m.image ?? null,
@@ -377,7 +386,9 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
     { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "#f59e0b", position: 1, hoist: 0, permissions: "{}" },
   ]);
   const founderId = `mem-${ident.user.id}`;
-  const founderName = `${ident.user.displayName} (Fundador)`;
+  // 1.0.16 (correção do print): sem o sufixo — igual ao createGroup de
+  // actions.ts (1.0.14). O selo de fundador vive no cartão de perfil.
+  const founderName = ident.user.displayName;
   await db.insert(schema.members).values({
     groupId,
     id: founderId,
@@ -577,7 +588,7 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
     .values({
       roomId: room.id,
       senderId: sender.id,
-      senderName: sender.name,
+      senderName: stripRoleSuffix(sender.name),
       pawn: sender.pawn,
       magic,
       text,
@@ -812,7 +823,7 @@ async function handleInteractionCallback(ident: Identity, interactionId: string,
     .values({
       roomId: interaction.roomId,
       senderId: sender.id,
-      senderName: sender.name,
+      senderName: stripRoleSuffix(sender.name),
       pawn: sender.pawn,
       magic: null,
       text,
