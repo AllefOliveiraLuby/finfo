@@ -8769,9 +8769,17 @@ export function App() {
             O GIF fica parado por padrão e só anima no hover (PausedGif).
             Membro offline: o fundo apaga junto com o resto da linha. */}
         {memberBannerId && (
-          <div className={`absolute inset-0 pointer-events-none ${!inVoice && !m.isSelf && !m.presence ? "opacity-60" : ""}`} aria-hidden="true">
-            <ProfileBanner bannerId={memberBannerId} className="absolute inset-0 w-full h-full object-cover opacity-45" />
-          </div>
+          <>
+            <div className={`absolute inset-0 pointer-events-none ${!inVoice && !m.isSelf && !m.presence ? "opacity-60" : ""}`} aria-hidden="true">
+              <ProfileBanner bannerId={memberBannerId} className="absolute inset-0 w-full h-full object-cover opacity-45" />
+            </div>
+            {/* Fix hover 1.0.17: véu de destaque POR CIMA do banner — o
+                hover:bg-white/5 da linha fica atrás da arte (opacity-45)
+                e some; este véu usa group-hover e pinta por cima do
+                banner, abaixo do conteúdo (texto/avatar). Sem banner, o
+                hover:bg-white/5 da linha já basta. */}
+            <div className="absolute inset-0 pointer-events-none bg-white/0 group-hover:bg-white/5 transition-colors" aria-hidden="true" />
+          </>
         )}
         <div className="relative flex items-center gap-2">
         {/* Avatar redondo (1.0.15, igual ao Discord) com a bolinha de

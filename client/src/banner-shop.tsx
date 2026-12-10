@@ -398,7 +398,14 @@ export function NameplateFrame({ banner, children, className }: { banner: string
 /** <img> de GIF que fica parado no primeiro quadro e só anima no hover
     (1.0.14). Enquanto o poster ainda não existe, mostra o GIF (nunca
     fica em branco); no hover troca para o GIF, que recomeça do quadro 0.
-    Sem hover, o banner continua sempre visível — só parado. */
+    Sem hover, o banner continua sempre visível — só parado.
+    O hover é o do ancestral interativo mais próximo (`.group`) — e NÃO
+    o do próprio <img>: o <img> pode estar com pointer-events:none
+    (fundo da linha de membro, 1.0.17) ou coberto pelo conteúdo da
+    linha, e aí o onMouseEnter dele nunca dispara — o GIF ficava parado
+    para sempre no hover (defeito relatado pelo Allef em 2026-12-10).
+    Sem ancestral `.group` (cartão de perfil, loja), escuta o próprio
+    <img>, como antes. Dentro de `.effects-off` nunca anima. */
 export function PausedGif({
   src,
   className,
@@ -414,19 +421,37 @@ export function PausedGif({
 }) {
   const poster = useGifPoster(src);
   const [hover, setHover] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  useEffect(() => {
+    const img = imgRef.current;
+    if (!img) return;
+    // Ancestral .group mais próximo = a linha da lista de membros (ou
+    // outro contêiner interativo); sem ele, o próprio <img>.
+    const host = img.closest(".group") ?? img;
+    const on = () => {
+      if (host.closest(".effects-off")) return;
+      setHover(true);
+    };
+    const off = () => setHover(false);
+    host.addEventListener("mouseenter", on);
+    host.addEventListener("mouseleave", off);
+    return () => {
+      host.removeEventListener("mouseenter", on);
+      host.removeEventListener("mouseleave", off);
+    };
+  }, []);
   // Sem hover e sem poster, mostra o GIF; com poster pronto, o poster;
   // no hover, o GIF (a animação recomeça do início).
   const shown = hover || !poster ? src : poster;
   return (
     <img
+      ref={imgRef}
       src={shown}
       alt={alt ?? ""}
       aria-hidden={alt ? undefined : true}
       className={className}
       loading={loading}
       decoding={decoding}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
     />
   );
 }
