@@ -8760,10 +8760,16 @@ export function App() {
           openUserMenu(m, e.clientX, e.clientY, group.id);
         }}
       >
-        {/* Banner animado do usuário (1.0.9): aparece atrás da linha no
-            hover. Sem banner equipado, nada é renderizado. */}
+        {/* 1.0.17 (2ª tentativa, vídeo de referência do Allef): o banner
+            equipado É o fundo da linha inteira — sempre visível (não só
+            no hover), atrás do nome E do status, como o nameplate do
+            Discord. O nome fica direto sobre a arte, sem barra de
+            nameplate atrás dele (bannerUrl: null no MemberName abaixo).
+            Sem banner equipado, nada é renderizado e a linha é normal.
+            O GIF fica parado por padrão e só anima no hover (PausedGif).
+            Membro offline: o fundo apaga junto com o resto da linha. */}
         {memberBannerId && (
-          <div className="absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none" aria-hidden="true">
+          <div className={`absolute inset-0 pointer-events-none ${!inVoice && !m.isSelf && !m.presence ? "opacity-60" : ""}`} aria-hidden="true">
             <ProfileBanner bannerId={memberBannerId} className="absolute inset-0 w-full h-full object-cover opacity-45" />
           </div>
         )}
@@ -8788,7 +8794,7 @@ export function App() {
         </span>
         <div className={`min-w-0 flex-1 ${!inVoice && !m.isSelf && !m.presence ? "opacity-60" : ""}`}>
           <div className="flex items-center gap-1.5">
-            <button type="button" onClick={() => { clearHoverCard(); setProfileMember(m); }} title={`Ver perfil de ${mDisplay}`} className="min-w-0 flex-1 overflow-hidden hover:underline underline-offset-2 text-left">
+            <button type="button" onClick={() => { clearHoverCard(); setProfileMember(m); }} title={`Ver perfil de ${mDisplay}`} className="min-w-0 flex-1 overflow-hidden hover:underline underline-offset-2 text-left" style={memberBannerId ? { textShadow: "0 1px 3px rgba(0,0,0,0.9), 0 0 6px rgba(0,0,0,0.7)" } : undefined}>
               {/* Nome com tema (1.0.9): glow/cor/gradiente do nick, senão
                   classe do power equipado, senão cor do cargo mais alto. */}
               <MemberName
@@ -8800,7 +8806,11 @@ export function App() {
                   tagColor: highestNonVipRoleColor(m, group.roles, group.tags),
                   isSupreme: group.isSupreme,
                   lifetimeActive: profile.lifetimeActive,
-                  bannerUrl: memberBannerId,
+                  // 1.0.17 (2ª tentativa): null de propósito — na lista de
+                  // membros o banner é o fundo da linha (acima), não uma
+                  // barra atrás do nome. NameplateFrame sem banner renderiza
+                  // só o nome, sem wrapper.
+                  bannerUrl: null,
                 }}
                 className="block text-xs font-bold truncate"
                 frameClassName="w-full"
