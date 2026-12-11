@@ -15,3 +15,9 @@ declare module "*.svg" {
   const url: string;
   export default url;
 }
+// Banners animados da loja (client/src/banners/*.gif): importados pelo
+// cliente em banner-shop.tsx, viram assets do build (client/dist/assets/).
+declare module "*.gif" {
+  const url: string;
+  export default url;
+}
