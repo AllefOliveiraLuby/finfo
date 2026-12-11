@@ -6551,6 +6551,112 @@ ugcols={r[1] for r in c.execute('PRAGMA table_info(user_group_settings)')}
 assert 'collapsed_categories' in ugcols, ugcols
 " && ok "migração 0034: tabela e colunas no esquema (§92)" || bad "esquema 0034 (§92)" "verificar tabelas/colunas"
 
+# 93. Cor do nome, peão e status POR USUÁRIO + defaults aleatórios
+# (1.0.19 — migração 0035). A cor vivia na linha global `profile` (quem
+# salvava por último vencia para todo mundo); agora cada conta tem a sua
+# em users.nick_code, e conta nova já nasce com uma cor sorteada da
+# paleta e um banner sorteado dos 85.
+# 93a. esquema: colunas novas em users.
+python3 -c "
+import sqlite3
+c=sqlite3.connect('$DB')
+ucols={r[1] for r in c.execute('PRAGMA table_info(users)')}
+assert 'nick_code' in ucols, ucols
+assert 'pawn_fx' in ucols, ucols
+assert 'status_text' in ucols, ucols
+" && ok "migração 0035: colunas nick_code/pawn_fx/status_text em users (§93)" || bad "esquema 0035 (§93)" "verificar colunas"
+# 93b. conta nova (nº 102/103, SEM o grant dos 100) nasce com cor da
+# paleta (20 cores de cargo do Discord) + banner dos 85 + posse dele.
+act x registerAccount '{"displayName":"R Um","username":"r_um","email":"rum@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_R1=$(has "['data']['token']")
+[ -n "$TOKEN_R1" ] && [ "$TOKEN_R1" != "None" ] && ok "R1 registrado (§93)" || bad "R1 registrado (§93)" "$OUT"
+act x registerAccount '{"displayName":"R Dois","username":"r_dois","email":"rdois@teste.com","password":"senha123","dateOfBirth":631152000000,"acceptedPrivacy":true,"acceptedTerms":true}'
+TOKEN_R2=$(has "['data']['token']")
+[ -n "$TOKEN_R2" ] && [ "$TOKEN_R2" != "None" ] && ok "R2 registrado (§93)" || bad "R2 registrado (§93)" "$OUT"
+act x getState "{\"token\":\"$TOKEN_R1\"}"
+python3 -c "
+import sys,json
+PALETTE={'1abc9c','2ecc71','3498db','9b59b6','e91e63','f1c40f','e67e22','e74c3c','95a5a6','5865f2','57f287','fee75c','eb459e','ed4245','00aff4','faa61a','43b581','f47fff','99aab5','ffffff'}
+SLUGS=['dragonball','lol','mario','bomberman','tibia','cs2','pokemon','muonline','poe2','mortalkombat','gta6','nfs','monsterhunter','valorant','dota2','diablo4','cod']
+BANNERS={f'{s}-{v}' for s in SLUGS for v in range(1,6)}
+d=json.load(sys.stdin)['data']['profile']
+code=d['nickCode']
+assert code.startswith('(glow#0#') and code[8:-1] in PALETTE, code
+b=d['bannerUrl']
+assert b.startswith('banner:') and b[7:] in BANNERS, b
+assert b[7:] in d['ownedBanners'], d['ownedBanners']
+" <<<"$OUT" && ok "conta nova: cor da paleta + banner dos 85 + posse (§93)" || bad "defaults aleatórios R1 (§93)" "$OUT"
+act x getState "{\"token\":\"$TOKEN_R2\"}"
+python3 -c "
+import sys,json
+PALETTE={'1abc9c','2ecc71','3498db','9b59b6','e91e63','f1c40f','e67e22','e74c3c','95a5a6','5865f2','57f287','fee75c','eb459e','ed4245','00aff4','faa61a','43b581','f47fff','99aab5','ffffff'}
+SLUGS=['dragonball','lol','mario','bomberman','tibia','cs2','pokemon','muonline','poe2','mortalkombat','gta6','nfs','monsterhunter','valorant','dota2','diablo4','cod']
+BANNERS={f'{s}-{v}' for s in SLUGS for v in range(1,6)}
+d=json.load(sys.stdin)['data']['profile']
+code=d['nickCode']
+assert code.startswith('(glow#0#') and code[8:-1] in PALETTE, code
+b=d['bannerUrl']
+assert b.startswith('banner:') and b[7:] in BANNERS, b
+assert b[7:] in d['ownedBanners'], d['ownedBanners']
+" <<<"$OUT" && ok "conta nova R2: cor da paleta + banner dos 85 + posse (§93)" || bad "defaults aleatórios R2 (§93)" "$OUT"
+# 93c. isolamento: F100 entra no grupo §32; F1 salva vermelho e nada vaza.
+act x joinByInvite "{\"code\":\"$CODE32\",\"token\":\"$TOKEN_F100\"}"
+expect_eq "F100 entra no grupo §32 (§93)" "['data']['groupId']" "$GID32"
+act x getState "{\"token\":\"$TOKEN_F100\"}"
+NICK_F100=$(has "['data']['profile']['nickCode']")
+[ -n "$NICK_F100" ] && [ "$NICK_F100" != "None" ] && ok "F100 tem cor própria (§93)" || bad "F100 sem cor (§93)" "$OUT"
+act x updateNickStyle '{"nickCode":"(glow#000001#ff0000)","statusText":"","pawnFx":"none","avatarUrl":"","token":"'$TOKEN_F1'"}'
+expect_eq "F1 salva vermelho (§93)" "['data']['state']['profile']['nickCode']" "(glow#000001#ff0000)"
+act x getState "{\"token\":\"$TOKEN_F100\"}"
+expect_eq "F100 mantém a cor DELA após F1 salvar (§93)" "['data']['profile']['nickCode']" "$NICK_F100"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']
+g=[x for x in d['groups'] if x['id']=='$GID32'][0]
+ms={m['userId']: m for m in g['members']}
+assert ms['$UID_F1']['nickCode']=='(glow#000001#ff0000)', ms['$UID_F1']
+f100=[m for m in g['members'] if m['name']=='Filler 100'][0]
+assert f100['nickCode']=='$NICK_F100', f100
+" <<<"$OUT" && ok "lista de membros: cada cor por usuário (§93)" || bad "nickCode por membro (§93)" "$OUT"
+# 93d. mensagens carimbadas por autor.
+act x sendMessage "{\"groupId\":\"$GID32\",\"roomId\":\"$RID32\",\"text\":\"oi f1\",\"token\":\"$TOKEN_F1\"}"
+expect_eq "mensagem da F1 carimbada vermelha (§93)" "['data']['message']['nickCode']" "(glow#000001#ff0000)"
+act x sendMessage "{\"groupId\":\"$GID32\",\"roomId\":\"$RID32\",\"text\":\"oi f100\",\"token\":\"$TOKEN_F100\"}"
+expect_eq "mensagem da F100 carimbada com a cor DELA (§93)" "['data']['message']['nickCode']" "$NICK_F100"
+# 93e. F100 salva azul; F1 mantém vermelho, inclusive após re-login.
+act x updateNickStyle '{"nickCode":"(glow#000001#0000ff)","statusText":"","pawnFx":"none","avatarUrl":"","token":"'$TOKEN_F100'"}'
+expect_eq "F100 salva azul (§93)" "['data']['state']['profile']['nickCode']" "(glow#000001#0000ff)"
+act x getState "{\"token\":\"$TOKEN_F1\"}"
+expect_eq "F1 mantém vermelho após F100 salvar (§93)" "['data']['profile']['nickCode']" "(glow#000001#ff0000)"
+act x loginAccount '{"identifier":"filler1","password":"senha123"}'
+TOKEN_F1B=$(has "['data']['token']")
+act x getState "{\"token\":\"$TOKEN_F1B\"}"
+expect_eq "F1 mantém vermelho após re-login (§93)" "['data']['profile']['nickCode']" "(glow#000001#ff0000)"
+# 93f. statusText/pawnFx também são por usuário.
+act x updateNickStyle '{"nickCode":"(glow#000001#ff0000)","statusText":"jogando","pawnFx":"purple","avatarUrl":"","token":"'$TOKEN_F1'"}'
+expect_eq "statusText da F1 é dela (§93)" "['data']['state']['profile']['statusText']" "jogando"
+expect_eq "pawnFx da F1 é dela (§93)" "['data']['state']['profile']['pawnFx']" "purple"
+act x getState "{\"token\":\"$TOKEN_F100\"}"
+expect_eq "statusText da F100 continua vazio (§93)" "['data']['profile']['statusText']" "None"
+expect_eq "pawnFx da F100 continua null (§93)" "['data']['profile']['pawnFx']" "None"
+# 93g. 1.0.19: Nameglow e Namecolor gratuitos para TODOS (como os
+# banners na 1.0.14). R1 é a conta nº 102, SEM o grant dos 100 e SEM
+# powers comprados: salvar brilho/cor do nome funciona; gradiente e
+# bandeira continuam exigindo o power; a cor dela não vaza para a R2.
+act x updateNickStyle '{"nickCode":"(glow#000001#ff0000)","statusText":"","pawnFx":"none","avatarUrl":"","token":"'$TOKEN_R1'"}'
+expect_eq "conta nº 102 sem grant salva cor vermelha (§93)" "['data']['state']['profile']['nickCode']" "(glow#000001#ff0000)"
+act x updateNickStyle '{"nickCode":"(glow#0#grad#ff0000#00ff00)","statusText":"","pawnFx":"none","avatarUrl":"","token":"'$TOKEN_R1'"}'
+expect_err "conta nº 102: gradiente continua exigindo Namegrad (§93)" "Namegrad"
+act x updateNickStyle '{"nickCode":"(glow#0#flag#br)","statusText":"","pawnFx":"none","avatarUrl":"","token":"'$TOKEN_R1'"}'
+expect_err "conta nº 102: bandeira continua exigindo Nameflag (§93)" "Nameflag"
+act x getState "{\"token\":\"$TOKEN_R2\"}"
+python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['profile']
+assert d['nickCode'] != '(glow#000001#ff0000)', d['nickCode']
+assert d['nickCode'].startswith('(glow#0#'), d['nickCode']
+" <<<"$OUT" && ok "R2 mantém a cor aleatória DELA após R1 salvar (§93)" || bad "cor da R1 vazou para a R2 (§93)" "$OUT"
+
 echo "----------------------------------------"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
