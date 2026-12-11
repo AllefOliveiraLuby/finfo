@@ -25,8 +25,13 @@
 #   - FINFO_ADMIN_USER_ID=admin: casa com o username "admin" (não existe
 #     conta com esse nome no banco limpo, então ninguém vira admin de
 #     fato); serve só para o servidor ligar o caminho de admin.
-#   - PORT / DB_PATH: porta de teste (3123) e banco limpo em runner.temp
-#     (apagado junto com o runner; nunca commite .db nem .env).
+#   - PORT / DB_PATH: porta de teste (3123) e banco limpo em /tmp/finfo-ci.db
+#     (caminho FIXO literal — o contexto `runner` NÃO é aceito em `env:` de
+#     workflow nem de job; o GitHub rejeita o arquivo inteiro. runs #6/#7/#8
+#     caíram com `runner.temp` no env: do workflow; a correção para o env:
+#     do job, commit fc263fb, caiu do mesmo jeito no run #9, linha 68.
+#     `$RUNNER_TEMP` (shell, nos `run:`) continua válido — é variável de
+#     ambiente do runner, não expressão `${{ }}`. Nunca commite .db nem .env).
 #
 # Como rodar os mesmos passos localmente (a partir da raiz do repo):
 #   bun install
@@ -62,10 +67,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # runner.temp só existe a partir do nível do job — no env: do
-      # workflow o contexto `runner` é inválido e o GitHub rejeita o
-      # arquivo inteiro (runs #6/#7/#8, 2026-12-11).
-      CI_DB: ${{ runner.temp }}/finfo-ci.db
+      # Caminho FIXO literal: o contexto `runner` não é aceito em `env:`
+      # de workflow nem de job — o GitHub rejeita o arquivo inteiro
+      # ("Unrecognized named-value: 'runner'"). runs #6/#7/#8 caíram no
+      # env: do workflow; o run #9 (commit fc263fb) caiu aqui, linha 68,
+      # com `runner.temp` no env: do job. /tmp existe e é gravável no
+      # ubuntu-latest; nenhuma expressão aqui.
+      CI_DB: /tmp/finfo-ci.db
     steps:
       - uses: actions/checkout@v4
 
