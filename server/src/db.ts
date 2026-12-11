@@ -21,6 +21,13 @@ const sqlite = new Database(dbPath);
 sqlite.exec("PRAGMA journal_mode = WAL;");
 sqlite.exec("PRAGMA foreign_keys = ON;");
 
+// Fase 0 (backup + observabilidade): o caminho resolvido e o handle cru
+// do bun:sqlite. O handle cru existe para o snapshot consistente via
+// serialize() (ver server/src/backup.ts) — o Drizzle não expõe backup.
+// Nada aqui muda o comportamento do banco.
+export const DB_PATH = dbPath;
+export const sqliteDb = sqlite;
+
 export const db: BunSQLiteDatabase<typeof schema> = drizzle(sqlite, {
   schema,
 });

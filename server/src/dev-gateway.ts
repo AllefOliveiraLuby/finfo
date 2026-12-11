@@ -154,6 +154,11 @@ export function handleGatewayOpen(ws: GatewaySocket): void {
   hello(ws);
 }
 
+/** Nº de conexões identificadas no gateway (Fase 0 — observabilidade). */
+export function gatewayConnectionCount(): number {
+  return connections.size;
+}
+
 export function handleGatewayClose(ws: GatewaySocket): void {
   const conn = connections.get(ws.data.connId);
   if (!conn) return;
