@@ -46,6 +46,14 @@ import {
   handleGatewayMessage,
   handleGatewayOpen,
 } from "./dev-gateway";
+import { handleBackupRequest } from "./backup";
+import {
+  getMetrics,
+  logAction,
+  recordAction,
+  recordGatewayClose,
+  recordGatewayOpen,
+} from "./observability";
 import { randomHex } from "./dev-platform";
 import { and, eq, gt, lt } from "drizzle-orm";
 
@@ -89,15 +97,24 @@ function zodMessage(err: unknown): string {
 }
 
 async function handleAction(req: Request): Promise<Response> {
+  // Fase 0 — observabilidade: duração + ok/erro por action, sem logar
+  // args, token ou segredo (ver server/src/observability.ts).
+  const started = performance.now();
+  const done = (action: string, ok: boolean, res: Response): Response => {
+    const ms = performance.now() - started;
+    recordAction(action, ms, ok);
+    logAction(action, ms, ok);
+    return res;
+  };
   let body: unknown;
   try {
     body = await req.json();
   } catch {
-    return json({ error: "Corpo da requisição inválido (esperado JSON)." }, 400);
+    return done("__invalid_json__", false, json({ error: "Corpo da requisição inválido (esperado JSON)." }, 400));
   }
   const { action, args } = (body ?? {}) as { action?: unknown; args?: unknown };
   if (typeof action !== "string" || !(action in Actions)) {
-    return json({ error: `Action desconhecida: ${String(action ?? "")}` }, 404);
+    return done("__unknown_action__", false, json({ error: `Action desconhecida: ${String(action ?? "")}` }, 404));
   }
   const def = Actions[action as keyof typeof Actions] as {
     request: { parse: (v: unknown) => unknown };
@@ -106,10 +123,10 @@ async function handleAction(req: Request): Promise<Response> {
   try {
     const parsedArgs = def.request.parse(args ?? {});
     const data = await def.handler(ctx, parsedArgs as never);
-    return json({ data });
+    return done(action, true, json({ data }));
   } catch (err) {
     const msg = (err as { name?: string }).name === "ZodError" ? zodMessage(err) : err instanceof Error ? err.message : "Erro interno.";
-    return json({ error: msg }, 400);
+    return done(action, false, json({ error: msg }, 400));
   }
 }
 
@@ -238,12 +255,14 @@ const server = Bun.serve<{ connId: string }>({
   // server/src/dev-gateway.ts (Hello/Identify/Heartbeat/Resume).
   websocket: {
     open(ws) {
+      recordGatewayOpen();
       handleGatewayOpen(ws);
     },
     message(ws, message) {
       void handleGatewayMessage(ws, message as string | Buffer);
     },
     close(ws) {
+      recordGatewayClose();
       handleGatewayClose(ws);
     },
   },
@@ -282,6 +301,19 @@ const server = Bun.serve<{ connId: string }>({
       } catch (err) {
         return json({ ok: false, error: err instanceof Error ? err.message : "db error" }, 500);
       }
+    }
+
+    // Fase 0 — observabilidade: GET /metrics (JSON, público — só
+    // contadores, latências e tamanho do banco; nenhum dado de usuário
+    // nem credencial). O /health acima NÃO muda (a bateria testa ok: true).
+    if (req.method === "GET" && url.pathname === "/metrics") {
+      return json(getMetrics());
+    }
+
+    // Fase 0 — backup: GET /admin/backup devolve o snapshot consistente
+    // do SQLite (ver server/src/backup.ts). Autenticação dentro do handler.
+    if (req.method === "GET" && url.pathname === "/admin/backup") {
+      return handleBackupRequest(req);
     }
 
     if (req.method === "GET" && url.pathname === "/auth/google") {
