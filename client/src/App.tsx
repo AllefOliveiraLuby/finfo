@@ -7587,7 +7587,14 @@ export function App() {
       // volta) o vídeo novo pode ficar pausado — play() explícito.
       void localVideoRef.current.play().catch(() => undefined);
     }
-  }, [voice.localScreenStream, stageActive, stageMinimized]);
+    // BUG 1.0.21 (2026-12-11): o palco desmonta e remonta sem trocar de
+    // stream — grade→focada na view de voz (o palco só existe na
+    // focada) e chat↔voz. Sem `view`/`voiceViewMode` nas dependências
+    // o efeito não rodava na remontagem e o vídeo novo ficava sem
+    // srcObject — preto ao "maximizar" a transmissão. O efeito é
+    // idempotente (reaplica srcObject + play), então rodar a mais não
+    // custa nada.
+  }, [voice.localScreenStream, stageActive, stageMinimized, view, voiceViewMode]);
 
   useEffect(() => {
     if (remoteVideoRef.current && displayedRemoteScreen) {
@@ -7602,7 +7609,10 @@ export function App() {
     } else {
       setScreenBlocked(false);
     }
-  }, [displayedRemoteScreen, stageActive, stageMinimized]);
+    // BUG 1.0.21 (2026-12-11): mesmo motivo do vídeo local acima — o
+    // palco do espectador também remonta sem trocar de stream
+    // (grade→focada, chat↔voz) e ficava preto ao maximizar.
+  }, [displayedRemoteScreen, stageActive, stageMinimized, view, voiceViewMode]);
 
   // O PiP usa o próprio <video>: o mesmo MediaStream pode alimentar os
   // dois elementos — minimizado, o palco desmonta e o PiP assume.
