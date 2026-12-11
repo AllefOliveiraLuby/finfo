@@ -44,6 +44,15 @@ export const users = sqliteTable("users", {
   // que os outros usuários veem na lista, no chat e nos amigos. Sem
   // foto, o cliente mostra um avatar padrão determinístico por id.
   avatarUrl: text("avatar_url"),
+  // Cor/glow do nome, peão e status POR USUÁRIO (migração 0035): até a
+  // 0034 viviam só na linha global `profile` (quem salvava por último
+  // vencia para todo mundo — a cor do Leo mudava o nome do Allef).
+  // nick_code guarda o código `(glow#...)`; NULL = nunca escolhido
+  // (conta nova recebe um sorteado — ver randomNickCode em actions.ts;
+  // a migração semeia um aleatório para as contas existentes).
+  nickCode: text("nick_code"),
+  pawnFx: text("pawn_fx"),
+  statusText: text("status_text"),
 });
 
 export const sessions = sqliteTable("sessions", {
@@ -59,6 +68,10 @@ export const profile = sqliteTable("profile", {
   lifetimeActive: integer("lifetime_active").notNull().default(1),
   equippedMagic: text("equipped_magic"),
   theme: text("theme").notNull().default("dark"),
+  // LEGADO desde a migração 0035: nick/status/peão por usuário vivem em
+  // `users.nick_code` / `users.status_text` / `users.pawn_fx`; estas
+  // colunas globais ficam intactas sem uso (leitura/rollback) — o
+  // servidor não escreve mais nelas.
   nickCode: text("nick_code"),
   statusText: text("status_text"),
   pawnFx: text("pawn_fx"),

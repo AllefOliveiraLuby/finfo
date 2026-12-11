@@ -580,7 +580,10 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
     usedPowers = resolveUsedPowers(text, usableOwned);
     const profRow = (await db.select().from(schema.profile).limit(1))[0];
     magic = profRow && (profRow.lifetimeActive === 1 || group.isSupreme === 1) ? profRow.equippedMagic : null;
-    nickCode = profRow?.nickCode ?? null;
+    // Cor/glow do nome POR USUÁRIO (migração 0035): o código da linha
+    // users de quem envia — nunca mais o da linha global profile.
+    const authorRow = (await db.select().from(schema.users).where(eq(schema.users.id, ident.user.id)))[0];
+    nickCode = authorRow?.nickCode ?? null;
   }
   const now = Date.now();
   const inserted = await db

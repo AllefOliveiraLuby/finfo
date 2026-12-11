@@ -286,9 +286,10 @@ function tokenRequirements(inner: string): string[] {
 
 // ---------------------------------------------------------------------------
 // Nick style codes: in xat the display name itself carries the combination —
-// "Nick (glow#0#grad#...) (hat#...)". FinFo stores that code on the profile
-// (profile.nick_code) and validates every effect against the powers the user
-// actually owns, exactly like chat codes. Returns the requirement ids.
+// "Nick (glow#0#grad#...) (hat#...)". FinFo stores that code per user
+// (users.nick_code, desde a migração 0035) and validates every effect
+// against the powers the user actually owns, exactly like chat codes.
+// Returns the requirement ids.
 // ---------------------------------------------------------------------------
 function colorLetterReqs(token: string, reqs: Set<string>): void {
   const t = token.trim().toLowerCase();
@@ -499,6 +500,11 @@ const memberShape = z.object({
   // quando existir) senão o avatar da conta (users.avatar_url); null
   // sem foto — o cliente mostra um avatar padrão por usuário.
   avatarUrl: z.string().nullable(),
+  // Cor/glow do nome e peão POR USUÁRIO (migração 0035): o código
+  // `(glow#...)` da conta dona da linha e o efeito do peão; null sem
+  // escolha — conta nova recebe um sorteado (ver randomNickCode).
+  nickCode: z.string().nullable(),
+  pawnFx: z.string().nullable(),
   // Powers liberados para os 100 primeiros (migração 0016): true quando
   // a conta dona da linha está entre as 100 primeiras criadas. O card
   // de perfil mostra o selo "Liberado — primeiros 100" para qualquer
@@ -876,6 +882,28 @@ export async function userOwnsBanner(userId: string, bannerId: string): Promise<
   return validateBannerId(bannerId) === null;
 }
 
+// Cor do nome aleatória por padrão (decisão do Allef, 2026-12-11): toda
+// conta nasce com uma cor sorteada desta paleta — as 20 cores padrão de
+// cargo do Discord, todas legíveis sobre fundo escuro. O código guardado
+// é `(glow#0#<hex>)`: sem brilho, só a cor do nome. A migração 0035
+// semeia a MESMA paleta em SQL para as contas existentes — se mudar
+// aqui, mude lá também (e vice-versa).
+export const NAME_COLOR_PALETTE = [
+  "1abc9c", "2ecc71", "3498db", "9b59b6", "e91e63",
+  "f1c40f", "e67e22", "e74c3c", "95a5a6", "5865f2",
+  "57f287", "fee75c", "eb459e", "ed4245", "00aff4",
+  "faa61a", "43b581", "f47fff", "99aab5", "ffffff",
+] as const;
+
+export function randomNickCode(): string {
+  const hex = NAME_COLOR_PALETTE[Math.floor(Math.random() * NAME_COLOR_PALETTE.length)] ?? "5865f2";
+  return `(glow#0#${hex})`;
+}
+
+export function randomBannerId(): string {
+  return ALL_BANNER_IDS[Math.floor(Math.random() * ALL_BANNER_IDS.length)] ?? "dragonball-1";
+}
+
 // Powers efetivos de uma conta: os comprados na loja (tabela global
 // owned_magics) + todos os 171 do catálogo quando a conta tem o grant
 // dos 100 primeiros (users.powers_free). É por aqui que o grant vale no
@@ -1249,9 +1277,10 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       .select({ roomId: schema.messages.roomId, last: max(schema.messages.createdAt) })
       .from(schema.messages)
       .groupBy(schema.messages.roomId),
-    // Banner/"sobre mim" por usuário (migração 0022) e banners possuídos
+    // Banner/"sobre mim" por usuário (migração 0022), cor/glow do nome,
+    // peão e status por usuário (migração 0035) e banners possuídos
     // pela conta que pede o estado (tabela owned_banners).
-    db.select({ id: schema.users.id, bannerUrl: schema.users.bannerUrl, about: schema.users.about, avatarUrl: schema.users.avatarUrl }).from(schema.users),
+    db.select({ id: schema.users.id, bannerUrl: schema.users.bannerUrl, about: schema.users.about, avatarUrl: schema.users.avatarUrl, nickCode: schema.users.nickCode, pawnFx: schema.users.pawnFx, statusText: schema.users.statusText }).from(schema.users),
     currentUserId
       ? db.select().from(schema.ownedBanners).where(eq(schema.ownedBanners.userId, currentUserId))
       : Promise.resolve([] as (typeof schema.ownedBanners.$inferSelect)[]),
@@ -1334,7 +1363,9 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // Menus de contexto (1.0.6): tabelas de apoio indexadas para o estado.
   const userNameById = new Map(userNameRows.map((u) => [u.id, u.displayName]));
   // Banner/"sobre mim" por usuário (migração 0022): banner e about de
-  // cada conta, para o perfil próprio e o banner de cada membro.
+  // cada conta, para o perfil próprio e o banner de cada membro. Desde
+  // a 0035 o mesmo select traz também nickCode/pawnFx/statusText por
+  // usuário — o mapa é a fonte única desses campos no estado.
   const userBannerById = new Map(userBannerRows.map((u) => [u.id, u]));
   // Avatar da conta por usuário (1.0.15): fallback quando não há avatar
   // por servidor (member_profiles.avatar_url) para a linha.
@@ -1445,9 +1476,9 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
           lifetimeActive: prof.lifetimeActive === 1,
           equippedMagic: prof.equippedMagic,
           theme: prof.theme,
-          nickCode: prof.nickCode,
-          statusText: prof.statusText,
-          pawnFx: prof.pawnFx,
+          nickCode: myUserBanner?.nickCode ?? null,
+          statusText: myUserBanner?.statusText ?? null,
+          pawnFx: myUserBanner?.pawnFx ?? null,
           avatarUrl: myUserAvatar ?? null,
           bannerUrl: myUserBanner?.bannerUrl ?? null,
           about: myUserBanner?.about ?? null,
@@ -1615,6 +1646,11 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
             // Banner do perfil do membro (migração 0022): o banner da
             // conta dona da linha; null sem banner ou sem dono.
             bannerUrl: m.userId ? (userBannerById.get(m.userId)?.bannerUrl ?? null) : null,
+            // Cor/glow do nome e peão POR USUÁRIO (migração 0035): o
+            // código da conta dona da linha; null sem escolha (conta
+            // nova recebe um sorteado no cadastro).
+            nickCode: m.userId ? (userBannerById.get(m.userId)?.nickCode ?? null) : null,
+            pawnFx: m.userId ? (userBannerById.get(m.userId)?.pawnFx ?? null) : null,
             // Foto do membro (1.0.15): avatar por servidor vence, senão
             // o avatar da conta; null sem foto ou sem dono.
             avatarUrl: m.userId ? (serverProfileByKey.get(`${g.id}:${m.userId}`)?.avatarUrl ?? userAvatarById.get(m.userId) ?? null) : null,
@@ -4749,6 +4785,12 @@ export const Actions = {
       const all = await db.select().from(schema.users);
       if (all.some((u) => u.username === username)) throw new Error("Este usuário já está em uso. Escolha outro.");
       if (all.some((u) => u.email === email)) throw new Error("Este e-mail já tem uma conta. Faça login.");
+      // Banner aleatório + cor do nome aleatória por padrão (decisão do
+      // Allef, 2026-12-11; migração 0035): a conta já nasce com um
+      // banner sorteado dos 85 e uma cor sorteada da paleta — nunca
+      // sobrescreve nada, porque a conta acabou de nascer. O banner
+      // sorteado ganha a linha em owned_banners (registro de posse).
+      const defaultBannerId = randomBannerId();
       const user: typeof schema.users.$inferSelect = {
         id: `usr-${Date.now()}-${randomHex(4)}`,
         username,
@@ -4765,15 +4807,18 @@ export const Actions = {
         // ainda há menos de 100 contas ganha o grant (é a conta nº
         // all.length + 1, por ordem de criação).
         powersFree: all.length < 100 ? 1 : 0,
-        // Banner/"sobre mim" por usuário (migração 0022): conta nova
-        // começa sem banner e sem texto.
-        bannerUrl: null,
+        bannerUrl: `banner:${defaultBannerId}`,
         about: null,
         // Avatar por conta (1.0.15, migração 0025): conta nova começa
         // sem foto — o cliente mostra o avatar padrão por id.
         avatarUrl: null,
+        // Cor/glow do nome, peão e status POR USUÁRIO (migração 0035).
+        nickCode: randomNickCode(),
+        pawnFx: null,
+        statusText: null,
       };
       await db.insert(schema.users).values(user);
+      await db.insert(schema.ownedBanners).values({ userId: user.id, bannerId: defaultBannerId, boughtAt: now }).onConflictDoNothing();
       return startAuthSession(user);
     },
   }),
@@ -4894,7 +4939,7 @@ export const Actions = {
   // LGPD: exportação e exclusão dos próprios dados
   // -------------------------------------------------------------------------
   exportMyData: defineAction({
-    description: "Returns a JSON export with ONLY the signed-in account's own per-user data (account, consent record, group memberships, group messages sent, private chats, friends). Avatar, nick, theme, Coins and powers are NOT included: they live in global tables shared by all accounts (single profile row, owned_magics without a user id) and are flagged as shared data in the export instead. Other users appear only by display name where strictly needed (e.g. the other participant of a private chat). Never includes third-party e-mails or password hashes.",
+    description: "Returns a JSON export with ONLY the signed-in account's own per-user data (account, consent record, group memberships, group messages sent, private chats, friends). The nick color/glow, pawn effect and status text ARE included since migration 0035 (per-user in users.nick_code / users.pawn_fx / users.status_text). Avatar, theme, Coins and powers are NOT included: they live in global tables shared by all accounts (single profile row, owned_magics without a user id) and are flagged as shared data in the export instead. Other users appear only by display name where strictly needed (e.g. the other participant of a private chat). Never includes third-party e-mails or password hashes.",
     request: z.object({ token: z.string().min(1).max(200) }),
     response: z.object({
       exportedAt: z.string(),
@@ -5282,11 +5327,16 @@ export const Actions = {
           provider: user.provider,
           createdAt: new Date(user.createdAt).toISOString(),
           dateOfBirth: user.dateOfBirth === null ? null : new Date(user.dateOfBirth).toISOString(),
+          // Cor/glow do nome, peão e status POR USUÁRIO (migração
+          // 0035): são dados pessoais da conta e entram na exportação.
+          nickCode: user.nickCode ?? null,
+          pawnFx: user.pawnFx ?? null,
+          statusText: user.statusText ?? null,
         },
         consent: lgpdConsentInfo(user),
         sharedData: {
-          note: "Avatar, nick, tema, Coins e powers são dados compartilhados nesta versão do FinFo (tabelas globais sem dono: profile é uma linha única e owned_magics não tem userId) — por isso não entram nesta exportação como dados pessoais.",
-          fields: ["avatarUrl", "nickCode", "theme", "coins", "powers"],
+          note: "Avatar, tema, Coins e powers são dados compartilhados nesta versão do FinFo (tabelas globais sem dono: profile é uma linha única e owned_magics não tem userId) — por isso não entram nesta exportação como dados pessoais.",
+          fields: ["avatarUrl", "theme", "coins", "powers"],
         },
         groups,
         groupMessages,
@@ -5762,8 +5812,11 @@ export const Actions = {
       const usedPowers = resolveUsedPowers(args.text, usableOwned);
       // The sender's saved nick style (glow/hat codes) travels with the
       // message, like the styled display name does in a xat conversation.
-      const profRow = await getProfileRow(ctx);
-      const nickCode = profRow?.nickCode ?? null;
+      // POR USUÁRIO (migração 0035): o código da linha users do autor —
+      // nunca mais o da linha global profile (que carimbava a cor de
+      // quem salvou por último nas mensagens de todo mundo).
+      const authorRow = (await db.select().from(schema.users).where(eq(schema.users.id, author.id)))[0];
+      const nickCode = authorRow?.nickCode ?? null;
       const inserted = await db
         .insert(schema.messages)
         .values({
@@ -9550,7 +9603,7 @@ export const Actions = {
   }),
 
   updateNickStyle: defineAction({
-    description: "Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + hat codes), status text, pawn effect (Purple/Pink/Blueman/Gold/AllPowers/EveryPower) and avatar photo on the profile, after validating every effect against the powers the user owns. Avatar (foto, GIF animado ou avatar padrão) é gratuito para todos.",
+    description: "Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + hat codes), status text, pawn effect (Purple/Pink/Blueman/Gold/AllPowers/EveryPower) and avatar photo on the user's OWN account (users.nick_code / users.status_text / users.pawn_fx — per-user since migration 0035, never the global profile row), after validating every effect against the powers the user owns. Nameglow e Namecolor são gratuitos para todos desde a 1.0.19 (como os banners na 1.0.14) — só os demais efeitos do nick exigem o power. Avatar (foto, GIF animado ou avatar padrão) é gratuito para todos.",
     request: z.object({
       nickCode: z.string().trim().max(240),
       statusText: z.string().trim().max(110),
@@ -9563,12 +9616,25 @@ export const Actions = {
       await seedIfEmpty(ctx);
       const prof = await getProfileRow(ctx);
       if (!prof) throw new Error("Perfil não encontrado.");
-      const meNick = args.token ? await userForToken(ctx, args.token) : null;
-      const owned = await effectiveOwnedMagics(meNick?.id ?? null);
+      // O nick é POR USUÁRIO (migração 0035): sem conta não há onde
+      // gravar — o caminho antigo sem token escrevia na linha global
+      // profile (quem salvava por último vencia para todo mundo).
+      const me = await requireUser(ctx, args.token);
+      const owned = await effectiveOwnedMagics(me.id);
+      // 1.0.19: Nameglow e Namecolor são gratuitos para TODOS (como os
+      // banners na 1.0.14) — qualquer conta pode salvar brilho e cor do
+      // nome no Estúdio de Nick, sem o grant dos 100 primeiros e sem
+      // comprar os powers. Vale só para o nick: os demais efeitos
+      // (Namegrad, Namewave, Nameflag, Ruby, cores de letra, hats,
+      // Status e peões) continuam exigindo o power, e os códigos de
+      // chat continuam valendo só para quem possui o power.
+      const nickOwned = new Set(owned);
+      nickOwned.add("nameglow");
+      nickOwned.add("namecolor");
       const nameOf = (id: string) => POWERS_CATALOG.find((p) => p.id === id)?.name ?? id;
       if (args.nickCode) {
         const reqs = nickRequirements(args.nickCode);
-        const missing = reqs.filter((r) => !requirementMet(r, owned));
+        const missing = reqs.filter((r) => !requirementMet(r, nickOwned));
         if (missing.length > 0) {
           const labels = missing.map((r) =>
             r === "allpowers" ? "AllPowers (conjunto completo)" : r === "everypower" ? "EveryPower (conjunto completo)" : r === "superfx" ? "Superfx (coleção completa)" : nameOf(r),
@@ -9620,20 +9686,24 @@ export const Actions = {
         const err = validateAvatarUrl(args.avatarUrl);
         if (err) throw new Error(err);
       }
+      // Cor/glow do nome, peão e status POR USUÁRIO (migração 0035):
+      // gravam na linha users da conta — nunca mais na linha global
+      // profile (quem salvava por último vencia para todo mundo). O
+      // avatar mantém o dual-write (global + users), como setAvatar.
       await db
-        .update(schema.profile)
+        .update(schema.users)
         .set({
           nickCode: args.nickCode || null,
           statusText: args.statusText || null,
           pawnFx: args.pawnFx === "none" ? null : args.pawnFx,
           avatarUrl: args.avatarUrl || null,
         })
+        .where(eq(schema.users.id, me.id));
+      await db
+        .update(schema.profile)
+        .set({ avatarUrl: args.avatarUrl || null })
         .where(eq(schema.profile.id, 1));
-      const me = args.token ? await userForToken(ctx, args.token) : null;
-      // Avatar por conta (1.0.15, migração 0025): grava também em
-      // users.avatar_url, para os outros usuários verem a foto.
-      if (me) await db.update(schema.users).set({ avatarUrl: args.avatarUrl || null }).where(eq(schema.users.id, me.id));
-            return { state: await loadState(ctx, me?.id ?? null) };
+            return { state: await loadState(ctx, me.id) };
     },
   }),
 

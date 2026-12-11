@@ -27,7 +27,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "./db";
 import * as schema from "./schema";
-import { startAuthSession } from "./actions";
+import { randomBannerId, randomNickCode, startAuthSession } from "./actions";
 
 export function isGoogleConfigured(): boolean {
   return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
@@ -254,6 +254,12 @@ export async function exchangeCodeForSession(
       n += 1;
       username = `${prefix}${n}`;
     }
+    // Banner aleatório + cor do nome aleatória por padrão (decisão do
+    // Allef, 2026-12-11; migração 0035): mesma regra do cadastro por
+    // senha — a conta já nasce com um banner sorteado dos 85 e uma cor
+    // sorteada da paleta. O banner sorteado ganha a linha em
+    // owned_banners (registro de posse).
+    const defaultBannerId = randomBannerId();
     user = {
       id: `usr-${Date.now()}-${randomHex(4)}`,
       username,
@@ -272,15 +278,18 @@ export async function exchangeCodeForSession(
       // Powers liberados para os 100 primeiros (mesma regra do cadastro
       // por senha): conta nº all.length + 1.
       powersFree: all.length < 100 ? 1 : 0,
-      // Banner/"sobre mim" por usuário (migração 0022): conta nova
-      // começa sem banner e sem texto.
-      bannerUrl: null,
+      bannerUrl: `banner:${defaultBannerId}`,
       about: null,
       // Avatar por conta (1.0.15, migração 0025): conta nova começa
       // sem foto — o cliente mostra o avatar padrão por id.
       avatarUrl: null,
+      // Cor/glow do nome, peão e status POR USUÁRIO (migração 0035).
+      nickCode: randomNickCode(),
+      pawnFx: null,
+      statusText: null,
     };
     await db.insert(schema.users).values(user);
+    await db.insert(schema.ownedBanners).values({ userId: user.id, bannerId: defaultBannerId, boughtAt: now }).onConflictDoNothing();
   }
 
   // Login Google passa pelo MESMO caminho do login por senha
