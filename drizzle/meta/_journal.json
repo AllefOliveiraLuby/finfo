@@ -1,244 +1,251 @@
 {
- "version": "7",
- "dialect": "sqlite",
- "entries": [
-  {
-   "idx": 0,
-   "version": "6",
-   "when": 1796478410258,
-   "tag": "0001_initial",
-   "breakpoints": true
-  },
-  {
-   "idx": 1,
-   "version": "6",
-   "when": 1796478410258,
-   "tag": "0002_tracfe_core_tables",
-   "breakpoints": true
-  },
-  {
-   "idx": 2,
-   "version": "6",
-   "when": 1796527430353,
-   "tag": "0003_add_users_and_sessions",
-   "breakpoints": true
-  },
-  {
-   "idx": 3,
-   "version": "6",
-   "when": 1796528537255,
-   "tag": "0004_add_used_powers_to_messages",
-   "breakpoints": true
-  },
-  {
-   "idx": 4,
-   "version": "6",
-   "when": 1796529209333,
-   "tag": "0005_add_nick_style_and_status",
-   "breakpoints": true
-  },
-  {
-   "idx": 5,
-   "version": "6",
-   "when": 1796529209333,
-   "tag": "0006_add_pawn_fx_and_avatar",
-   "breakpoints": true
-  },
-  {
-   "idx": 6,
-   "version": "6",
-   "when": 1796607331061,
-   "tag": "0007_add_message_image",
-   "breakpoints": true
-  },
-  {
-   "idx": 7,
-   "version": "6",
-   "when": 1796607331061,
-   "tag": "0008_add_message_author_and_edited",
-   "breakpoints": true
-  },
-  {
-   "idx": 8,
-   "version": "6",
-   "when": 1796607870888,
-   "tag": "0009_chat_discord_pv",
-   "breakpoints": true
-  },
-  {
-   "idx": 9,
-   "version": "6",
-   "when": 1796608192580,
-   "tag": "0010_friendships",
-   "breakpoints": true
-  },
-  {
-   "idx": 10,
-   "version": "6",
-   "when": 1796613387858,
-   "tag": "0011_members_user_id",
-   "breakpoints": true
-  },
-  {
-   "idx": 11,
-   "version": "6",
-   "when": 1796652425602,
-   "tag": "0012_dev_platform",
-   "breakpoints": true
-  },
-  {
-   "idx": 12,
-   "version": "6",
-   "when": 1796653616273,
-   "tag": "0013_dev_commands",
-   "breakpoints": true
-  },
-  {
-   "idx": 13,
-   "version": "6",
-   "when": 1796655000000,
-   "tag": "0014_dev_activities",
-   "breakpoints": true
-  },
-  {
-   "idx": 14,
-   "version": "6",
-   "when": 1796745600000,
-   "tag": "0015_members_can_edit_tags",
-   "breakpoints": true
-  },
-  {
-   "idx": 15,
-   "version": "6",
-   "when": 1796745600002,
-   "tag": "0016_users_powers_free",
-   "breakpoints": true
-  },
-  {
-   "idx": 16,
-   "version": "6",
-   "when": 1796745600001,
-   "tag": "0017_users_lgpd",
-   "breakpoints": true
-  },
-  {
-   "idx": 17,
-   "version": "6",
-   "when": 1796745600003,
-   "tag": "0018_powers_backfill_member_index",
-   "breakpoints": true
-  },
-  {
-   "idx": 18,
-   "version": "6",
-   "when": 1796745600004,
-   "tag": "0019_context_menus",
-   "breakpoints": true
-  },
-  {
-   "idx": 19,
-   "version": "6",
-   "when": 1796745600005,
-   "tag": "0020_voice_signals_index",
-   "breakpoints": true
-  },
-  {
-   "idx": 20,
-   "version": "6",
-   "when": 1796745600006,
-   "tag": "0021_roles_invites",
-   "breakpoints": true
-  },
-  {
-   "idx": 21,
-   "version": "6",
-   "when": 1796745600007,
-   "tag": "0022_user_banner_about",
-   "breakpoints": true
-  },
-  {
-   "idx": 22,
-   "version": "6",
-   "when": 1796745600008,
-   "tag": "0023_share_sessions_video",
-   "breakpoints": true
-  },
-  {
-   "idx": 23,
-   "version": "6",
-   "when": 1796745600009,
-   "tag": "0024_grant_vip_to_all",
-   "breakpoints": true
-  },
-  {
-   "idx": 24,
-   "version": "6",
-   "when": 1796745600010,
-   "tag": "0025_user_avatar_url",
-   "breakpoints": true
-  },
-  {
-   "idx": 25,
-   "version": "6",
-   "when": 1796745600011,
-   "tag": "0026_channel_permissions",
-   "breakpoints": true
-  },
-  {
-   "idx": 26,
-   "version": "6",
-   "when": 1796745600012,
-   "tag": "0027_moderation",
-   "breakpoints": true
-  },
-  {
-   "idx": 27,
-   "version": "6",
-   "when": 1796745600013,
-   "tag": "0028_automod_security",
-   "breakpoints": true
-  },
-  {
-   "idx": 28,
-   "version": "6",
-   "when": 1796745600014,
-   "tag": "0029_server_rules_verification",
-   "breakpoints": true
-  },
-  {
-   "idx": 29,
-   "version": "6",
-   "when": 1796745600015,
-   "tag": "0030_channel_topic_role_mentionable",
-   "breakpoints": true
-  },
-  {
-   "idx": 30,
-   "version": "6",
-   "when": 1796745600016,
-   "tag": "0031_server_tag_engagement_emojis",
-   "breakpoints": true
-  },
-  {
-   "idx": 31,
-   "version": "6",
-   "when": 1796745600017,
-   "tag": "0032_threads_favorites_reminders_events",
-   "breakpoints": true
-  },
-  {
-   "idx": 32,
-   "version": "6",
-   "when": 1796745600018,
-   "tag": "0033_pacote9_onboarding_webhooks_stage_spoiler_join_welcome",
-   "breakpoints": true
-  },
-  {
-   "idx": 33,
-   "version": "6",
-   "when": 1796745600019,
-   "tag": "0034_pacote10_templates_vanity_folders_collapse",
-   "breakpoints": true
-  }
- ]
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1796478410258,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796478410258,
+      "tag": "0002_tracfe_core_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796527430353,
+      "tag": "0003_add_users_and_sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796528537255,
+      "tag": "0004_add_used_powers_to_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796529209333,
+      "tag": "0005_add_nick_style_and_status",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796529209333,
+      "tag": "0006_add_pawn_fx_and_avatar",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796607331061,
+      "tag": "0007_add_message_image",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796607331061,
+      "tag": "0008_add_message_author_and_edited",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796607870888,
+      "tag": "0009_chat_discord_pv",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1796608192580,
+      "tag": "0010_friendships",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796613387858,
+      "tag": "0011_members_user_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796652425602,
+      "tag": "0012_dev_platform",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796653616273,
+      "tag": "0013_dev_commands",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796655000000,
+      "tag": "0014_dev_activities",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796745600000,
+      "tag": "0015_members_can_edit_tags",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1796745600002,
+      "tag": "0016_users_powers_free",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796745600001,
+      "tag": "0017_users_lgpd",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796745600003,
+      "tag": "0018_powers_backfill_member_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1796745600004,
+      "tag": "0019_context_menus",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1796745600005,
+      "tag": "0020_voice_signals_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1796745600006,
+      "tag": "0021_roles_invites",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796745600007,
+      "tag": "0022_user_banner_about",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796745600008,
+      "tag": "0023_share_sessions_video",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1796745600009,
+      "tag": "0024_grant_vip_to_all",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1796745600010,
+      "tag": "0025_user_avatar_url",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1796745600011,
+      "tag": "0026_channel_permissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1796745600012,
+      "tag": "0027_moderation",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1796745600013,
+      "tag": "0028_automod_security",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1796745600014,
+      "tag": "0029_server_rules_verification",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1796745600015,
+      "tag": "0030_channel_topic_role_mentionable",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1796745600016,
+      "tag": "0031_server_tag_engagement_emojis",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1796745600017,
+      "tag": "0032_threads_favorites_reminders_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1796745600018,
+      "tag": "0033_pacote9_onboarding_webhooks_stage_spoiler_join_welcome",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1796745600019,
+      "tag": "0034_pacote10_templates_vanity_folders_collapse",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796745600020,
+      "tag": "0035_users_nick_code_pawn_fx_status_text",
+      "breakpoints": true
+    }
+  ]
 }
