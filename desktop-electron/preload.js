@@ -7,6 +7,12 @@
 //                                        no app, sem checar user agent)
 //   window.finfo.getVersion()       -> Promise<string> com a versão do
 //                                        app (package.json, via IPC)
+//   window.finfo.writeClipboard(text) -> Promise<boolean>: escreve texto
+//                                        no clipboard do sistema pelo main
+//                                        (o renderer não pode confiar em
+//                                        navigator.clipboard no app
+//                                        instalado — ver main.js); false
+//                                        se não copiou
 //   window.finfo.getPlatform()      -> "win32" | "darwin" | "linux"
 //   window.finfo.onDeepLink(cb)     -> registra cb({ code, url }) para
 //                                        links finfo://invite/<code>
@@ -126,10 +132,36 @@ ipcRenderer.on("finfo:update-event", (_event, payload) => {
   }
 });
 
+// Keepalive perdido (Go Live, segundo plano): o main não conseguiu
+// manter a presença de voz/share viva (3 falhas seguidas ou sessão
+// morta no servidor). O renderer assina por onKeepaliveLost.
+const keepaliveLostListeners = new Set();
+ipcRenderer.on("finfo:keepalive-lost", (_event, payload) => {
+  for (const listener of [...keepaliveLostListeners]) {
+    try {
+      listener(payload);
+    } catch (err) {
+      console.error("[finfo] erro no listener de keepalive:", err);
+    }
+  }
+});
+
 contextBridge.exposeInMainWorld("finfo", {
   isDesktop: () => true,
 
   getVersion: () => ipcRenderer.invoke("finfo:get-version"),
+
+  // Copiar para o clipboard do sistema pelo main (fix 2026-12-11):
+  // navigator.clipboard.writeText() falha no app instalado (permissão
+  // negada no renderer / falta de foco) e o renderer não tem como
+  // saber se copiou. O main escreve com o clipboard do Electron e
+  // devolve boolean — false também para texto inválido/vazio.
+  writeClipboard: (text) => {
+    if (typeof text !== "string" || text.length === 0) {
+      return Promise.resolve(false);
+    }
+    return ipcRenderer.invoke("finfo:write-clipboard", text);
+  },
 
   getPlatform: () => process.platform,
 
@@ -164,6 +196,30 @@ contextBridge.exposeInMainWorld("finfo", {
   },
 
   getAudioInfo: () => ipcRenderer.invoke("finfo:get-audio-info"),
+
+  // Pop-out da transmissão (Go Live): fixa ESTA janela no topo
+  // ("Ficar no topo" / "Remover do topo", igual ao Discord). O main
+  // aplica na janela que enviou o IPC — o pop-out fixa a si mesmo.
+  setAlwaysOnTop: (enabled) => ipcRenderer.invoke("finfo:set-always-on-top", enabled === true),
+
+  // Fecha ESTA janela pelo main — nunca window.close() no renderer (ver
+  // main.js: contorna o handler de fechar-para-bandeja no Electron 44).
+  closeWindow: () => ipcRenderer.invoke("finfo:close-window"),
+
+  // Keepalive de voz/share no processo main (Go Live, segundo plano):
+  // o main repete os POSTs de presença (voiceHeartbeat 4 s,
+  // shareHeartbeat 10 s) mesmo com o renderer escondido/throttled.
+  // O token vive só na memória do main, nunca em disco.
+  keepaliveStart: (payload) => ipcRenderer.invoke("finfo:keepalive-start", payload ?? {}),
+  keepaliveUpdate: (patch) => ipcRenderer.invoke("finfo:keepalive-update", patch ?? {}),
+  keepaliveStop: () => ipcRenderer.invoke("finfo:keepalive-stop"),
+  onKeepaliveLost: (callback) => {
+    if (typeof callback !== "function") {
+      throw new TypeError("onKeepaliveLost espera uma função");
+    }
+    keepaliveLostListeners.add(callback);
+    return () => keepaliveLostListeners.delete(callback);
+  },
 
   // Login Google no desktop: abre /auth/google?desktop=1 no navegador do
   // sistema (o Google bloqueia o login dentro da janela do Electron) e

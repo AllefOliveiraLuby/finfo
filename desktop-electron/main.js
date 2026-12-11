@@ -10,7 +10,7 @@
 // renderer só vê o que o preload expõe em `window.finfo`.
 "use strict";
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, desktopCapturer, ipcMain, session, shell } = require("electron");
+const { app, BrowserWindow, Tray, Menu, nativeImage, desktopCapturer, ipcMain, session, shell, clipboard } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { autoUpdater } = require("electron-updater");
@@ -299,13 +299,20 @@ function setupDesktopCapture() {
   // também é liberado: sem ele, requestFullscreen() da tela de
   // transmissão falha no .exe ("Permissions check failed") e o ⛶ não
   // maximiza nada — document.fullscreenEnabled continua true, então o
-  // renderer não tem como detectar a negação sozinho. As demais
-  // permissões continuam negadas, como antes (sem handler, o padrão do
-  // Electron também é negar).
+  // renderer não tem como detectar a negação sozinho.
+  // "clipboard-sanitized-write" também é liberado (fix 2026-12-11): sem
+  // ele, navigator.clipboard.writeText() rejeita com NotAllowedError no
+  // app instalado e nenhum "Copiar" funcionava — os botões mostravam o
+  // toast de sucesso mesmo com a cópia falhando. Só a ESCRITA é liberada;
+  // "clipboard-read" continua negado (nenhum caminho do app precisa ler
+  // o clipboard do sistema; a cópia usa o IPC finfo:write-clipboard).
+  // As demais permissões continuam negadas, como antes (sem handler, o
+  // padrão do Electron também é negar).
   const isAllowedPermission = (permission) =>
     permission === "media" ||
     permission === "display-capture" ||
-    permission === "fullscreen";
+    permission === "fullscreen" ||
+    permission === "clipboard-sanitized-write";
   session.defaultSession.setPermissionRequestHandler(
     (_webContents, permission, callback) => {
       callback(isAllowedPermission(permission));
@@ -392,6 +399,14 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Transmissão em segundo plano (Go Live, Fase 0): sem isso o
+      // Chromium aplica intensive throttling no renderer escondido
+      // (timers até 1/min após ~5 min) e o heartbeat da sessão de
+      // share (10 s, expiração 25 s no servidor) morre — a transmissão
+      // e a voz caem com o app minimizado ou na bandeja. Custo: um
+      // pouco mais de CPU/bateria em segundo plano — aceitável para um
+      // app em chamada (o Discord faz o equivalente).
+      backgroundThrottling: false,
     },
   });
 
@@ -419,7 +434,22 @@ function createWindow() {
       void shell.openExternal(url);
       return { action: "deny" };
     }
-    return { action: "allow" };
+    // Pop-out de transmissão (Go Live): a janela filha precisa da MESMA
+    // ponte do preload (window.finfo — fechar por IPC, always-on-top).
+    // Sem overrideBrowserWindowOptions o window.open nativo cria a janela
+    // sem o preload e o pop-out fica sem fechar nem fixar no topo.
+    return {
+      action: "allow",
+      overrideBrowserWindowOptions: {
+        webPreferences: {
+          preload: path.join(__dirname, "preload.js"),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      },
+    };
   });
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (new URL(url).origin !== new URL(APP_URL).origin) {
@@ -917,6 +947,24 @@ if (!gotLock) {
   // ler o package.json diretamente).
   ipcMain.handle("finfo:get-version", () => app.getVersion());
 
+  // Copiar para o clipboard do sistema (fix 2026-12-11): o renderer não
+  // pode confiar em navigator.clipboard.writeText() no app instalado —
+  // além da permissão, a API exige foco/ativação do usuário e falha em
+  // silêncio em alguns estados da janela. O clipboard do main não tem
+  // essas exigências e devolve se a escrita funcionou de verdade, para
+  // o cliente só mostrar "copiado" quando copiou. Só escrita; nada lê
+  // o clipboard por este canal. Texto vazio ou inválido → false.
+  ipcMain.handle("finfo:write-clipboard", async (_event, text) => {
+    try {
+      if (typeof text !== "string" || text.length === 0) return false;
+      await clipboard.writeText(text);
+      return true;
+    } catch (err) {
+      console.error(`[finfo] falha ao escrever no clipboard: ${err.message}`);
+      return false;
+    }
+  });
+
   // Login Google no desktop: o Google bloqueia o login dentro da janela
   // do Electron (user agent com "Electron" → fluxo restrito
   // GeneralOAuthLite / "This browser or app may not be secure"). O padrão
@@ -932,5 +980,192 @@ if (!gotLock) {
       console.error(`[finfo] falha ao abrir o navegador para o login Google: ${err.message}`);
       return false;
     }
+  });
+
+  // Pop-out da transmissão (Go Live, 1.0.20): a janela do pop-out (que é
+  // uma BrowserWindow comum, aberta por window.open same-origin) pede
+  // para ficar no topo — "Ficar no topo" / "Remover do topo", igual ao
+  // Discord. Aplica na janela QUE ENVIOU o IPC (event.sender), nunca
+  // na janela principal: o pop-out fixa a si mesmo. "screen-saver" é o
+  // nível que fica acima até de apps em tela cheia.
+  ipcMain.handle("finfo:set-always-on-top", (event, enabled) => {
+    try {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win) return false;
+      win.setAlwaysOnTop(enabled === true, "screen-saver");
+      return true;
+    } catch (err) {
+      console.error(`[finfo] falha ao fixar janela no topo: ${err.message}`);
+      return false;
+    }
+  });
+
+  // Fechar janela pelo renderer — NUNCA chamar window.close() no
+  // renderer: no Electron 44 ele destrói a janela sem passar pelo
+  // handler de "close" do main (fechar-para-bandeja é contornado e a
+  // presença some em < 10 s; provado no desenho de segundo plano).
+  // Por IPC, o main fecha: na janela principal o handler de "close"
+  // esconde para a bandeja (comportamento normal); no pop-out (janela
+  // sem handler de bandeja) a janela é destruída de verdade.
+  ipcMain.handle("finfo:close-window", (event) => {
+    try {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win) return false;
+      win.close();
+      return true;
+    } catch (err) {
+      console.error(`[finfo] falha ao fechar janela: ${err.message}`);
+      return false;
+    }
+  });
+
+  // Keepalive de voz/share no processo main (Go Live, segundo plano,
+  // Fase 0): o renderer entrega token + sala/peer/sessão e o main repete
+  // os POSTs de presença (voiceHeartbeat 4 s, shareHeartbeat 10 s) com
+  // o fetch do Node — imune ao intensive throttling do Chromium quando
+  // a janela fica escondida/minimizada por muito tempo. O poll de
+  // sinalização continua no renderer; o main só mantém a presença viva.
+  // O token nunca é persistido em disco — vive só na memória do main.
+  // 3 falhas seguidas num canal: avisa o renderer ("finfo:keepalive-lost")
+  // e para aquele canal; o renderer decide o que mostrar.
+  const keepaliveByContents = new Map();
+  function stopKeepaliveFor(webContents) {
+    const entry = keepaliveByContents.get(webContents);
+    if (!entry) return;
+    if (entry.voiceTimer) clearInterval(entry.voiceTimer);
+    if (entry.shareTimer) clearInterval(entry.shareTimer);
+    keepaliveByContents.delete(webContents);
+  }
+  async function postAction(action, args) {
+    const res = await fetch(`${APP_URL}/actions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action, args }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || typeof body.error === "string") {
+      throw new Error(body.error || `Falha na ação ${action} (HTTP ${res.status}).`);
+    }
+    return body.data;
+  }
+  function startKeepalive(webContents, payload) {
+    stopKeepaliveFor(webContents);
+    const entry = {
+      payload: {
+        token: typeof payload.token === "string" ? payload.token : "",
+        roomId: typeof payload.roomId === "string" ? payload.roomId : "",
+        peerId: typeof payload.peerId === "string" ? payload.peerId : "",
+        muted: payload.muted === true,
+        sharing: payload.sharing === true,
+        video: payload.video === true,
+        shareSessionId: typeof payload.shareSessionId === "string" ? payload.shareSessionId : "",
+      },
+      voiceFails: 0,
+      shareFails: 0,
+      voiceTimer: null,
+      shareTimer: null,
+    };
+    if (!entry.payload.token) return false;
+    if (entry.payload.roomId && entry.payload.peerId) {
+      entry.voiceTimer = setInterval(() => {
+        void (async () => {
+          try {
+            const data = await postAction("voiceHeartbeat", {
+              roomId: entry.payload.roomId,
+              peerId: entry.payload.peerId,
+              muted: entry.payload.muted,
+              sharing: entry.payload.sharing,
+              video: entry.payload.video,
+              token: entry.payload.token,
+            });
+            entry.voiceFails = 0;
+            if (data && data.present === false) {
+              if (entry.voiceTimer) clearInterval(entry.voiceTimer);
+              entry.voiceTimer = null;
+              try {
+                webContents.send("finfo:keepalive-lost", { channel: "voice", present: false });
+              } catch {
+                /* janela morta */
+              }
+            }
+          } catch (err) {
+            entry.voiceFails += 1;
+            console.error(`[finfo] keepalive voz falhou (${entry.voiceFails}/3): ${err.message}`);
+            if (entry.voiceFails >= 3) {
+              if (entry.voiceTimer) clearInterval(entry.voiceTimer);
+              entry.voiceTimer = null;
+              try {
+                webContents.send("finfo:keepalive-lost", { channel: "voice" });
+              } catch {
+                /* janela morta */
+              }
+            }
+          }
+        })();
+      }, 4000);
+    }
+    if (entry.payload.shareSessionId) {
+      entry.shareTimer = setInterval(() => {
+        void (async () => {
+          try {
+            const data = await postAction("shareHeartbeat", {
+              sessionId: entry.payload.shareSessionId,
+              token: entry.payload.token,
+            });
+            entry.shareFails = 0;
+            if (data && data.active === false) {
+              if (entry.shareTimer) clearInterval(entry.shareTimer);
+              entry.shareTimer = null;
+              try {
+                webContents.send("finfo:keepalive-lost", { channel: "share", active: false });
+              } catch {
+                /* janela morta */
+              }
+            }
+          } catch (err) {
+            entry.shareFails += 1;
+            console.error(`[finfo] keepalive share falhou (${entry.shareFails}/3): ${err.message}`);
+            if (entry.shareFails >= 3) {
+              if (entry.shareTimer) clearInterval(entry.shareTimer);
+              entry.shareTimer = null;
+              try {
+                webContents.send("finfo:keepalive-lost", { channel: "share" });
+              } catch {
+                /* janela morta */
+              }
+            }
+          }
+        })();
+      }, 10_000);
+    }
+    keepaliveByContents.set(webContents, entry);
+    webContents.once("destroyed", () => stopKeepaliveFor(webContents));
+    return true;
+  }
+  ipcMain.handle("finfo:keepalive-start", (event, payload) => {
+    try {
+      return startKeepalive(event.sender, payload ?? {});
+    } catch (err) {
+      console.error(`[finfo] falha ao iniciar keepalive: ${err.message}`);
+      return false;
+    }
+  });
+  ipcMain.handle("finfo:keepalive-update", (event, patch) => {
+    try {
+      const entry = keepaliveByContents.get(event.sender);
+      if (!entry) return false;
+      if (patch && typeof patch === "object") {
+        if (typeof patch.muted === "boolean") entry.payload.muted = patch.muted;
+        if (typeof patch.sharing === "boolean") entry.payload.sharing = patch.sharing;
+        if (typeof patch.video === "boolean") entry.payload.video = patch.video;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  ipcMain.handle("finfo:keepalive-stop", (event) => {
+    stopKeepaliveFor(event.sender);
+    return true;
   });
 }
