@@ -56,12 +56,16 @@ permissions:
 env:
   CI_PORT: "3123"
   CI_BASE_URL: http://127.0.0.1:3123
-  CI_DB: ${{ runner.temp }}/finfo-ci.db
 
 jobs:
   ci:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # runner.temp só existe a partir do nível do job — no env: do
+      # workflow o contexto `runner` é inválido e o GitHub rejeita o
+      # arquivo inteiro (runs #6/#7/#8, 2026-12-11).
+      CI_DB: ${{ runner.temp }}/finfo-ci.db
     steps:
       - uses: actions/checkout@v4
 
