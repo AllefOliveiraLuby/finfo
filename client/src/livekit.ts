@@ -42,6 +42,44 @@ import {
 
 export type ScreenCodec = "av1" | "vp9" | "h265" | "h264" | "vp8";
 
+/** Qualidade da transmissão Go Live (decisão do Allef, 2026-12-11):
+ * 720p/30 para todos; 1080p, 1440p, Fonte e 60 fps só no Turbo. O
+ * seletor nunca oferece 4K (o Discord com Nitro vai até 4K/60, mas o
+ * teto do FinFo para aqui). "source" = resolução nativa da fonte. */
+export type StreamResolution = "480p" | "720p" | "1080p" | "1440p" | "source";
+export type StreamFps = 15 | 30 | 60;
+export type ScreenShareQuality = { resolution: StreamResolution; fps: StreamFps };
+
+export const STREAM_QUALITY_PRESETS: Record<
+  StreamResolution,
+  { width: number; height: number; maxBitrate: number }
+> = {
+  "480p": { width: 854, height: 480, maxBitrate: 400_000 },
+  "720p": { width: 1280, height: 720, maxBitrate: 1_200_000 },
+  "1080p": { width: 1920, height: 1080, maxBitrate: 2_500_000 },
+  "1440p": { width: 2560, height: 1440, maxBitrate: 4_000_000 },
+  source: { width: 3840, height: 2160, maxBitrate: 6_000_000 },
+};
+
+/** Meta da transmissão de um peer, trocada pelo data channel do LiveKit
+ * (sem migração — decisão de desenho da 1.0.20): quem transmite publica
+ * quantos estão assistindo, se o último quadro está segurado (janela
+ * minimizada) e se a prévia está oculta; quem assiste recebe e mostra.
+ * Layout da tela de voz (1.0.20): qualidade, fonte e áudio também viajam
+ * na meta, para a linha ao vivo do topo ("{nome} está ao vivo · Janela
+ * do aplicativo · 720p/30fps · com áudio"). Opcionais — transmissores
+ * antigos (ou o caminho P2P, sem data channel) simplesmente não mandam. */
+export type ScreenMeta = {
+  type: "screen-meta";
+  viewers: number;
+  held: boolean;
+  hidePreview: boolean;
+  resolution?: StreamResolution;
+  fps?: StreamFps;
+  sourceKind?: "window" | "screen";
+  audio?: boolean;
+};
+
 /** Codec preferido NESTE navegador/GPU, do melhor para o mais compatível. */
 export function pickScreenCodec(): ScreenCodec {
   try {
@@ -84,6 +122,12 @@ export type ScreenEvents = {
   onRemoteCameraGone?: (peerId: string) => void;
   /** Qualidade da conexão com o SFU (para o selo "⚡ Adaptativo"). */
   onQuality: (label: string) => void;
+  /** Meta da transmissão de um peer (data channel): espectadores, hold
+   * do último quadro e ocultar-prévia. */
+  onScreenMeta?: (peerId: string, meta: ScreenMeta) => void;
+  /** Quantos estão assistindo À MINHA transmissão agora (contagem de
+   * inscritos na minha publicação de tela). */
+  onScreenViewers?: (count: number) => void;
 };
 
 const QUALITY_LABEL: Record<string, string> = {
@@ -106,6 +150,12 @@ export class ScreenShareSession {
   private cameraPublication: LocalTrackPublication | null = null;
   private remoteCameras = new Map<string, MediaStream>();
   private events: ScreenEvents;
+  // Última meta publicada por mim (viewers/held/hidePreview): reenviada
+  // quando a contagem de inscritos muda.
+  private lastMeta: Omit<ScreenMeta, "type"> = { viewers: 0, held: false, hidePreview: false };
+  // Quem está assistindo a cada tela (por trackSid): identidades que
+  // mandaram "screen-watch" e ainda não mandaram "screen-unwatch".
+  private screenWatchers = new Map<string, Set<string>>();
   // Tela remota por participante: o MESMO MediaStream carrega vídeo +
   // áudio do sistema — o <video> do palco toca os dois juntos. O áudio
   // pode chegar antes do vídeo (ordem de assinatura não é garantida),
@@ -168,6 +218,9 @@ export class ScreenShareSession {
         this.pendingScreenAudio.delete(participant.identity);
         this.remoteStreams.set(participant.identity, stream);
         this.events.onRemoteScreen(participant.identity, stream);
+        // Aviso quem transmite que estou assistindo (contagem de
+        // espectadores da tela dele).
+        void this.publishDataPacket({ type: "screen-watch", trackSid: pub.trackSid });
         return;
       }
       // Áudio do sistema da tela (publicado junto pelo startShare com
@@ -195,6 +248,7 @@ export class ScreenShareSession {
         this.remoteStreams.delete(participant.identity);
         this.pendingScreenAudio.delete(participant.identity);
         this.events.onRemoteScreenGone(participant.identity);
+        void this.publishDataPacket({ type: "screen-unwatch", trackSid: pub.trackSid });
         return;
       }
       if (track.kind === Track.Kind.Audio && pub.source === Track.Source.ScreenShareAudio) {
@@ -207,6 +261,50 @@ export class ScreenShareSession {
     lk.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
       if (participant.isLocal) this.events.onQuality(qualityLabel(quality));
     });
+    // Meta da transmissão (data channel): quem transmite publica
+    // viewers/held/hidePreview; quem assiste recebe e mostra no palco.
+    // Contagem de espectadores: quem ASSISTE avisa ("screen-watch" /
+    // "screen-unwatch" com o trackSid da tela); quem transmite conta os
+    // identidades distintas por trackSid. O SDK só emite
+    // LocalTrackSubscribed na PRIMEIRA inscrição — não dá a contagem.
+    lk.on(RoomEvent.DataReceived, (payload, participant) => {
+      if (!participant || participant.isLocal) return;
+      try {
+        const msg = JSON.parse(new TextDecoder().decode(payload)) as
+          | ScreenMeta
+          | { type: "screen-watch"; trackSid: string }
+          | { type: "screen-unwatch"; trackSid: string };
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "screen-meta") {
+          this.events.onScreenMeta?.(participant.identity, msg);
+          return;
+        }
+        if (msg.type === "screen-watch" || msg.type === "screen-unwatch") {
+          const set = this.screenWatchers.get(msg.trackSid) ?? new Set<string>();
+          if (msg.type === "screen-watch") set.add(participant.identity);
+          else set.delete(participant.identity);
+          this.screenWatchers.set(msg.trackSid, set);
+          if (msg.trackSid === this.screenPublication?.trackSid) {
+            const count = set.size;
+            this.events.onScreenViewers?.(count);
+            this.publishScreenMeta({ ...this.lastMeta, viewers: count });
+          }
+        }
+      } catch {
+        /* pacote de outro tipo — ignora */
+      }
+    });
+    lk.on(RoomEvent.ParticipantDisconnected, (participant) => {
+      let changed = false;
+      for (const set of this.screenWatchers.values()) {
+        if (set.delete(participant.identity)) changed = true;
+      }
+      if (changed && this.screenPublication) {
+        const count = this.screenWatchers.get(this.screenPublication.trackSid)?.size ?? 0;
+        this.events.onScreenViewers?.(count);
+        this.publishScreenMeta({ ...this.lastMeta, viewers: count });
+      }
+    });
     lk.on(RoomEvent.Disconnected, () => {
       this.room = null;
       this.roomName = null;
@@ -216,6 +314,7 @@ export class ScreenShareSession {
       this.remoteStreams.clear();
       this.remoteCameras.clear();
       this.pendingScreenAudio.clear();
+      this.screenWatchers.clear();
     });
     await lk.connect(url, token);
     this.room = lk;
@@ -227,11 +326,17 @@ export class ScreenShareSession {
    * Começa a transmitir: abre o seletor nativo de tela/janela/aba e publica
    * no SFU. Devolve o MediaStream local, para o palco mostrar a prévia.
    * O `onended` da faixa (usuário parou no seletor do sistema) é tratado por
-   * quem chama, igual ao P2P.
+   * quem chama, igual ao P2P. `opts.quality` escolhe a qualidade Go Live
+   * (resolução/fps/bitrate) — padrão 720p/30; `opts.audio === false` desliga
+   * o áudio do sistema.
    */
-  async startShare(): Promise<MediaStream> {
+  async startShare(opts?: { quality?: ScreenShareQuality; audio?: boolean }): Promise<MediaStream> {
     if (!this.room) throw new Error("Sala LiveKit não conectada.");
     const codec = pickScreenCodec();
+    const q = opts?.quality ?? { resolution: "720p", fps: 30 };
+    const preset = STREAM_QUALITY_PRESETS[q.resolution];
+    const maxBitrate = preset.maxBitrate;
+    const maxFramerate = q.fps;
     const pub = await this.room.localParticipant.setScreenShareEnabled(
       true,
       {
@@ -245,21 +350,33 @@ export class ScreenShareSession {
         // processadores são para microfone e deixam música e efeitos
         // abafados/cortados). Captura em estéreo (channelCount 2): o
         // som do jogo/vídeo chega com os dois canais.
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          channelCount: 2,
-        },
-        resolution: VideoPresets.h1080,
+        audio:
+          opts?.audio === false
+            ? false
+            : {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                channelCount: 2,
+              },
+        resolution:
+          q.resolution === "source"
+            ? VideoPresets.h2160
+            : q.resolution === "1440p"
+              ? VideoPresets.h1440
+              : q.resolution === "1080p"
+                ? VideoPresets.h1080
+                : q.resolution === "480p"
+                  ? VideoPresets.h540 // não existe h480 no livekit-client — h540 é o preset mais próximo; o teto de 400 kbps + applyConstraints (480p) limita de verdade
+                  : VideoPresets.h720,
         contentHint: "motion",
       },
       {
         videoCodec: codec,
         // SVC (VP9/AV1) já manda camadas; simulcast só para H264/VP8.
         simulcast: codec === "h264" || codec === "vp8",
-        videoEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 },
-        screenShareEncoding: { maxBitrate: 2_500_000, maxFramerate: 30 },
+        videoEncoding: { maxBitrate, maxFramerate },
+        screenShareEncoding: { maxBitrate, maxFramerate },
         // Áudio da tela em estéreo com bitrate alto (1.0.13): o preset
         // padrão do LiveKit é `music` (Opus 48 kbps, mono, com DTX —
         // feito para voz, corta música/efeitos e soa abafado). O
@@ -274,6 +391,84 @@ export class ScreenShareSession {
     const track = pub?.track;
     if (!track) throw new Error("Não foi possível publicar a tela no SFU.");
     return new MediaStream([track.mediaStreamTrack]);
+  }
+
+  /**
+   * Troca a qualidade NO MEIO da transmissão, sem re-capturar: limita
+   * a faixa de captura (`applyConstraints`) e o sender (`setParameters`
+   * com teto de bitrate/fps). Sem re-captura, sem piscar o palco.
+   */
+  async setShareQuality(q: ScreenShareQuality): Promise<void> {
+    const pub = this.screenPublication;
+    const track = pub?.track;
+    if (!track) return;
+    const preset = STREAM_QUALITY_PRESETS[q.resolution];
+    try {
+      await track.mediaStreamTrack.applyConstraints({
+        width: { max: preset.width },
+        height: { max: preset.height },
+        frameRate: { max: q.fps },
+      });
+    } catch {
+      /* o navegador mantém a captura atual */
+    }
+    try {
+      const sender = track.sender;
+      if (sender) {
+        const params = sender.getParameters();
+        params.degradationPreference = "maintain-framerate";
+        params.encodings = [
+          {
+            ...(params.encodings?.[0] ?? {}),
+            maxBitrate: preset.maxBitrate,
+            maxFramerate: q.fps,
+          },
+        ];
+        await sender.setParameters(params);
+      }
+    } catch {
+      /* sender params são best-effort */
+    }
+  }
+
+  /**
+   * Troca a faixa de vídeo publicada sem republicar (segurar o último
+   * quadro, Go Live segundo plano): o sender troca a fonte e os
+   * espectadores continuam na mesma publicação, sem corte. Usado pelo
+   * hold do último quadro — `track` é o track do canvas (quadro
+   * congelado) e, na volta, a faixa original de captura.
+   */
+  async replaceScreenTrack(track: MediaStreamTrack): Promise<void> {
+    const pub = this.screenPublication;
+    const sender = pub?.track?.sender;
+    if (!sender) return;
+    try {
+      await sender.replaceTrack(track);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  /** Quantos estão assistindo à MINHA transmissão agora (SFU). */
+  getScreenViewers(): number {
+    const sid = this.screenPublication?.trackSid;
+    if (!sid) return 0;
+    return this.screenWatchers.get(sid)?.size ?? 0;
+  }
+
+  /** Publica a meta da minha transmissão (viewers/held/hidePreview). */
+  async publishScreenMeta(meta: Omit<ScreenMeta, "type">): Promise<void> {
+    this.lastMeta = meta;
+    await this.publishDataPacket({ type: "screen-meta", ...meta });
+  }
+
+  private async publishDataPacket(obj: unknown): Promise<void> {
+    if (!this.room) return;
+    try {
+      await this.room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(obj)), { reliable: true });
+    } catch {
+      /* sem sala ou sem data channel — best-effort */
+    }
   }
 
   /**

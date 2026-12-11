@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FIELDS } from "./fields";
 import type { Actions } from "../../server/src/actions";
@@ -14,22 +15,28 @@ import {
   type MenuGroupRef,
   type RoomMenuInfo,
 } from "./context-menus";
-import type { LiveKitHealth, ScreenShareSession } from "./livekit";
+import { ScreenShareSession, type LiveKitHealth, type ScreenMeta, type ScreenShareQuality, type StreamFps, type StreamResolution } from "./livekit";
 // Ponte do app de desktop (Electron): detecção, fontes de captura de tela
 // e áudio nativo. No web, window.finfo não existe e tudo degrada sem
 // mudar o comportamento do navegador.
 import {
   checkForUpdates,
+  closeWindow,
   downloadUpdate,
   getAppVersion,
   getAutoStart,
   getMinimizeToTray,
   isDesktopApp,
   isScreenSourceId,
+  keepaliveStart,
+  keepaliveStop,
+  keepaliveUpdate,
   listCaptureSources,
+  onKeepaliveLost,
   onUpdateEvent,
   openGoogleAuth,
   quitAndInstall,
+  setAlwaysOnTop,
   setAutoStart,
   setCaptureSource,
   setMinimizeToTray,
@@ -1221,6 +1228,214 @@ const SHARE_TIERS = [
 ] as const;
 const SHARE_START_TIER = 1; // 720p30: leve por padrão
 
+// Go Live (1.0.20): qualidade escolhida no seletor. Decisão do Allef
+// (2026-12-11 10:38, atualizada): TUDO LIBERADO para todos por enquanto
+// — sem trava por Turbo: todas as resoluções (480p, 720p, 1080p, 1440p,
+// Fonte) e todos os fps (15, 30, 60) para qualquer usuário. Teto de 50
+// espectadores por transmissão (decisão do Allef 2026-12-11 10:39,
+// corrigindo o "sem limite" de 10:38 — client-side, ver MAX_STREAM_VIEWERS).
+// O Turbo continua bloqueado como produto, mas a qualidade da transmissão
+// não é o que o diferencia por enquanto.
+export type StreamQuality = ScreenShareQuality;
+const DEFAULT_STREAM_QUALITY: StreamQuality = { resolution: "720p", fps: 30 };
+const STREAM_RESOLUTIONS: { id: StreamResolution; label: string }[] = [
+  { id: "480p", label: "480p" },
+  { id: "720p", label: "720p" },
+  { id: "1080p", label: "1080p" },
+  { id: "1440p", label: "1440p" },
+  { id: "source", label: "Fonte" },
+];
+const STREAM_FPS_OPTIONS: StreamFps[] = [15, 30, 60];
+// Teto de captura/bitrate por qualidade (espelha STREAM_QUALITY_PRESETS
+// do livekit.ts; aqui também serve o caminho P2P).
+const STREAM_QUALITY_CAPS: Record<StreamResolution, { width: number; height: number; bitrate: number }> = {
+  "480p": { width: 854, height: 480, bitrate: 400_000 },
+  "720p": { width: 1280, height: 720, bitrate: 1_200_000 },
+  "1080p": { width: 1920, height: 1080, bitrate: 2_500_000 },
+  "1440p": { width: 2560, height: 1440, bitrate: 4_000_000 },
+  source: { width: 3840, height: 2160, bitrate: 6_000_000 },
+};
+function streamQualityLabel(q: StreamQuality): string {
+  return `${q.resolution === "source" ? "Fonte" : q.resolution} · ${q.fps} fps`;
+}
+
+// Layout da tela de voz (1.0.20): rótulo da fonte na linha ao vivo do
+// topo ("{nome} está ao vivo · Janela do aplicativo · 720p/30fps · com
+// áudio"). Sem detecção de jogo (fora da primeira leva), a janela não
+// tem nome de jogo — o rótulo é o tipo da fonte, como no Discord.
+function liveSourceLabel(kind: "window" | "screen" | null | undefined): string {
+  return kind === "screen" ? "Tela inteira" : "Janela do aplicativo";
+}
+
+// "720p/30" para o selo do tile da transmissão (o Discord mostra
+// "720p/30" no tile e "720p/30fps" na linha do topo).
+function liveQualityShort(resolution: StreamResolution, fps: number): string {
+  return `${resolution === "source" ? "Fonte" : resolution}/${fps}`;
+}
+
+// Go Live — menu da engrenagem da transmissão (qualidade no meio da
+// live, Alterar janela e Encerrar) renderizado em PORTAL no
+// document.body. Antes ele era filho do .pip-box (w-[320px] com
+// overflow-hidden) e do .stage-box (overflow-hidden): o menu w-72,
+// alinhado à direita da engrenagem, transbordava ~115 px para a
+// esquerda e ~50 px para baixo e era CORTADO — o título lia
+// "ANSMISSÃO", "1080p" virava "080p" e o "Encerrar transmissão" nem
+// aparecia (bug 2026-12-11, prova em golive-implementado-pip.png). Em
+// portal, com posição fixa medida no botão-âncora, o menu nunca é
+// cortado pela caixa do PiP/palco: abre para baixo quando cabe e para
+// cima quando não cabe, sempre contido na janela.
+function ShareGearMenuPortal(props: {
+  anchorRef: RefObject<HTMLButtonElement | null>;
+  quality: StreamQuality;
+  onChangeQuality: (q: StreamQuality) => void;
+  onSwitchSource: () => void;
+  onEnd: () => void;
+  onClose: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+
+  // Mede o botão-âncora e o próprio menu para posicionar (e inverter
+  // para cima quando não cabe embaixo). Roda no layout effect, antes
+  // da pintura, para não piscar.
+  useLayoutEffect(() => {
+    const place = () => {
+      const anchor = props.anchorRef.current;
+      const menu = menuRef.current;
+      if (!anchor || !menu) return;
+      const r = anchor.getBoundingClientRect();
+      const w = 288; // w-72
+      const h = menu.offsetHeight;
+      const left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8));
+      const below = r.bottom + 4;
+      const top = below + h <= window.innerHeight - 8 ? below : Math.max(8, r.top - 4 - h);
+      setPos({ top, left });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Fechar clicando fora (exceto no botão-âncora, que alterna o menu)
+  // ou com Escape.
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (menuRef.current?.contains(t)) return;
+      if (props.anchorRef.current?.contains(t)) return;
+      onCloseRef.current();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const q = props.quality;
+  return createPortal(
+    <div
+      ref={menuRef}
+      data-share-gear-menu
+      className="fixed z-[100] w-72 rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl p-3 text-left"
+      style={pos ? { top: pos.top, left: pos.left } : { visibility: "hidden", top: 0, left: 0 }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--dim)] mb-1.5">Qualidade da transmissão</p>
+      <div className="flex flex-wrap gap-1" role="group" aria-label="Resolução">
+        {STREAM_RESOLUTIONS.map((r) => (
+          <button
+            key={r.id}
+            type="button"
+            onClick={() => props.onChangeQuality({ resolution: r.id, fps: q.fps })}
+            aria-pressed={q.resolution === r.id}
+            className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.resolution === r.id ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#BFE97A]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+          >
+            {r.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-1 mt-1" role="group" aria-label="Quadros por segundo">
+        {STREAM_FPS_OPTIONS.map((f) => (
+          <button
+            key={f}
+            type="button"
+            onClick={() => props.onChangeQuality({ resolution: q.resolution, fps: f })}
+            aria-pressed={q.fps === f}
+            className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.fps === f ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#BFE97A]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+          >
+            {f} fps
+          </button>
+        ))}
+      </div>
+      <p className="text-[11px] text-[var(--dim)] mt-1.5">Agora: {streamQualityLabel(q)} · vale para todos, sem trava de Turbo.</p>
+      <div className="border-t border-[var(--border)] mt-2 pt-2 flex flex-col gap-1">
+        <button
+          type="button"
+          onClick={() => {
+            props.onClose();
+            props.onSwitchSource();
+          }}
+          className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs font-medium text-left"
+        >
+          ⇄ Alterar janela
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            props.onClose();
+            props.onEnd();
+          }}
+          className="px-2 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-medium text-left"
+        >
+          ⏹ Encerrar transmissão
+        </button>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+// Índice do tier P2P que NÃO passa da qualidade escolhida (o adaptativo
+// pode descer por congestionamento, mas nunca subir acima da escolha).
+function qualityCapTierIdx(q: StreamQuality): number {
+  const cap = STREAM_QUALITY_CAPS[q.resolution];
+  let idx = SHARE_TIERS.length - 1;
+  for (let i = 0; i < SHARE_TIERS.length; i += 1) {
+    const t = SHARE_TIERS[i];
+    if (t && t.width <= cap.width && t.height <= cap.height && t.fps <= q.fps) {
+      idx = i;
+      break;
+    }
+  }
+  return idx;
+}
+
+/** Meta de uma transmissão remota (recebida pelo data channel do SFU):
+ * espectadores, último quadro segurado e ocultar-prévia. `heldLocal`
+ * é o watchdog local do espectador (sem quadros novos há 3 s).
+ * Layout da tela de voz (1.0.20): qualidade, fonte e áudio também
+ * chegam na meta (opcionais — sem eles, a linha ao vivo do topo cai
+ * para "{nome} está ao vivo", sem inventar dados). */
+export type RemoteStreamMeta = {
+  viewers: number;
+  held: boolean;
+  hidePreview: boolean;
+  heldLocal?: boolean;
+  resolution?: StreamResolution;
+  fps?: StreamFps;
+  sourceKind?: "window" | "screen";
+  audio?: boolean;
+};
+
 type PeerConn = {
   pc: RTCPeerConnection;
   audioEl: HTMLAudioElement;
@@ -1314,6 +1529,30 @@ type VoiceApi = {
   selectedScreenPeerId: string | null;
   selectRemoteScreen: (peerId: string | null) => void;
   shareQuality: { tier: string; rttMs: number | null } | null;
+  // Go Live (1.0.20): qualidade escolhida no seletor (padrão 720p/30),
+  // troca no meio da transmissão, espectadores da minha tela, meta das
+  // telas remotas (viewers/held/hidePreview), se o meu último quadro
+  // está segurado (janela minimizada) e o tipo da fonte atual.
+  shareQualityChoice: StreamQuality;
+  changeShareQuality: (q: StreamQuality) => Promise<void>;
+  shareViewers: number;
+  remoteStreamMeta: Record<string, RemoteStreamMeta>;
+  // Marca/desmarca o "último quadro segurado" detectado LOCALMENTE pelo
+  // espectador (watchdog de quadros) — sem tocar na meta vinda do data
+  // channel do transmissor.
+  setRemoteStreamHeld: (peerId: string, heldLocal: boolean) => void;
+  shareHeld: boolean;
+  shareSourceKind: "window" | "screen" | null;
+  // Pré-visualizações da transmissão (global, ligada por padrão): quando
+  // desligada, a tela de quem transmite não abre sozinha no palco —
+  // entra-se pelo botão "Assistir transmissão".
+  streamPreviewsEnabled: boolean;
+  setStreamPreviewsEnabled: (enabled: boolean) => void;
+  // Aceleração de hardware (Videochamada): ligada por padrão; desligar
+  // ajuda quando a transmissão está com lag. Flag persistido por
+  // enquanto — sem aplicação no pipeline de captura nesta leva.
+  hardwareAcceleration: boolean;
+  setHardwareAcceleration: (enabled: boolean) => void;
   micError: string | null;
   micDetail: string | null;
   micDevices: { deviceId: string; label: string }[];
@@ -1337,13 +1576,16 @@ type VoiceApi = {
   // como antes (getDisplayMedia / WebRTC do navegador).
   isDesktop: boolean;
   // Seletor próprio de fonte de captura (só no desktop): estado do modal
-  // e as ações de confirmar/cancelar a escolha do usuário.
+  // e as ações de confirmar/cancelar a escolha do usuário. O confirmar
+  // leva a qualidade Go Live e o ocultar-prévia escolhidos no seletor.
   capturePicker: CapturePickerState | null;
-  confirmCaptureSource: (id: string, audio: boolean) => void;
+  confirmCaptureSource: (id: string, audio: boolean, quality?: StreamQuality, hidePreview?: boolean) => void;
   cancelCapturePicker: () => void;
   // Troca a tela/janela transmitida no meio da transmissão, sem sair da
-  // voz (só no desktop; no web o botão nem aparece).
-  switchShareSource: () => Promise<void>;
+  // voz (desktop e web — no web, parar + recomeçar com novo
+  // getDisplayMedia). `tab` pré-seleciona a aba do seletor ("screens"
+  // para o botão "Tela inteira" do aviso de quadro segurado).
+  switchShareSource: (tab?: "apps" | "screens") => Promise<void>;
   joining: boolean;
   clearMicError: () => void;
   // Entrar na voz; com opts.audience, entra como PLATEIA de palco
@@ -1452,21 +1694,24 @@ function describeMicError(e: unknown, permState: string | null): string {
 
 // Seletor próprio de fonte de captura (só no desktop): estado do modal
 // aberto pelo useVoice. `nonce` muda a cada abertura para o modal
-// reiniciar a seleção local.
+// reiniciar a seleção local. `initialTab` pré-seleciona a aba
+// (o aviso de quadro segurado abre direto em "Telas").
 type CapturePickerState = {
   mode: "start" | "switch";
   sources: CaptureSource[];
   nonce: number;
+  initialTab?: "apps" | "screens";
 };
 
 // Resultado da escolha de fonte no desktop:
 // - "direct": não é desktop, ou o seletor falhou — chama getDisplayMedia
 //   direto (no desktop o handler do main resolve com a primeira tela).
-// - "choice": fonte escolhida e já gravada no main.
+// - "choice": fonte escolhida e já gravada no main, com a qualidade Go
+//   Live e o ocultar-prévia escolhidos no seletor.
 // - "cancelled": o usuário fechou o modal — não chama getDisplayMedia.
 type CapturePick =
   | { kind: "direct" }
-  | { kind: "choice"; id: string; audio: boolean }
+  | { kind: "choice"; id: string; audio: boolean; quality: StreamQuality; hidePreview: boolean }
   | { kind: "cancelled" };
 
 function readStoredIdList(key: string): string[] {
@@ -1577,12 +1822,76 @@ function useVoice(
   const capturePickRef = useRef<((pick: CapturePick) => void) | null>(null);
   const captureNonceRef = useRef(0);
 
+  // Go Live (1.0.20): qualidade escolhida no seletor (padrão 720p/30),
+  // lembrada entre transmissões; espectadores da minha tela; meta das
+  // telas remotas (viewers/held/hidePreview, via data channel do SFU);
+  // se o meu último quadro está segurado (janela minimizada); o tipo da
+  // fonte atual (janela ou tela inteira — decide o auto-pause do PiP);
+  // pré-visualizações ligadas por padrão (localStorage).
+  const [shareQualityChoice, setShareQualityChoice] = useState<StreamQuality>(DEFAULT_STREAM_QUALITY);
+  const shareQualityChoiceRef = useRef<StreamQuality>(DEFAULT_STREAM_QUALITY);
+  const [shareViewers, setShareViewers] = useState(0);
+  const [remoteStreamMeta, setRemoteStreamMeta] = useState<Record<string, RemoteStreamMeta>>({});
+  const remoteStreamMetaRef = useRef<Record<string, RemoteStreamMeta>>({});
+  const [shareHeld, setShareHeld] = useState(false);
+  const shareHeldRef = useRef(false);
+  const [shareSourceKind, setShareSourceKind] = useState<"window" | "screen" | null>(null);
+  // Layout da tela de voz (1.0.20): a meta publicada inclui qualidade,
+  // fonte e áudio — o publishMyMeta é useCallback sem dependências, então
+  // a fonte viaja por ref. O setter abaixo mantém estado e ref juntos
+  // (só o estado atrasaria um render e a meta sairia com a fonte velha).
+  const shareSourceKindRef = useRef<"window" | "screen" | null>(null);
+  const setShareSourceKindBoth = useCallback((kind: "window" | "screen" | null) => {
+    shareSourceKindRef.current = kind;
+    setShareSourceKind(kind);
+  }, []);
+  const hidePreviewRef = useRef(false);
+  const [streamPreviewsEnabled, setStreamPreviewsEnabledState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("finfo_stream_previews") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const streamPreviewsEnabledRef = useRef(streamPreviewsEnabled);
+  // Aceleração de hardware (Go Live, guia do Discord art. 33030151293079):
+  // ligada por padrão; desligar ajuda quando a transmissão está com lag.
+  // Por enquanto é só o flag (persistido) — a aplicação real no pipeline
+  // de captura fica para a próxima leva (limitação documentada).
+  const [hardwareAcceleration, setHardwareAccelerationState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("finfo_hardware_acceleration") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const setHardwareAcceleration = useCallback((enabled: boolean) => {
+    setHardwareAccelerationState(enabled);
+    try {
+      localStorage.setItem("finfo_hardware_acceleration", enabled ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, []);
+  // Quando comecei a assistir (para o teto de 50: quem já assistia antes
+  // do teto estourar não é expulso — só novos espectadores são barrados).
+  const spectateStartedAtRef = useRef(0);
+  // Teto de espectadores por transmissão (decisão do Allef, igual ao
+  // Discord): 50. Só client-side — o servidor não impõe no
+  // /livekit/token (limitação documentada no TEST-REPORT).
+  const MAX_STREAM_VIEWERS = 50;
+  // Handler da meta de transmissão remota (data channel): vive num ref
+  // porque o ensureLkRoom (definido antes) precisa dele, mas o teto de
+  // 50 precisa do stopWatching (definido depois).
+  const handleScreenMetaRef = useRef<((peerId: string, meta: ScreenMeta) => void) | null>(null);
+
   // Abre o seletor próprio de fonte (desktop) e aguarda a escolha.
   // No web, ou se a lista de fontes falhar, devolve "direct" — quem chama
   // segue com getDisplayMedia como hoje (no desktop o handler do main
   // resolve com a primeira tela). Cancelar devolve "cancelled".
+  // `initialTab` pré-seleciona a aba do seletor (apps/screens).
   const openCapturePicker = useCallback(
-    async (mode: "start" | "switch"): Promise<CapturePick> => {
+    async (mode: "start" | "switch", initialTab?: "apps" | "screens"): Promise<CapturePick> => {
       if (!isDesktop) return { kind: "direct" };
       if (capturePickRef.current) return { kind: "cancelled" };
       let sources: CaptureSource[];
@@ -1593,7 +1902,7 @@ function useVoice(
       }
       if (sources.length === 0) return { kind: "direct" };
       captureNonceRef.current += 1;
-      setCapturePicker({ mode, sources, nonce: captureNonceRef.current });
+      setCapturePicker({ mode, sources, nonce: captureNonceRef.current, initialTab });
       const pick = await new Promise<CapturePick>((resolve) => {
         capturePickRef.current = resolve;
       });
@@ -1610,12 +1919,53 @@ function useVoice(
     [isDesktop],
   );
 
-  const confirmCaptureSource = useCallback((id: string, audio: boolean) => {
-    capturePickRef.current?.({ kind: "choice", id, audio });
-  }, []);
+  const confirmCaptureSource = useCallback(
+    (id: string, audio: boolean, quality?: StreamQuality, hidePreview?: boolean) => {
+      capturePickRef.current?.({
+        kind: "choice",
+        id,
+        audio,
+        quality: quality ?? shareQualityChoiceRef.current,
+        hidePreview: hidePreview ?? false,
+      });
+    },
+    [],
+  );
 
   const cancelCapturePicker = useCallback(() => {
     capturePickRef.current?.({ kind: "cancelled" });
+  }, []);
+
+  // Publica a meta da minha transmissão (viewers/held/hidePreview) no
+  // data channel do SFU — quem assiste recebe e mostra no palco. No P2P
+  // não há data channel: a meta só existe localmente.
+  // Layout da tela de voz (1.0.20): a meta também leva qualidade, fonte
+  // e áudio, para a linha ao vivo do topo de quem assiste ("{nome} está
+  // ao vivo · Janela do aplicativo · 720p/30fps · com áudio"). O áudio
+  // é lido da faixa real da captura (sem faixa = sem áudio).
+  const publishMyMeta = useCallback(() => {
+    const lk = lkRef.current;
+    if (!lk?.connected) return;
+    const q = shareQualityChoiceRef.current;
+    void lk.publishScreenMeta({
+      viewers: lk.getScreenViewers(),
+      held: shareHeldRef.current,
+      hidePreview: hidePreviewRef.current,
+      resolution: q.resolution,
+      fps: q.fps,
+      sourceKind: shareSourceKindRef.current ?? undefined,
+      audio: (screenStreamRef.current?.getAudioTracks().length ?? 0) > 0,
+    });
+  }, []);
+
+  const setStreamPreviewsEnabled = useCallback((enabled: boolean) => {
+    streamPreviewsEnabledRef.current = enabled;
+    setStreamPreviewsEnabledState(enabled);
+    try {
+      localStorage.setItem("finfo_stream_previews", enabled ? "1" : "0");
+    } catch {
+      /* best-effort */
+    }
   }, []);
   const [micError, setMicError] = useState<string | null>(null);
   const [micDetail, setMicDetail] = useState<string | null>(null);
@@ -1715,6 +2065,10 @@ function useVoice(
   const roomRef = useRef<string | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  // Faixa do canvas de hold (último quadro segurado): quando ativa, é
+  // ela que está publicada (SFU/P2P) — peers que entram no meio da
+  // transmissão recebem o hold, não a faixa crua (preta).
+  const holdTrackRef = useRef<MediaStreamTrack | null>(null);
   const pcsRef = useRef<Map<string, PeerConn>>(new Map());
   const lastSignalRef = useRef(0);
   // Fila de sinais por peer (1.0.7): os sinais chegavam em rajada e eram
@@ -2485,6 +2839,12 @@ function useVoice(
         onRemoteCameraGone: (remotePeerId) => removeRemoteCamera(remotePeerId),
         onQuality: (label) =>
           setShareQuality((cur) => (cur ? { ...cur, tier: `SFU · ${label}` } : cur)),
+        // Meta da transmissão (data channel): espectadores, hold do
+        // último quadro e ocultar-prévia. O handler real vive em
+        // handleScreenMetaRef (definido depois do stopWatching, que o
+        // teto de 50 precisa) — aqui só despacha.
+        onScreenMeta: (peerIdArg, meta) => handleScreenMetaRef.current?.(peerIdArg, meta),
+        onScreenViewers: (count) => setShareViewers(count),
       });
       await session.join(target, sessionToken, peerId, publish);
       lkRef.current = session;
@@ -2813,7 +3173,9 @@ function useVoice(
     if (opts.screen && !entry.screenAttached) {
       const stream = screenStreamRef.current;
       if (stream) {
-        const vt = stream.getVideoTracks()[0];
+        // Hold do último quadro ativo? O peer novo recebe a faixa do
+        // canvas (quadro congelado), não a faixa crua (preta).
+        const vt = holdTrackRef.current ?? stream.getVideoTracks()[0];
         if (vt) {
           entry.videoSender = entry.pc.addTrack(vt, stream);
           const sender = entry.videoSender;
@@ -3158,6 +3520,12 @@ function useVoice(
     shareTierRef.current = SHARE_START_TIER;
     shareGoodStreakRef.current = 0;
     shareStatsRef.current.clear();
+    // Go Live: zera o estado da transmissão (espectadores, hold, fonte).
+    setShareViewers(0);
+    setShareHeld(false);
+    shareHeldRef.current = false;
+    hidePreviewRef.current = false;
+    setShareSourceKindBoth(null);
     // Parei de transmitir: se outro transmite, a tela dele assume o
     // palco sozinha (antes o palco ficava sem tela até o refetch).
     refreshEffectiveRemoteScreen();
@@ -3291,6 +3659,65 @@ function useVoice(
     }
   }, [clearRemoteScreens, closePeer]);
 
+  // Meta da transmissão remota (data channel do SFU): guarda viewers/
+  // held/hidePreview por peer e impõe o teto de 50 espectadores para
+  // QUEM ACABOU DE ENTRAR — se a meta chega com mais de 50 e comecei a
+  // assistir há menos de 10 s, sou o 51º e saio com aviso. Quem já
+  // assistia antes do teto estourar não é expulso. No P2P não há meta:
+  // o teto só vale no SFU (limitação documentada).
+  const handleScreenMeta = useCallback(
+    (peerIdArg: string, meta: ScreenMeta) => {
+      const next: RemoteStreamMeta = {
+        viewers: meta.viewers,
+        held: meta.held,
+        hidePreview: meta.hidePreview,
+        heldLocal: remoteStreamMetaRef.current[peerIdArg]?.heldLocal,
+        // Layout da tela de voz (1.0.20): qualidade/fonte/áudio do
+        // transmissor alimentam a linha ao vivo do topo.
+        resolution: meta.resolution,
+        fps: meta.fps,
+        sourceKind: meta.sourceKind,
+        audio: meta.audio,
+      };
+      remoteStreamMetaRef.current = { ...remoteStreamMetaRef.current, [peerIdArg]: next };
+      setRemoteStreamMeta(remoteStreamMetaRef.current);
+      if (
+        meta.viewers > MAX_STREAM_VIEWERS &&
+        spectatingRef.current &&
+        remoteScreensRef.current.has(peerIdArg) &&
+        Date.now() - spectateStartedAtRef.current < 10_000
+      ) {
+        notify("Esta transmissão já tem 50 espectadores — o limite do Go Live. Tente de novo mais tarde.");
+        stopWatching();
+      }
+    },
+    [notify, stopWatching],
+  );
+  useEffect(() => {
+    handleScreenMetaRef.current = handleScreenMeta;
+  }, [handleScreenMeta]);
+
+  // Go Live — watchdog local do espectador: marca `heldLocal` na meta de
+  // um peer sem tocar nos campos vindos do data channel (viewers/held/
+  // hidePreview do transmissor). Usado pelo palco para mostrar a faixa
+  // "Transmissão pausada" quando o vídeo remoto congela.
+  const setRemoteStreamHeld = useCallback((peerIdArg: string, heldLocal: boolean) => {
+    const cur = remoteStreamMetaRef.current[peerIdArg];
+    if ((cur?.heldLocal ?? false) === heldLocal) return;
+    const next: RemoteStreamMeta = {
+      viewers: cur?.viewers ?? 0,
+      held: cur?.held ?? false,
+      hidePreview: cur?.hidePreview ?? false,
+      heldLocal,
+      resolution: cur?.resolution,
+      fps: cur?.fps,
+      sourceKind: cur?.sourceKind,
+      audio: cur?.audio,
+    };
+    remoteStreamMetaRef.current = { ...remoteStreamMetaRef.current, [peerIdArg]: next };
+    setRemoteStreamMeta(remoteStreamMetaRef.current);
+  }, []);
+
   // Abre a conexão só-de-vídeo de espectador com UM transmissor (P2P):
   // oferta sem áudio, sem mandar microfone nem tela. Usada pelo
   // watchScreen e pela reconciliação de espectador (1.0.7) — antes o
@@ -3343,9 +3770,13 @@ function useVoice(
     spectateRoomRef.current = roomId;
     setSpectateRoomId(roomId);
     spectatingRef.current = true;
+    spectateStartedAtRef.current = Date.now();
     setSpectating(true);
     if (lkConfigRef.current.configured) {
       try {
+        // Teto de 50 espectadores (SFU): a meta de cada transmissor
+        // chega pelo data channel e o handleScreenMeta barra quem entrou
+        // por último quando passa de 50.
         if (await ensureLkRoom(roomId)) return;
       } catch {
         /* cai para o P2P */
@@ -3355,12 +3786,18 @@ function useVoice(
       const res = await api.voiceParticipants({ roomId, token: tokenRef.current ?? "" });
       const sharers = res.participants.filter((p) => p.sharing && p.peerId !== peerId);
       for (const sharer of sharers) {
+        // Teto de 50 (P2P, quando a meta já é conhecida): não conecta
+        // num transmissor que já tem 50 espectadores.
+        if ((remoteStreamMetaRef.current[sharer.peerId]?.viewers ?? 0) >= MAX_STREAM_VIEWERS) {
+          notify(`A transmissão de ${sharer.displayName} já tem 50 espectadores — o limite do Go Live.`);
+          continue;
+        }
         await connectSpectatorTo(roomId, sharer.peerId);
       }
     } catch {
       /* ninguém transmitindo no momento; o palco mostra o botão de novo */
     }
-  }, [connectSpectatorTo, ensureLkRoom, peerId, stopWatching]);
+  }, [connectSpectatorTo, ensureLkRoom, notify, peerId, stopWatching]);
 
   // Requests the microphone as a sweep of strategies, not a single attempt.
   // The old code only retried on OverconstrainedError, so when Chrome
@@ -3878,8 +4315,12 @@ function useVoice(
         shareSessionIdRef.current = res.sessionId;
         setShareSessionId(res.sessionId);
         shareSessionKindRef.current = "screen";
-      } catch {
-        notify("Não foi possível iniciar a transmissão sem voz. Tente de novo.");
+      } catch (e) {
+        // A mensagem do servidor já diz o motivo (ex.: falta da
+        // permissão Vídeo no canal — "Você não tem permissão para
+        // transmitir vídeo ou tela nesta sala."). Mostrar ela em vez
+        // do aviso genérico.
+        notify(e instanceof Error && e.message ? e.message : "Não foi possível iniciar a transmissão sem voz. Tente de novo.");
         return;
       }
     }
@@ -3901,16 +4342,34 @@ function useVoice(
             if (shareOnly) endShareSessionLocal();
             return;
           }
-          const stream = await lkRef.current.startShare();
+          // Qualidade Go Live: a escolhida no seletor (desktop) ou a
+          // última escolhida (web, que usa o seletor nativo do navegador
+          // e troca a qualidade pela engrenagem do PiP).
+          const q = pick.kind === "choice" ? pick.quality : shareQualityChoiceRef.current;
+          shareQualityChoiceRef.current = q;
+          setShareQualityChoice(q);
+          hidePreviewRef.current = pick.kind === "choice" ? pick.hidePreview : false;
+          const stream = await lkRef.current.startShare({
+            quality: q,
+            audio: pick.kind === "choice" ? pick.audio : true,
+          });
           const vt = stream.getVideoTracks()[0];
           if (!vt) throw new Error("no video track");
           vt.contentHint = "motion";
           screenStreamRef.current = stream;
           setLocalScreenStream(stream);
+          setShareSourceKindBoth(
+            pick.kind === "choice"
+              ? isScreenSourceId(pick.id)
+                ? "screen"
+                : "window"
+              : (vt.getSettings().displaySurface === "monitor" ? "screen" : "window"),
+          );
           vt.onended = () => stopShareInternal();
           sharingRef.current = true;
           setSharing(true);
-          setShareQuality({ tier: "SFU · 1080p30 adaptativo", rttMs: null });
+          setShareQuality({ tier: `SFU · ${streamQualityLabel(q)}`, rttMs: null });
+          publishMyMeta();
           // Transmitindo, o palco mostra a minha prévia — a tela remota
           // efetiva some até eu escolher assistir a outra (abas do palco).
           refreshEffectiveRemoteScreen();
@@ -3947,14 +4406,19 @@ function useVoice(
       // web, o picker é o do navegador (comportamento de antes).
       const pick = await openCapturePicker("start");
       if (pick.kind === "cancelled") return;
-      const startTier = SHARE_TIERS[SHARE_START_TIER];
-      // Capture already capped at the starting tier: the browser never
-      // captures (or encodes) more pixels/frames than we intend to send.
+      // Qualidade Go Live (mesma regra do SFU): a escolhida no seletor
+      // ou a última escolhida. A captura já nasce limitada a ela.
+      const q = pick.kind === "choice" ? pick.quality : shareQualityChoiceRef.current;
+      shareQualityChoiceRef.current = q;
+      setShareQualityChoice(q);
+      hidePreviewRef.current = pick.kind === "choice" ? pick.hidePreview : false;
+      const cap = STREAM_QUALITY_CAPS[q.resolution];
+      const startTierIdx = qualityCapTierIdx(q);
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
-          width: { max: startTier.width },
-          height: { max: startTier.height },
-          frameRate: { max: startTier.fps },
+          width: { max: cap.width },
+          height: { max: cap.height },
+          frameRate: { max: q.fps },
         },
         // Áudio do sistema junto (o navegador pergunta junto com a
         // escolha da tela; no desktop o seletor próprio tem o checkbox).
@@ -3975,7 +4439,14 @@ function useVoice(
       vt.contentHint = "motion";
       screenStreamRef.current = stream;
       setLocalScreenStream(stream);
-      shareTierRef.current = SHARE_START_TIER;
+      setShareSourceKindBoth(
+        pick.kind === "choice"
+          ? isScreenSourceId(pick.id)
+            ? "screen"
+            : "window"
+          : (vt.getSettings().displaySurface === "monitor" ? "screen" : "window"),
+      );
+      shareTierRef.current = startTierIdx;
       shareGoodStreakRef.current = 0;
       // 1.0.7.1: a tela só vai para peers da voz ou espectadores
       // conhecidos — nunca para uma conexão criada por oferta forjada.
@@ -3986,9 +4457,9 @@ function useVoice(
       vt.onended = () => stopShareInternal();
       sharingRef.current = true;
       setSharing(true);
-      setShareQuality({ tier: startTier.label, rttMs: null });
+      setShareQuality({ tier: streamQualityLabel(q), rttMs: null });
       refreshEffectiveRemoteScreen();
-      void applyShareTier(SHARE_START_TIER);
+      void applyShareTier(startTierIdx);
     } catch {
       // 1.0.7.1b: falha DEPOIS da captura (ex.: um peer fechou no meio
       // do addTrack) — sem isto a captura ficava ligada (indicador do
@@ -4013,7 +4484,7 @@ function useVoice(
       }
       notify("Compartilhamento de tela cancelado ou não suportado neste navegador.");
     }
-  }, [applyShareTier, attachMedia, endShareSessionLocal, ensureLkRoom, notify, openCapturePicker, peerId, refreshEffectiveRemoteScreen, selfName, stopShareInternal]);
+  }, [applyShareTier, attachMedia, endShareSessionLocal, ensureLkRoom, notify, openCapturePicker, peerId, publishMyMeta, refreshEffectiveRemoteScreen, selfName, stopShareInternal]);
 
   const toggleShare = useCallback(async (roomId?: string) => {
     if (sharingRef.current) {
@@ -4107,28 +4578,94 @@ function useVoice(
     return () => window.clearInterval(iv);
   }, [shareSessionId, notify, stopShareInternal, stopVideoInternal]);
 
+  // Go Live — keepalive no processo main (segundo plano, Fase 0): no
+  // desktop, o main repete os POSTs de presença (voiceHeartbeat 4 s,
+  // shareHeartbeat 10 s) mesmo com o renderer escondido/throttled
+  // (janela minimizada ou na bandeja por muito tempo). O poll de
+  // sinalização e os heartbeats do renderer continuam — o main é só uma
+  // camada redundante de presença. No web, nada muda.
+  useEffect(() => {
+    if (!isDesktop) return;
+    const token = tokenRef.current ?? "";
+    if (!token) return;
+    if (!voiceRoomId && !shareSessionId) {
+      void keepaliveStop();
+      return;
+    }
+    void keepaliveStart({
+      token,
+      roomId: voiceRoomId ?? undefined,
+      peerId,
+      muted: mutedRef.current,
+      sharing: sharingRef.current,
+      video: videoRef.current,
+      shareSessionId: shareSessionId ?? undefined,
+    });
+    return () => {
+      void keepaliveStop();
+    };
+  }, [isDesktop, voiceRoomId, shareSessionId, peerId]);
+  // Mantém mudo/compartilhando/câmera frescos no registro do main (o
+  // heartbeat do main reescreve esses flags na presença).
+  useEffect(() => {
+    if (!isDesktop || !voiceRoomId) return;
+    void keepaliveUpdate({ muted, sharing, video: videoOn });
+  }, [isDesktop, voiceRoomId, muted, sharing, videoOn]);
+  // O main perdeu o keepalive (3 falhas ou sessão morta): avisa — o
+  // heartbeat do renderer continua tentando e decide o fim da chamada.
+  useEffect(() => {
+    if (!isDesktop) return;
+    return onKeepaliveLost((payload) => {
+      if (payload.channel === "share" && payload.active === false) {
+        notify("A sessão de compartilhamento expirou no servidor.");
+      } else if (payload.channel === "voice" && payload.present === false) {
+        notify("Você saiu da sala de voz.");
+      } else {
+        notify("A conexão com o servidor falhou — a voz/transmissão pode cair. Verifique a internet.");
+      }
+    });
+  }, [isDesktop, notify]);
+
   // Troca a tela/janela transmitida no meio da transmissão, sem sair da
-  // voz (só no desktop — o botão só aparece lá). Reabre o seletor, para a
-  // faixa atual e captura a nova: no SFU despublica e republica; no P2P
-  // faz replaceTrack em todas as conexões (mesmo padrão do selectMic).
-  // Se a nova captura falhar, no P2P a antiga segue no ar; no SFU a
-  // transmissão é encerrada de forma limpa (a publicação já tinha caído).
-  const switchShareSource = useCallback(async () => {
-    if (!isDesktop || !sharingRef.current || !screenStreamRef.current) return;
-    const pick = await openCapturePicker("switch");
+  // voz (desktop e web — no web, parar + recomeçar com novo
+  // getDisplayMedia). Reabre o seletor, para a faixa atual e captura a
+  // nova: no SFU despublica e republica; no P2P faz replaceTrack em
+  // todas as conexões (mesmo padrão do selectMic). `tab` pré-seleciona a
+  // aba do seletor. Se a nova captura falhar, no P2P a antiga segue no
+  // ar; no SFU a transmissão é encerrada de forma limpa (a publicação
+  // já tinha caído).
+  const switchShareSource = useCallback(async (tab?: "apps" | "screens") => {
+    if (!sharingRef.current || !screenStreamRef.current) return;
+    const pick = await openCapturePicker("switch", tab);
     if (pick.kind === "cancelled") return;
+    const q = pick.kind === "choice" ? pick.quality : shareQualityChoiceRef.current;
+    shareQualityChoiceRef.current = q;
+    setShareQualityChoice(q);
+    hidePreviewRef.current = pick.kind === "choice" ? pick.hidePreview : false;
     const oldStream = screenStreamRef.current;
     if (lkRef.current?.connected) {
       try {
         await lkRef.current.stopShare();
-        const stream = await lkRef.current.startShare();
+        const stream = await lkRef.current.startShare({
+          quality: q,
+          audio: pick.kind === "choice" ? pick.audio : true,
+        });
         const vt = stream.getVideoTracks()[0];
         if (!vt) throw new Error("no video track");
         vt.contentHint = "motion";
         screenStreamRef.current = stream;
         setLocalScreenStream(stream);
+        setShareSourceKindBoth(
+          pick.kind === "choice"
+            ? isScreenSourceId(pick.id)
+              ? "screen"
+              : "window"
+            : (vt.getSettings().displaySurface === "monitor" ? "screen" : "window"),
+        );
+        setShareQuality({ tier: `SFU · ${streamQualityLabel(q)}`, rttMs: null });
         vt.onended = () => stopShareInternal();
         oldStream.getTracks().forEach((t) => t.stop());
+        publishMyMeta();
         notify("🖥️ Fonte da transmissão trocada.");
       } catch {
         stopShareInternal();
@@ -4137,12 +4674,12 @@ function useVoice(
       return;
     }
     try {
-      const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
+      const cap = STREAM_QUALITY_CAPS[q.resolution];
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
-          width: { max: tier.width },
-          height: { max: tier.height },
-          frameRate: { max: tier.fps },
+          width: { max: cap.width },
+          height: { max: cap.height },
+          frameRate: { max: q.fps },
         },
         // Áudio da tela sem processamento de voz (1.0.13), igual ao
         // início da transmissão — sem isto a troca de fonte voltava a
@@ -4159,6 +4696,15 @@ function useVoice(
       vt.contentHint = "motion";
       screenStreamRef.current = stream;
       setLocalScreenStream(stream);
+      setShareSourceKindBoth(
+        pick.kind === "choice"
+          ? isScreenSourceId(pick.id)
+            ? "screen"
+            : "window"
+          : (vt.getSettings().displaySurface === "monitor" ? "screen" : "window"),
+      );
+      shareTierRef.current = qualityCapTierIdx(q);
+      setShareQuality({ tier: streamQualityLabel(q), rttMs: null });
       for (const entry of pcsRef.current.values()) {
         // 1.0.7.1: só peers da voz ou espectadores recebem a tela.
         if (!entry.micAttached && !entry.spectator) continue;
@@ -4195,7 +4741,154 @@ function useVoice(
       // A faixa antiga nunca foi parada: a transmissão atual continua.
       notify("Troca de fonte cancelada — a transmissão atual continua.");
     }
-  }, [isDesktop, notify, openCapturePicker, stopShareInternal]);
+  }, [notify, openCapturePicker, publishMyMeta, stopShareInternal]);
+
+  // Troca a qualidade NO MEIO da transmissão (engrenagem do PiP ou do
+  // palco): sem re-capturar — applyConstraints na faixa + teto no sender.
+  // No SFU, o setShareQuality do LiveKit faz os dois; no P2P, o
+  // applyShareTier do tier equivalente. A escolha vira o teto do
+  // adaptativo (ele pode descer por congestionamento, nunca subir acima
+  // da qualidade escolhida).
+  const changeShareQuality = useCallback(async (q: StreamQuality) => {
+    shareQualityChoiceRef.current = q;
+    setShareQualityChoice(q);
+    if (!sharingRef.current) return;
+    if (lkRef.current?.connected) {
+      try {
+        await lkRef.current.setShareQuality(q);
+      } catch {
+        /* best-effort */
+      }
+      setShareQuality({ tier: `SFU · ${streamQualityLabel(q)}`, rttMs: null });
+      // Layout da tela de voz (1.0.20): a linha ao vivo de quem assiste
+      // precisa da qualidade nova — republica a meta.
+      publishMyMeta();
+      return;
+    }
+    const tierIdx = qualityCapTierIdx(q);
+    await applyShareTier(tierIdx);
+    setShareQuality({ tier: streamQualityLabel(q), rttMs: null });
+    publishMyMeta();
+  }, [applyShareTier, publishMyMeta]);
+
+  // Watchdog do último quadro (Go Live, segundo plano, Fase 0): quando a
+  // janela transmitida é minimizada, nenhum método gera quadros — o
+  // capturer silencia a faixa (track.muted) ou entrega quadros pretos.
+  // O vigia amostra a prévia local a cada 1 s (luminância + avanço de
+  // currentTime); 3 s sem frames bons com fonte JANELA → segura o último
+  // quadro bom: publica um track derivado de um canvas
+  // (canvas.captureStream(30)) no lugar da faixa crua — quem assiste vê
+  // a imagem congelada, nunca preto — e marca `shareHeld` (palco/PiP
+  // avisam com os botões Trocar janela / Tela inteira). Quando os frames
+  // voltam, troca de volta para a faixa original. Sem troca automática
+  // (decisão do Allef 2026-12-11 10:43). Tela inteira nunca segura — o
+  // monitor continua renderizando.
+  useEffect(() => {
+    if (!sharing) return;
+    const stream = screenStreamRef.current;
+    const track = stream?.getVideoTracks()[0];
+    if (!track) return;
+    if (shareSourceKind !== "window") return;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    void video.play().catch(() => undefined);
+    const sample = document.createElement("canvas");
+    sample.width = 64;
+    sample.height = 36;
+    const sampleCtx = sample.getContext("2d", { willReadFrequently: true });
+    const holdCanvas = document.createElement("canvas");
+    const settings = track.getSettings();
+    holdCanvas.width = Math.min(settings.width ?? 1280, 1280);
+    holdCanvas.height = Math.min(settings.height ?? 720, 720);
+    const holdCtx = holdCanvas.getContext("2d");
+    let holdStream: MediaStream | null = null;
+    let holdTrack: MediaStreamTrack | null = null;
+    let badStreak = 0;
+    let lastTime = -1;
+    let stopped = false;
+    const setHeld = (held: boolean) => {
+      if (shareHeldRef.current === held) return;
+      shareHeldRef.current = held;
+      setShareHeld(held);
+      publishMyMeta();
+    };
+    const replacePublishedTrack = (next: MediaStreamTrack) => {
+      const lk = lkRef.current;
+      if (lk?.connected) void lk.replaceScreenTrack(next);
+      for (const entry of pcsRef.current.values()) {
+        if (entry.videoSender) void entry.videoSender.replaceTrack(next).catch(() => undefined);
+      }
+    };
+    const startHold = () => {
+      if (holdTrack || stopped) return;
+      holdStream = holdCanvas.captureStream(30);
+      holdTrack = holdStream.getVideoTracks()[0] ?? null;
+      if (!holdTrack) return;
+      holdTrackRef.current = holdTrack;
+      replacePublishedTrack(holdTrack);
+      setHeld(true);
+    };
+    const endHold = () => {
+      if (!holdTrack) return;
+      const orig = screenStreamRef.current?.getVideoTracks()[0];
+      if (orig && orig.readyState === "live") replacePublishedTrack(orig);
+      holdTrackRef.current = null;
+      holdTrack.stop();
+      holdTrack = null;
+      holdStream = null;
+      setHeld(false);
+    };
+    const iv = window.setInterval(() => {
+      if (stopped || track.readyState !== "live") return;
+      const hasFrame = video.videoWidth > 0;
+      let luminance = 255;
+      try {
+        if (sampleCtx && hasFrame) {
+          sampleCtx.drawImage(video, 0, 0, 64, 36);
+          const data = sampleCtx.getImageData(0, 0, 64, 36).data;
+          let sum = 0;
+          for (let i = 0; i < data.length; i += 4) sum += ((data[i] ?? 0) + (data[i + 1] ?? 0) + (data[i + 2] ?? 0)) / 3;
+          luminance = sum / (data.length / 4);
+        }
+      } catch {
+        luminance = 255;
+      }
+      const timeAdvanced = video.currentTime !== lastTime;
+      lastTime = video.currentTime;
+      const stalled = track.muted || (hasFrame && (luminance < 8 || !timeAdvanced));
+      if (stalled) {
+        badStreak += 1;
+        if (badStreak >= 3) startHold();
+      } else {
+        badStreak = 0;
+        // Quadro bom: guarda no canvas do hold — é o que será publicado
+        // se a fonte congelar.
+        try {
+          if (holdCtx && hasFrame) holdCtx.drawImage(video, 0, 0, holdCanvas.width, holdCanvas.height);
+        } catch {
+          /* ignore */
+        }
+        if (holdTrack) endHold();
+      }
+    }, 1000);
+    return () => {
+      stopped = true;
+      window.clearInterval(iv);
+      if (holdTrack) {
+        const orig = screenStreamRef.current?.getVideoTracks()[0];
+        if (orig && orig.readyState === "live") replacePublishedTrack(orig);
+        holdTrack.stop();
+        holdTrackRef.current = null;
+      }
+      video.srcObject = null;
+      if (shareHeldRef.current) {
+        shareHeldRef.current = false;
+        setShareHeld(false);
+      }
+    };
+  }, [sharing, localScreenStream, shareSourceKind, publishMyMeta]);
 
   // Adaptive quality: every 3s read real connection stats from each peer
   // connection and walk the ladder down on congestion, up (slowly) when the
@@ -4245,12 +4938,21 @@ function useVoice(
         worstRtt > 0.35 || worstLoss > 0.05 || cpuBound || (Number.isFinite(minBandwidth) && minBandwidth < tier.bitrate * 0.9);
       const clean = worstRtt > 0 && worstRtt < 0.15 && worstLoss < 0.01 && !cpuBound;
       setShareQuality({ tier: tier.label, rttMs: worstRtt > 0 ? Math.round(worstRtt * 1000) : null });
+      // Contagem de espectadores (P2P, aproximação local): quantos peers
+      // estão recebendo a tela agora. No SFU a contagem vem do data
+      // channel (onScreenViewers) — este trecho só roda fora do SFU.
+      let viewers = 0;
+      for (const entry of pcsRef.current.values()) if (entry.screenAttached) viewers += 1;
+      setShareViewers(viewers);
+      // O adaptativo nunca sobe acima da qualidade escolhida no seletor
+      // (o teto é a escolha do usuário, não o topo da escada).
+      const capIdx = qualityCapTierIdx(shareQualityChoiceRef.current);
       if (congested && shareTierRef.current < SHARE_TIERS.length - 1) {
         shareGoodStreakRef.current = 0;
         void applyShareTier(shareTierRef.current + 1);
       } else if (clean) {
         shareGoodStreakRef.current += 1;
-        if (shareGoodStreakRef.current >= 3 && shareTierRef.current > 0) {
+        if (shareGoodStreakRef.current >= 3 && shareTierRef.current > capIdx) {
           shareGoodStreakRef.current = 0;
           void applyShareTier(shareTierRef.current - 1);
         }
@@ -4277,6 +4979,17 @@ function useVoice(
     selectedScreenPeerId,
     selectRemoteScreen,
     shareQuality,
+    shareQualityChoice,
+    changeShareQuality,
+    shareViewers,
+    remoteStreamMeta,
+    setRemoteStreamHeld,
+    shareHeld,
+    shareSourceKind,
+    streamPreviewsEnabled,
+    setStreamPreviewsEnabled,
+    hardwareAcceleration,
+    setHardwareAcceleration,
     micError,
     micDetail,
     micDevices,
@@ -4666,6 +5379,57 @@ async function copyText(text: string, notify: (m: string) => void): Promise<void
   } catch {
     notify("Não foi possível copiar — selecione e copie manualmente.");
   }
+}
+
+// Copiar honesto (fix 2026-12-11 — "não está copiando o link de
+// convidar"): devolve se copiou DE VERDADE, para o chamador só avisar
+// sucesso quando copiou. Ordem dos caminhos:
+//   1. desktop: clipboard do Electron via IPC (window.finfo — o main
+//      escreve sem depender da permissão do renderer);
+//   2. web: navigator.clipboard.writeText (a permissão também foi
+//      liberada no main, então funciona no app instalado como reserva);
+//   3. caminho antigo (textarea + execCommand).
+// O bug era: os botões de convite faziam
+// `void navigator.clipboard?.writeText(x).catch(() => undefined)` e
+// avisavam "copiado" sem esperar — no app instalado o writeText
+// rejeita (NotAllowedError: o permission handler do main negava
+// clipboard-sanitized-write) e o usuário colava nada/lixo velho.
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (window.finfo?.writeClipboard) {
+      if ((await window.finfo.writeClipboard(text)) === true) return true;
+    }
+  } catch {
+    /* cai para os próximos caminhos */
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    /* cai para o caminho antigo */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+// Link curto na tela (decisão 2026-12-11): o link do convite é exibido
+// SEM o esquema — `finfo.rtsystems.app/invite/FNF-...` — mas o copiar
+// continua com a URL completa. Não é domínio curto novo, só a exibição
+// (em teste o host é outro, ex. 127.0.0.1:3146 — a regra é a mesma).
+function displayInviteLink(url: string): string {
+  return url.replace(/^https?:\/\//, "");
 }
 
 function DeveloperPortal({
@@ -5450,7 +6214,7 @@ export function App() {
     setShopTab(tab);
     setView("sanctuary");
   }, []);
-  const [modal, setModal] = useState<null | "createGroup" | "invite" | "room" | "tags">(null);
+  const [modal, setModal] = useState<null | "createGroup" | "invite" | "inviteShare" | "room" | "tags">(null);
   // Configurações do canal (1.0.16 — Pacote 6): modal "Configurações do
   // canal" com as abas Visão geral / Permissões / Convites / Integrações
   // / Excluir canal. Aberto pelo "Editar sala" do menu da sala.
@@ -5631,6 +6395,10 @@ export function App() {
   // chat volta a ocupar a tela toda. Lembra? Não — é por sessão, volta ao
   // palco normal ao trocar de sala.
   const [stageMinimized, setStageMinimized] = useState(false);
+  // PiP na view de voz em grade (1.0.20, imagem de referência): o PiP
+  // fica visível enquanto transmito, mesmo sem minimizar — fechar (✕)
+  // esconde só o PiP até a próxima transmissão.
+  const [voicePipClosed, setVoicePipClosed] = useState(false);
   // PiP flutuante (1.0.12, mockup Clean): ancorado no canto da janela por
   // padrão e arrastável pelo cabeçalho — nunca dockado sobre o texto.
   // null = canto inferior direito; ao arrastar, vira posição fixa.
@@ -5668,6 +6436,33 @@ export function App() {
   });
   useEffect(() => { try { localStorage.setItem("finfo_screen_volume", String(screenVolume)); } catch { /* ignore */ } }, [screenVolume]);
   useEffect(() => { try { localStorage.setItem("finfo_screen_muted", screenMuted ? "1" : "0"); } catch { /* ignore */ } }, [screenMuted]);
+  // Go Live (1.0.20): modo de visualização da voz (grade/focada, lembrado),
+  // menus de engrenagem do palco/PiP (qualidade no meio da transmissão),
+  // menu de botão direito da transmissão (mudo/volume), ajuda do
+  // espectador, e o auto-pause do PiP quando o jogo está em foco.
+  const [voiceViewMode, setVoiceViewMode] = useState<"grid" | "focused">(() => {
+    try {
+      return localStorage.getItem("finfo_voice_view_mode") === "focused" ? "focused" : "grid";
+    } catch {
+      return "grid";
+    }
+  });
+  useEffect(() => { try { localStorage.setItem("finfo_voice_view_mode", voiceViewMode); } catch { /* ignore */ } }, [voiceViewMode]);
+  const [pipMenuOpen, setPipMenuOpen] = useState(false);
+  // Go Live — âncoras do menu da engrenagem (portal): o menu mede o
+  // botão para se posicionar fora do .pip-box/.stage-box.
+  const pipGearBtnRef = useRef<HTMLButtonElement | null>(null);
+  const stageGearBtnRef = useRef<HTMLButtonElement | null>(null);
+  // Go Live — prévia do PiP pausada quando o jogo está em foco (só
+  // transmitindo JANELA: o FinFo perde o foco para o jogo).
+  const [pipPreviewPaused, setPipPreviewPaused] = useState(false);
+  const [stageMenuOpen, setStageMenuOpen] = useState(false);
+  const [screenCtxMenu, setScreenCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [screenHelpOpen, setScreenHelpOpen] = useState(false);
+  // Timer do clique no nome do membro/participante: 1 clique abre o
+  // perfil, duplo clique assiste à transmissão — o clique espera 220 ms
+  // para o duplo não abrir o perfil junto.
+  const memberClickTimerRef = useRef<number | null>(null);
   // Efeitos de Powers nos nomes (Clean 1.0.9): preferência pessoal, salva
   // neste navegador — desligado, os nomes no chat ficam limpos (sem
   // Nameglow/gradiente); os powers continuam seus, só não aparecem.
@@ -5779,7 +6574,7 @@ export function App() {
   // uma pasta move o grupo para ela; soltar fora de qualquer pasta
   // remove o grupo da pasta.
   const [dragGroupId, setDragGroupId] = useState<string | null>(null);
-  const [eventsOpen, setEventsOpen] = useState(true);
+  const [eventsOpen, setEventsOpen] = useState(false);
   // Mensagens de usuários ignorados reveladas (1.0.6).
   const [revealedIgnored, setRevealedIgnored] = useState<Set<number>>(new Set());
   // Campos dos modais dos menus (1.0.6): inicializados ao abrir o modal.
@@ -5969,7 +6764,7 @@ export function App() {
   const [pvConfirmingDeleteId, setPvConfirmingDeleteId] = useState<number | null>(null);
   const [pvReactPickerFor, setPvReactPickerFor] = useState<number | null>(null);
   const [dmListOpen, setDmListOpen] = useState(() => {
-    try { const v = localStorage.getItem("finfo_dm_open"); return v === null ? true : v === "1"; } catch { return true; }
+    try { const v = localStorage.getItem("finfo_dm_open"); return v === null ? false : v === "1"; } catch { return false; }
   });
   // Seções da coluna esquerda recolhíveis, com o estado lembrado (Task 3).
   const [roomsOpen, setRoomsOpen] = useState(() => {
@@ -6011,6 +6806,11 @@ export function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  // Layout da tela de voz (1.0.20): o vídeo do tile da transmissão na
+  // grade (modo Grade) — mesma fonte do palco (tela remota exibida ou
+  // minha prévia local). O efeito que liga o srcObject fica junto aos
+  // efeitos do palco, abaixo.
+  const gridStreamVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const groups = state?.groups ?? [];
   const group: Group | undefined =
@@ -6545,6 +7345,136 @@ export function App() {
     if (!stillThere) setClosedScreen(null);
   }, [closedScreen, remoteSharers, voice.remoteScreens]);
 
+  // Go Live — pré-visualizações (global + por transmissão): quando a
+  // prévia está desligada (global em Voz e Vídeo, ou `hidePreview` da
+  // transmissão), a tela nova NÃO abre sozinha no palco — marca como
+  // fechada-para-mim e o botão "Assistir transmissão" aparece (mesmo
+  // mecanismo do ✕). Só vale para telas que CHEGAM depois da mudança;
+  // uma live já aberta não é fechada por trocar a preferência.
+  const previewGatedRef = useRef(new Set<string>());
+  useEffect(() => {
+    for (const s of voice.remoteScreens) {
+      if (previewGatedRef.current.has(s.peerId)) continue;
+      previewGatedRef.current.add(s.peerId);
+      const meta = voice.remoteStreamMeta[s.peerId];
+      if (!voice.streamPreviewsEnabled || meta?.hidePreview) {
+        setClosedScreen({ peerId: s.peerId, roomId: voiceContextRoomId ?? "" });
+      }
+    }
+    // Telas que sumiram saem do registro para uma próxima live do mesmo
+    // peer ser avaliada de novo.
+    for (const pid of Array.from(previewGatedRef.current)) {
+      if (!voice.remoteScreens.some((s) => s.peerId === pid)) previewGatedRef.current.delete(pid);
+    }
+  }, [voice.remoteScreens, voice.remoteStreamMeta, voice.streamPreviewsEnabled, voiceContextRoomId]);
+
+  // Go Live — watchdog do espectador: se o vídeo remoto parar de entregar
+  // quadros novos por 3 s (janela minimizada do outro lado segura o
+  // último quadro), marca `heldLocal` na meta para o palco mostrar a
+  // tag "último quadro segurado" mesmo antes da meta do transmissor
+  // chegar pelo data channel.
+  const remoteScreenPeerId = displayedRemoteScreen?.peerId ?? null;
+  useEffect(() => {
+    const video = remoteVideoRef.current;
+    if (!video || !remoteScreenPeerId) return;
+    let lastFrameAt = Date.now();
+    let stopped = false;
+    const rvc = (video as unknown as { requestVideoFrameCallback?: (cb: () => void) => void }).requestVideoFrameCallback;
+    const onFrame = () => {
+      if (stopped) return;
+      lastFrameAt = Date.now();
+      if (typeof rvc === "function") rvc.call(video, onFrame);
+    };
+    if (typeof rvc === "function") rvc.call(video, onFrame);
+    const iv = window.setInterval(() => {
+      if (stopped) return;
+      const held = Date.now() - lastFrameAt > 3000;
+      voice.setRemoteStreamHeld(remoteScreenPeerId, held);
+    }, 1000);
+    return () => {
+      stopped = true;
+      window.clearInterval(iv);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteScreenPeerId, displayedRemoteScreen?.stream]);
+
+  // Go Live — congelar no espectador (segundo plano, Fase 0): quando a
+  // fonte do transmissor congela (janela minimizada do outro lado), pausa
+  // o <video> remoto no último quadro — o elemento parado não mostra os
+  // quadros pretos que chegam — e a faixa "Transmissão pausada" explica.
+  // Quando os frames voltam, retoma sozinho. Só pausa o vídeo exibido.
+  const displayedMetaHeld = displayedRemoteScreen
+    ? (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.held ||
+        voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.heldLocal)
+    : false;
+  useEffect(() => {
+    const els = [remoteVideoRef.current, pipVideoRef.current].filter(
+      (el): el is HTMLVideoElement => el !== null,
+    );
+    if (els.length === 0) return;
+    if (displayedMetaHeld) {
+      for (const el of els) void el.pause();
+    } else {
+      for (const el of els) void el.play().catch(() => undefined);
+    }
+  }, [displayedMetaHeld, displayedRemoteScreen]);
+
+  // Go Live — PiP auto-pausa quando o jogo está em foco: transmitindo
+  // uma JANELA, o FinFo perde o foco para o jogo — a prévia local do
+  // PiP pausa (só a prévia; a transmissão continua) e volta quando o
+  // FinFo volta ao foco. Transmitindo tela inteira, não há pausa.
+  useEffect(() => {
+    if (!voice.sharing || voice.shareSourceKind !== "window" || !stageMinimized) {
+      setPipPreviewPaused(false);
+      return;
+    }
+    const onBlur = () => setPipPreviewPaused(true);
+    const onFocus = () => setPipPreviewPaused(false);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [voice.sharing, voice.shareSourceKind, stageMinimized]);
+  useEffect(() => {
+    const v = pipVideoRef.current;
+    if (!v || !voice.sharing || displayedRemoteScreen) return;
+    if (pipPreviewPaused) void v.pause();
+    else void v.play().catch(() => undefined);
+  }, [pipPreviewPaused, voice.sharing, displayedRemoteScreen]);
+
+  // Abrir o pop-out da transmissão (Go Live): janela separada
+  // redimensionável com a tela de quem transmite (ou a minha prévia).
+  const openScreenPopout = useCallback(() => {
+    const roomId = voiceContextRoomId ?? "";
+    const peerId = displayedRemoteScreen?.peerId ?? (voice.sharing ? voice.peerId : "");
+    if (!roomId || !peerId) return;
+    const title = displayedRemoteScreen ? sharerName(displayedRemoteScreen.peerId) : "Você";
+    const url = `${window.location.pathname}?popout=screen&room=${encodeURIComponent(roomId)}&peer=${encodeURIComponent(peerId)}&title=${encodeURIComponent(title)}`;
+    window.open(url, "_blank", "width=960,height=600");
+  }, [voiceContextRoomId, displayedRemoteScreen, voice.sharing, voice.peerId, sharerName]);
+
+  // Assistir à transmissão de um membro por duplo clique (lista de
+  // membros ou participantes da voz): na voz, seleciona a tela dele e
+  // volta o palco; fora da voz, abre a conexão de espectador.
+  const watchMemberScreen = useCallback(
+    (peerIdArg: string) => {
+      if (voice.voiceRoomId) {
+        voice.selectRemoteScreen(peerIdArg);
+        setClosedScreen(null);
+        setStageMinimized(false);
+        return;
+      }
+      if (voiceContextRoomId) {
+        setClosedScreen(null);
+        void voice.watchScreen(voiceContextRoomId);
+        voice.selectRemoteScreen(peerIdArg);
+      }
+    },
+    [voice, voiceContextRoomId],
+  );
+
   // Sair para Amigos encerra o modo espectador: a tela assistida some
   // com a view de grupo. Mas a volta é automática: quem estava
   // assistindo e só trocou de aba volta a ver a transmissão sem precisar
@@ -6676,7 +7606,25 @@ export function App() {
     if (stream) void el.play().then(() => setScreenBlocked(false)).catch((e) => {
       if ((e as { name?: string } | null)?.name === "NotAllowedError") setScreenBlocked(true);
     });
-  }, [voice.localScreenStream, displayedRemoteScreen, voice.sharing, stageMinimized]);
+  }, [voice.localScreenStream, displayedRemoteScreen, voice.sharing, stageMinimized, voiceViewMode, view, voicePipClosed]);
+
+  // Reabre o PiP da grade quando (re)começo a transmitir.
+  useEffect(() => {
+    if (voice.sharing) setVoicePipClosed(false);
+  }, [voice.sharing]);
+
+  // Layout da tela de voz (1.0.20): o tile da transmissão na grade usa o
+  // próprio <video> — mesma fonte do palco/PiP (tela remota exibida ou
+  // minha prévia local). O tile só existe no modo Grade com palco ativo
+  // e sem minimizar (minimizado, o PiP assume) — as dependências incluem
+  // o modo e a view para ligar o srcObject quando o tile monta.
+  useEffect(() => {
+    const el = gridStreamVideoRef.current;
+    if (!el) return;
+    const stream = displayedRemoteScreen?.stream ?? (voice.sharing ? voice.localScreenStream : null);
+    if (el.srcObject !== stream) el.srcObject = stream;
+    if (stream) void el.play().catch(() => undefined);
+  }, [voice.localScreenStream, displayedRemoteScreen, voice.sharing, voiceViewMode, view, stageActive, stageMinimized]);
 
   // 1.0.7.1b: vídeo da tela bloqueado por autoplay — mesmo padrão do
   // áudio da voz (audioBlocked): o próximo gesto do usuário (ou o botão
@@ -7676,7 +8624,7 @@ export function App() {
     (peerId: string, peerName: string): Member => {
       const fromGroup = group?.members.find((m) => m.id === peerId);
       if (fromGroup) return fromGroup;
-      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: null, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName, rulesAccepted: false, verified: false };
+      return { id: peerId, name: peerName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: null, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: peerName, nickCode: null, pawnFx: null, rulesAccepted: false, verified: false };
     },
     [group],
   );
@@ -8177,19 +9125,19 @@ export function App() {
     setView("arena");
   }, [groups, group?.id, selectGroup]);
 
-  const copyInvite = () => {
+  const copyInvite = async () => {
     if (!group) return;
-    void navigator.clipboard?.writeText(group.inviteCode).catch(() => undefined);
-    notify(`Convite copiado: ${group.inviteCode}`);
+    const ok = await copyToClipboard(group.inviteCode);
+    notify(ok ? `Convite copiado: ${group.inviteCode}` : "Não consegui copiar — selecione o código e copie manualmente.");
   };
 
   // Link de convite (estilo Discord): a origem é a do próprio app, sem
   // domínio fixo — funciona no site hospedado e no app de desktop.
-  const copyInviteLink = () => {
+  const copyInviteLink = async () => {
     if (!group) return;
     const url = `${window.location.origin}/invite/${group.inviteCode}`;
-    void navigator.clipboard?.writeText(url).catch(() => undefined);
-    notify("Link de convite copiado");
+    const ok = await copyToClipboard(url);
+    notify(ok ? "Link de convite copiado" : "Não consegui copiar — selecione o link e copie manualmente.");
   };
 
   const triggerReaction = (emoji: string) => {
@@ -8584,6 +9532,71 @@ export function App() {
   const liveSharer = voiceGridParticipants.find((pp) => pp.sharing) ?? null;
   const liveShareOnly = gridShareOnly.find((ss) => ss.kind === "screen") ?? null;
 
+  // Layout da tela de voz (1.0.20, imagem de referência do Allef):
+  // linha ao vivo do topo — "{nome} está ao vivo · Janela do aplicativo
+  // · 720p/30fps · com áudio". Para mim, os dados são locais (qualidade
+  // escolhida, fonte, faixa de áudio da captura). Para os outros, vêm da
+  // meta do transmissor (data channel do SFU); no P2P não há meta e a
+  // linha cai para "{nome} está ao vivo" — sem inventar dados.
+  const liveStatusText = (): string | null => {
+    const sharer = liveSharer ?? remoteSharer ?? null;
+    const shareOnly = !sharer ? liveShareOnly : null;
+    if (!sharer && !shareOnly) return null;
+    const peerId = sharer?.peerId ?? shareOnly?.peerId ?? "";
+    const isMe = peerId === voice.peerId;
+    const sharerMember = sharer ? memberForParticipant(sharer) : null;
+    const fullName = sharer
+      ? (sharerMember ? displayNameOf(sharerMember) : sharer.displayName)
+      : (shareOnly?.displayName ?? "Alguém");
+    const firstName = fullName.split(" ")[0] || fullName;
+    const meta = !isMe ? voice.remoteStreamMeta[peerId] : undefined;
+    const quality = isMe
+      ? voice.shareQualityChoice
+      : (meta?.resolution ? { resolution: meta.resolution, fps: meta.fps ?? 30 } : null);
+    const sourceKind = isMe ? voice.shareSourceKind : (meta?.sourceKind ?? null);
+    const audio = isMe
+      ? (voice.localScreenStream ? voice.localScreenStream.getAudioTracks().length > 0 : undefined)
+      : meta?.audio;
+    const parts = [`${firstName} está ao vivo`];
+    if (sourceKind) parts.push(liveSourceLabel(sourceKind));
+    if (quality) parts.push(`${quality.resolution === "source" ? "Fonte" : quality.resolution}/${quality.fps}fps`);
+    if (audio !== undefined) parts.push(audio ? "com áudio" : "sem áudio");
+    return parts.join(" · ");
+  };
+  // Qualidade curta do selo do tile da transmissão ("720p/30"): para mim,
+  // a escolhida; para os outros, a da meta (SFU) — sem meta, sem selo.
+  const liveTileQuality = (): string | null => {
+    const sharer = liveSharer ?? remoteSharer ?? null;
+    const shareOnly = !sharer ? liveShareOnly : null;
+    if (!sharer && !shareOnly) return null;
+    const peerId = sharer?.peerId ?? shareOnly?.peerId ?? "";
+    if (peerId === voice.peerId) return liveQualityShort(voice.shareQualityChoice.resolution, voice.shareQualityChoice.fps);
+    const meta = voice.remoteStreamMeta[peerId];
+    return meta?.resolution ? liveQualityShort(meta.resolution, meta.fps ?? 30) : null;
+  };
+  const liveLine = liveStatusText();
+  const liveTileQ = liveTileQuality();
+  // Layout da tela de voz (1.0.20): o tile da transmissão na grade (modo
+  // Grade) mostra a tela remota exibida ou a minha prévia local — mesma
+  // fonte do palco/PiP. Sem tela ainda (conectando), o tile vira
+  // placeholder com o nome de quem transmite.
+  const gridStream = displayedRemoteScreen?.stream ?? (voice.sharing ? voice.localScreenStream : null);
+  // Layout da tela de voz (1.0.20, imagem de referência): quem está
+  // transmitindo NÃO tem tile de avatar separado na grade — a transmissão
+  // dele É o tile dele (o tile da transmissão é o primeiro da grade).
+  // Sem isso, o transmissor aparecia duas vezes ("Você — Transmitindo
+  // tela" ao lado do tile da transmissão, como no PNG rejeitado).
+  const displayedSharerPeerId = displayedRemoteScreen?.peerId ?? (voice.sharing ? voice.peerId : null);
+  const gridStreamName = displayedRemoteScreen
+    ? sharerName(displayedRemoteScreen.peerId)
+    : voice.sharing
+      ? account.displayName
+      : (remoteSharer?.displayName ?? "Alguém");
+  const gridStreamFirstName = gridStreamName.split(" ")[0] || gridStreamName;
+  const gridStreamHeld = displayedRemoteScreen
+    ? Boolean(voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.held || voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.heldLocal)
+    : voice.shareHeld;
+
   // Powers usable in this chat: the ones the user owns — in a Supreme group,
   // every power in the catalog is active.
   const catalogPowers = powersQuery.data?.powers ?? [];
@@ -8643,11 +9656,19 @@ export function App() {
     let generalHasRole = false;
     for (const m of list) {
       if (useRoles) {
-        const role = roles.find((r) => m.roleIds.includes(r.id)) ?? null;
-        if (role && role.hoist) {
+        // Cargo da seção: o cargo com hoist MAIS ALTO do membro (menor
+        // position, pois `roles` já vem ordenado). O VIP universal
+        // (position 1, sem hoist) não pode vencer o find — senão todo
+        // mundo com cargo personalizado cai em "Geral" e a seção do
+        // cargo nunca aparece (o VIP é de todo mundo e fica acima dos
+        // cargos criados depois). A cor do nome já ignorava o VIP
+        // (highestRoleColor/highestNonVipRoleColor); o agrupamento
+        // precisa da mesma regra.
+        const role = roles.find((r) => r.hoist && m.roleIds.includes(r.id)) ?? null;
+        if (role) {
           push(`role:${role.id}`, role.name, role.color, m);
         } else {
-          if (role) generalHasRole = true;
+          if (roles.some((r) => m.roleIds.includes(r.id))) generalHasRole = true;
           push("general", "Geral", null, m);
         }
       } else {
@@ -8698,11 +9719,10 @@ export function App() {
         >
           <div className="flex items-center gap-2">
             <span className="relative shrink-0">
-              {m.isSelf ? (
-                <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} userId={m.userId} round />
-              ) : (
-                <PawnBadge pawn={m.pawn} nickCode={(m as { nickCode?: string | null }).nickCode ?? null} pawnFx={(m as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={m.avatarUrl} userId={m.userId} round />
-              )}
+              {/* Peão com o estilo POR USUÁRIO (migração 0035): nickCode e
+                  pawnFx vêm na linha do membro — o próprio e os outros
+                  usam o mesmo caminho, sem ramo isSelf. */}
+              <PawnBadge pawn={m.pawn} nickCode={m.nickCode ?? null} pawnFx={m.pawnFx ?? null} avatarUrl={m.avatarUrl} userId={m.userId} round />
               <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--surface)] bg-[var(--accent)]" title="Online" />
             </span>
             <span className="min-w-0 flex-1">
@@ -8749,6 +9769,27 @@ export function App() {
     const memberBannerId = m.isSelf
       ? (profile.bannerUrl ?? null)
       : ((m as { bannerId?: string | null }).bannerId ?? (m as { bannerUrl?: string | null }).bannerUrl ?? null);
+    // Go Live — o membro está transmitindo no contexto de voz atual?
+    // Casa por userId ou por nome de exibição (mesmo padrão do
+    // memberInVoice); o contador vem da meta (SFU) ou do meu contador.
+    const sharingParticipant = roomParticipants.find(
+      (p) => p.sharing && ((m.userId && p.userId === m.userId) || p.displayName === m.name),
+    );
+    const sharingViewers = sharingParticipant
+      ? sharingParticipant.peerId === voice.peerId
+        ? voice.shareViewers
+        : (voice.remoteStreamMeta[sharingParticipant.peerId]?.viewers ?? 0)
+      : 0;
+    // Layout da tela de voz (1.0.20, imagem de referência): a fonte da
+    // transmissão do membro — "Janela do aplicativo" ou "Tela inteira"
+    // (minha fonte é local; a dos outros vem da meta do SFU). Sem
+    // presença (jogo), a linha "transmitindo" mostra a fonte; com
+    // presença, o jogo já aparece na linha de presença abaixo.
+    const sharingSourceKind = sharingParticipant
+      ? sharingParticipant.peerId === voice.peerId
+        ? voice.shareSourceKind
+        : (voice.remoteStreamMeta[sharingParticipant.peerId]?.sourceKind ?? null)
+      : null;
     return (
       <div
         key={m.id}
@@ -8788,11 +9829,7 @@ export function App() {
             ponto verde. Membro offline fica com o nome apagado e o
             avatar dessaturado. */}
         <span className={`relative shrink-0 ${!inVoice && !m.isSelf && !m.presence ? "grayscale" : ""}`}>
-          {m.isSelf ? (
-            <PawnBadge pawn={m.pawn} nickCode={profile.nickCode} pawnFx={profile.pawnFx} avatarUrl={profile.avatarUrl} userId={m.userId} round />
-          ) : (
-            <PawnBadge pawn={m.pawn} nickCode={(m as { nickCode?: string | null }).nickCode ?? null} pawnFx={(m as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={m.avatarUrl} userId={m.userId} round />
-          )}
+          <PawnBadge pawn={m.pawn} nickCode={m.nickCode ?? null} pawnFx={m.pawnFx ?? null} avatarUrl={m.avatarUrl} userId={m.userId} round />
           {(inVoice || m.isSelf || m.presence) && (
             <span
               className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[var(--surface)] bg-[var(--accent)]"
@@ -8801,14 +9838,39 @@ export function App() {
           )}
         </span>
         <div className={`min-w-0 flex-1 ${!inVoice && !m.isSelf && !m.presence ? "opacity-60" : ""}`}>
-          <div className="flex items-center gap-1.5">
-            <button type="button" onClick={() => { clearHoverCard(); setProfileMember(m); }} title={`Ver perfil de ${mDisplay}`} className="min-w-0 flex-1 overflow-hidden hover:underline underline-offset-2 text-left" style={memberBannerId ? { textShadow: "0 1px 3px rgba(0,0,0,0.9), 0 0 6px rgba(0,0,0,0.7)" } : undefined}>
+          {/* flex-wrap: com Admin + VIP + AO VIVO + 👁 + microfone, o
+              nome (flex-1, basis 0) era espremido até sumir — no PNG de
+              prova a linha da Ana mostrava só os selos, sem "Ana Live".
+              Agora os selos que não cabem descem para a linha de baixo
+              e o nome nunca some. */}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button type="button" onClick={() => {
+              // Go Live — duplo clique em quem transmite ASSISTE à
+              // transmissão; clique simples abre o perfil (atraso de
+              // 220 ms para o duplo não abrir o perfil).
+              if (sharingParticipant) {
+                if (memberClickTimerRef.current) {
+                  window.clearTimeout(memberClickTimerRef.current);
+                  memberClickTimerRef.current = null;
+                  watchMemberScreen(sharingParticipant.peerId);
+                  return;
+                }
+                memberClickTimerRef.current = window.setTimeout(() => {
+                  memberClickTimerRef.current = null;
+                  clearHoverCard();
+                  setProfileMember(m);
+                }, 220);
+                return;
+              }
+              clearHoverCard();
+              setProfileMember(m);
+            }} title={sharingParticipant ? `Ver perfil de ${mDisplay} (duplo clique assiste à transmissão)` : `Ver perfil de ${mDisplay}`} className="min-w-[80px] flex-1 overflow-hidden hover:underline underline-offset-2 text-left" style={memberBannerId ? { textShadow: "0 1px 3px rgba(0,0,0,0.9), 0 0 6px rgba(0,0,0,0.7)" } : undefined}>
               {/* Nome com tema (1.0.9): glow/cor/gradiente do nick, senão
                   classe do power equipado, senão cor do cargo mais alto. */}
               <MemberName
                 user={{
                   name: mDisplay,
-                  nickCode: m.isSelf ? profile.nickCode : ((m as { nickCode?: string | null }).nickCode ?? null),
+                  nickCode: m.nickCode ?? null,
                   magic: mMagic,
                   highestRoleColor: m.highestRoleColor,
                   tagColor: highestNonVipRoleColor(m, group.roles, group.tags),
@@ -8862,13 +9924,36 @@ export function App() {
                 ⏱️
               </span>
             )}
+            {/* Layout da tela de voz (1.0.20, imagem de referência):
+                selo AO VIVO vermelho + 👁 no membro que transmite, como
+                no Discord. */}
+            {sharingParticipant && (
+              <span className="shrink-0 flex items-center gap-1">
+                <span className="px-1 py-px rounded bg-[#E5484D] text-white text-[9px] font-bold leading-none" title={sharingViewers > 0 ? `${sharingViewers} espectador${sharingViewers === 1 ? "" : "es"} assistindo (limite: 50) — duplo clique para assistir` : "Transmitindo agora — duplo clique para assistir"}>
+                  AO VIVO
+                </span>
+                {sharingViewers > 0 && (
+                  <span className="text-[10px] text-[var(--dim)]" title={`${sharingViewers} espectador${sharingViewers === 1 ? "" : "es"} assistindo (limite: 50)`}>
+                    👁 {sharingViewers}
+                  </span>
+                )}
+              </span>
+            )}
             {inVoice && (
               <span className="shrink-0 inline-flex items-center justify-center text-[var(--accent)]" title="Na voz">
                 <MicIcon className="w-3 h-3" />
               </span>
             )}
           </div>
-          {inVoice && (
+          {/* Layout da tela de voz (1.0.20, imagem de referência): quem
+              transmite mostra "transmitindo" + fonte no lugar do
+              "Na voz — {sala}"; quem só está na voz mantém o texto. */}
+          {inVoice && sharingParticipant && (
+            <p className="text-[11px] text-[#FF9A9E] font-semibold truncate" title="Transmitindo agora">
+              transmitindo{!m.presence && sharingSourceKind ? ` · ${liveSourceLabel(sharingSourceKind)}` : ""}
+            </p>
+          )}
+          {inVoice && !sharingParticipant && (
             <p className="text-[11px] text-[#BFE97A]/90 truncate" title={`Na voz — ${stageRoomName}`}>
               Na voz — {stageRoomName}
             </p>
@@ -9029,7 +10114,7 @@ export function App() {
           if (preview) return;
           setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
         }}
-        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+        className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-sm flex items-center gap-2 transition ${isCurrent ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
       >
         <span className="text-[var(--dim)]">{r.restricted ? (rAllowed ? "🔓" : "🔒") : "#"}</span>
         <span className="truncate flex-1">{r.name}</span>
@@ -9088,14 +10173,41 @@ export function App() {
                               <button
                                 type="button"
                                 onClick={() => {
+                                  // Go Live — duplo clique em quem transmite
+                                  // ASSISTE à transmissão; clique simples
+                                  // abre o perfil (com atraso de 220 ms
+                                  // para o duplo não abrir o perfil).
+                                  if (p.sharing) {
+                                    if (memberClickTimerRef.current) {
+                                      window.clearTimeout(memberClickTimerRef.current);
+                                      memberClickTimerRef.current = null;
+                                      watchMemberScreen(p.peerId);
+                                      return;
+                                    }
+                                    memberClickTimerRef.current = window.setTimeout(() => {
+                                      memberClickTimerRef.current = null;
+                                      if (pMember) setProfileMember(pMember);
+                                    }, 220);
+                                    return;
+                                  }
                                   if (pMember) setProfileMember(pMember);
                                 }}
-                                title={`Ver perfil de ${pName}`}
+                                title={p.sharing ? `Ver perfil de ${pName} (duplo clique assiste à transmissão)` : `Ver perfil de ${pName}`}
                                 className="font-medium hover:underline underline-offset-2"
                               >
                                 {isMe ? "Você" : pName.split(" ")[0]}
                               </button>
-                              {p.sharing && <span className="text-[10px] text-[#BFE97A]">🖥️ ao vivo</span>}
+                              {p.sharing && (
+                                <span className="text-[10px] text-[#BFE97A]">
+                                  🖥️ ao vivo
+                                  {(() => {
+                                    const viewers = isMe
+                                      ? voice.shareViewers
+                                      : (voice.remoteStreamMeta[p.peerId]?.viewers ?? 0);
+                                    return viewers > 0 ? ` · 👁 ${viewers}` : "";
+                                  })()}
+                                </span>
+                              )}
                               {/* Fechei a live só para mim: o transmissor
                                   continua ao vivo — este botão volta a
                                   assistir (na voz o palco remonta; fora
@@ -9275,6 +10387,11 @@ export function App() {
   // Palco da transmissão (1.0.12): usado no chat e na view "Voz &
   // Tela". O título mostra a sala DE VOZ ativa (stageRoomName), não a
   // sala de texto selecionada.
+  // Go Live — o menu da engrenagem (qualidade, Alterar janela,
+  // Encerrar) é o ShareGearMenuPortal, em portal no document.body
+  // (ver acima): dentro do .pip-box/.stage-box com overflow-hidden
+  // ele era cortado. Só quem transmite vê.
+
   const renderStage = () => {
     return (
       <>
@@ -9282,18 +10399,56 @@ export function App() {
                 (300px), contido no centro (máx. 880px) e sem cobrir o
                 chat: o chat continua usável embaixo. Minimizar docka a
                 tela num PiP no canto; ⛶ abre em tela cheia. */}
+            {/* Go Live — live fechada só para mim (prévia desligada ou
+                ✕): o palco some, mas o espectador precisa de um
+                caminho visível para voltar a assistir. O botão
+                "Assistir transmissão" da barra de voz só existe na
+                view "Voz & Tela" — no chat não havia nada além do
+                duplo clique escondido no nome. Esta faixa ocupa o
+                lugar do palco nas duas views. */}
+            {!voice.sharing && screenClosedForMe && remoteSharer && allowed && (
+              <div className="mx-3 mt-3 w-[calc(100%-24px)] max-w-[880px] self-center rounded-xl border border-[var(--border)] bg-zinc-950 shrink-0 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs min-w-0">
+                  <span className="px-2 py-0.5 rounded bg-[#E5484D] text-white border border-[#E5484D] font-bold shrink-0">AO VIVO</span>
+                  <span className="font-semibold truncate min-w-0">{remoteSharer.displayName} está transmitindo em &quot;{stageRoomName}&quot;</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={watchScreenAgain}
+                  title="Voltar a assistir à transmissão desta pessoa"
+                  aria-label="Assistir transmissão"
+                  className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold shrink-0"
+                >
+                  ▶ Assistir transmissão
+                </button>
+              </div>
+            )}
             {stageActive && allowed && !stageMinimized && (
               <div ref={stageBoxRef} className={`stage-box mx-3 mt-3 w-[calc(100%-24px)] max-w-[880px] self-center rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shrink-0${theaterMode === "stage" ? " stage-theater" : ""}`}>
-                <div className="px-3.5 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--surface-2)]/80">
-                  <div className="flex items-center gap-2 text-xs min-w-0">
+                <div className="px-3.5 py-2 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2 bg-[var(--surface-2)]/80">
+                  <div className="flex flex-1 items-center gap-2 text-xs min-w-[230px] overflow-hidden">
                     <span className="px-2 py-0.5 rounded bg-[#E5484D] text-white border border-[#E5484D] font-bold shrink-0">AO VIVO</span>
-                    <span className="font-semibold truncate">
-                      {displayedRemoteScreen
-                        ? `${sharerName(displayedRemoteScreen.peerId)} está transmitindo em "${stageRoomName}"${voice.sharing ? " · você também está transmitindo" : ""}`
+                    {(() => {
+                      const viewers = displayedRemoteScreen
+                        ? (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.viewers ?? 0)
                         : voice.sharing
-                          ? `Você está transmitindo em "${stageRoomName}"`
+                          ? voice.shareViewers
                           : remoteSharer
-                            ? `${remoteSharer.displayName} está transmitindo em "${stageRoomName}"`
+                            ? (voice.remoteStreamMeta[remoteSharer.peerId]?.viewers ?? 0)
+                            : 0;
+                      return viewers > 0 ? (
+                        <span className="px-2 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)] shrink-0" title={`${viewers} espectador${viewers === 1 ? "" : "es"} assistindo (limite: 50)`}>
+                          👁 {viewers}
+                        </span>
+                      ) : null;
+                    })()}
+                    <span className="font-semibold truncate min-w-0">
+                      {displayedRemoteScreen
+                        ? `${sharerName(displayedRemoteScreen.peerId)} transmitindo em "${stageRoomName}"${voice.sharing ? " · você também está transmitindo" : ""}`
+                        : voice.sharing
+                          ? `Transmitindo em "${stageRoomName}"`
+                          : remoteSharer
+                            ? `${remoteSharer.displayName} transmitindo em "${stageRoomName}"`
                             : `Transmissão de tela em "${stageRoomName}"`}
                     </span>
                     <span className="px-2 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)] shrink-0" title={`A qualidade se ajusta sozinha à conexão: resolução, FPS e bitrate sobem ou descem conforme RTT, perda de pacotes e banda disponível${voice.sharing && voice.shareQuality ? ` — agora: ${voice.shareQuality.tier}${voice.shareQuality.rttMs ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""}`}>
@@ -9353,11 +10508,36 @@ export function App() {
                       </button>
                     )}
                     {voice.sharing && (
+                      <div>
+                        <button ref={stageGearBtnRef} type="button" onClick={() => { setStageMenuOpen((v) => !v); setScreenHelpOpen(false); }} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Qualidade da transmissão, alterar janela ou encerrar" aria-label="Opções da transmissão">
+                          ⚙️
+                        </button>
+                        {stageMenuOpen && (
+                          <ShareGearMenuPortal
+                            anchorRef={stageGearBtnRef}
+                            quality={voice.shareQualityChoice}
+                            onChangeQuality={(q) => void voice.changeShareQuality(q)}
+                            onSwitchSource={() => void voice.switchShareSource("apps")}
+                            onEnd={() => void voice.toggleShare()}
+                            onClose={() => setStageMenuOpen(false)}
+                          />
+                        )}
+                      </div>
+                    )}
+                    <button type="button" onClick={openScreenPopout} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Abrir a transmissão numa janela separada" aria-label="Abrir transmissão em janela separada">
+                      ⧉
+                    </button>
+                    {!voice.sharing && displayedRemoteScreen && (
+                      <button type="button" onClick={() => { setScreenHelpOpen((v) => !v); setStageMenuOpen(false); }} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Problemas para assistir?" aria-label="Problemas para assistir?">
+                        ❓
+                      </button>
+                    )}
+                    {voice.sharing && (
                       <button type="button" onClick={() => void voice.toggleShare()} title="Encerrar sua transmissão de tela" className="px-2 py-1 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-medium">
                         Encerrar Tela
                       </button>
                     )}
-                    {voice.sharing && voice.isDesktop && (
+                    {voice.sharing && (
                       <button type="button" onClick={() => void voice.switchShareSource()} title="Trocar a tela ou janela transmitida sem sair da voz" className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs font-medium">
                         ⇄ Trocar fonte
                       </button>
@@ -9373,6 +10553,43 @@ export function App() {
                     <button type="button" onClick={resumeScreenVideo} className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold">
                       ▶ Ativar vídeo
                     </button>
+                  </div>
+                )}
+                {/* Go Live — janela minimizada (segundo plano, Fase 0):
+                    a fonte ficou sem frames e o último quadro está
+                    segurado para quem assiste (nunca preto). Só segurar
+                    + avisar, sem troca automática (decisão do Allef
+                    2026-12-11 10:43) — quem transmite escolhe. */}
+                {voice.sharing && voice.shareHeld && (
+                  <div className="px-3.5 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-center gap-2 text-xs flex-wrap">
+                    <span className="text-amber-200">⏸ A janela transmitida foi minimizada — os espectadores veem o último quadro segurado.</span>
+                    <button type="button" onClick={() => void voice.switchShareSource("apps")} className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold">
+                      ⇄ Trocar janela
+                    </button>
+                    <button type="button" onClick={() => void voice.switchShareSource("screens")} className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 border border-white/20 font-bold">
+                      🖥️ Mudar para tela inteira
+                    </button>
+                  </div>
+                )}
+                {/* Go Live — espectador: a fonte do transmissor congelou
+                    (janela minimizada do outro lado). O vídeo fica no
+                    último quadro com aviso, sem remover o palco. */}
+                {displayedRemoteScreen &&
+                  (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.held ||
+                    voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.heldLocal) && (
+                    <div className="px-3.5 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-center gap-2 text-xs">
+                      <span className="text-amber-200">⏸ Transmissão pausada — aguardando a janela voltar.</span>
+                    </div>
+                  )}
+                {/* Go Live — "Problemas para assistir?" (guia de solução
+                    de problemas do Discord, art. 33030151293079). */}
+                {screenHelpOpen && displayedRemoteScreen && (
+                  <div className="px-3.5 py-2 bg-[var(--surface-2)]/80 border-b border-[var(--border)] text-xs text-[var(--dim)] space-y-1">
+                    <p className="font-bold text-white">❓ Problemas para assistir?</p>
+                    <p>• <b className="text-white">Sem áudio:</b> cheque o Mudo e o volume da transmissão (acima) e o fone em Configurações → Voz e Vídeo.</p>
+                    <p>• <b className="text-white">Travando ou atrasada:</b> peça a quem transmite baixar a qualidade (engrenagem ⚙️ do palco ou do mini-player); cheque sua conexão com a internet — de preferência com fio; reinicie o app ou o dispositivo.</p>
+                    <p>• <b className="text-white">Ainda com lag:</b> desative a aceleração de hardware em Configurações → Voz e Vídeo → Videochamada.</p>
+                    <p>• <b className="text-white">Tela preta ou sem vídeo:</b> no Windows, rode o FinFo como administrador e confira a permissão de gravação de tela em Configurações → Privacidade → Gravação de tela. O instalador do FinFo já pede admin — se a gravação estiver negada, a captura não chega.</p>
                   </div>
                 )}
                 {/* Abas de transmissão (1.0.7): mais de uma pessoa transmitindo
@@ -9406,7 +10623,14 @@ export function App() {
                     ))}
                   </div>
                 )}
-                <div className={`stage-video-wrap relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded ? "h-[62vh]" : "h-[300px]"}`}>
+                <div
+                  className={`stage-video-wrap relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded || voiceViewMode === "focused" ? "h-[62vh]" : "h-[300px]"}`}
+                  onContextMenu={(e) => {
+                    if (!displayedRemoteScreen) return;
+                    e.preventDefault();
+                    setScreenCtxMenu({ x: e.clientX, y: e.clientY });
+                  }}
+                >
                   {displayedRemoteScreen ? (
                     <video ref={remoteVideoRef} autoPlay playsInline onDoubleClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
                   ) : voice.sharing ? (
@@ -9443,6 +10667,51 @@ export function App() {
                   </div>
                 </div>
               </div>
+            )}
+            {/* Go Live — menu de botão direito no vídeo da transmissão:
+                Mudo + volume da transmissão (por espectador). */}
+            {screenCtxMenu && displayedRemoteScreen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setScreenCtxMenu(null)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setScreenCtxMenu(null);
+                  }}
+                />
+                <div
+                  className="fixed z-50 w-60 rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl p-3"
+                  style={{ left: Math.max(8, Math.min(screenCtxMenu.x, window.innerWidth - 248)), top: Math.max(8, Math.min(screenCtxMenu.y, window.innerHeight - 170)) }}
+                >
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Volume da transmissão</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScreenMuted((m) => !m);
+                      setScreenCtxMenu(null);
+                    }}
+                    className="w-full px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs font-medium text-left mb-2"
+                  >
+                    {screenMuted ? "🔊 Ativar som" : "🔇 Mudo"}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={screenVolume}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setScreenVolume(v);
+                      if (v > 0) setScreenMuted(false);
+                    }}
+                    aria-label="Volume da transmissão"
+                    className="w-full accent-[#76B900]"
+                  />
+                  <p className="text-[11px] text-[var(--dim)] mt-1 text-right">{screenMuted ? "Mudo" : `${screenVolume}%`}</p>
+                </div>
+              </>
             )}
 
 
@@ -9546,6 +10815,13 @@ export function App() {
             </section>
     );
   };
+
+  // Go Live — pop-out da transmissão (?popout=screen): em vez do app
+  // inteiro, só a janela da transmissão (join watch-only no LiveKit).
+  // Fica ANTES do return principal e DEPOIS de todos os hooks do App.
+  if (new URLSearchParams(window.location.search).get("popout") === "screen") {
+    return <ScreenPopout />;
+  }
 
   return (
     <ZoomContext.Provider value={group.isSupreme || ownedPowerSet.has("zoom")}>
@@ -10054,7 +11330,7 @@ export function App() {
                           <button
                             type="button"
                             role="menuitem"
-                            onClick={() => { setGroupMenuOpen(false); setInvitePrefill(""); setModal("invite"); }}
+                            onClick={() => { setGroupMenuOpen(false); setModal("inviteShare"); }}
                             className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
                           >
                             👤➕ Convidar para o servidor
@@ -10201,7 +11477,7 @@ export function App() {
               </div>
               </div>
             )}
-            {navMode === "group" && (
+            {navMode === "group" && view !== "voice" && (
               <div className="px-2 pt-2 shrink-0">
                 <input
                   type="text"
@@ -10214,213 +11490,67 @@ export function App() {
               </div>
             )}
             {navMode === "group" && (
-              <nav className="px-2 pt-2 shrink-0 space-y-0.5" aria-label="Navegação principal">
+              // Compactação da view de voz (1.0.20): a sidebar TEM de
+              // mostrar os canais de texto e de voz com os ocupantes
+              // inline SEM rolar a 800 px de altura. theme.css impõe
+              // min-height 36px a todo <button> — sem o min-h-0 o py-1
+              // não encolhe nada (achado no smoke: só as linhas de
+              // ocupante, que são divs, encolheram). Só na view de voz;
+              // o chat mantém os 36px.
+              <nav className={`px-2 ${view === "voice" ? "pt-1" : "pt-2"} shrink-0 space-y-0.5`} aria-label="Navegação principal">
                 <button
                   type="button"
                   onClick={() => { setNavMode("group"); setView("arena"); }}
-                  className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${view === "arena" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition ${view === "arena" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
                 >
                   💬 Chat
                 </button>
                 <button
                   type="button"
                   onClick={() => { setNavMode("group"); setView("voice"); }}
-                  className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${view === "voice" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
+                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition ${view === "voice" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
                 >
                   🎙️ Voz &amp; Tela
                 </button>
                 <button
                   type="button"
                   onClick={() => setView("sanctuary")}
-                  className="w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white`}
                 >
                   ⚡ Loja de Powers
                 </button>
                 <button
                   type="button"
                   onClick={() => setModal("tags")}
-                  className="w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white`}
                 >
                   🏷️ Tags &amp; Cargos
                 </button>
                 <button
                   type="button"
                   onClick={() => setDevOpen(true)}
-                  className="w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white`}
                 >
                   🧑‍💻 Desenvolvedor
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setInvitePrefill(""); setModal("invite"); }}
-                  className="w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white"
+                  onClick={() => setModal("inviteShare")}
+                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white`}
                 >
                   🔑 Convidar
                 </button>
               </nav>
             )}
             {navMode === "group" && (
-            <section className="p-2 flex flex-col min-h-0 flex-1 overflow-y-auto custom-scroll" aria-label="Canais do grupo">
-              {/* Canais de voz NO TOPO da sidebar (1.0.16 — Pacote 5,
-                  layout Discord): voz em destaque no topo, texto abaixo.
-                  A mesma sala aparece como canal de voz — clicar entra
-                  SÓ na voz, sem trocar o chat de texto. Texto e voz são
-                  independentes: o chat continua na sala de texto atual, e
-                  a voz vai para a sala clicada. Embaixo de cada canal,
-                  quem está conectado nele (avatar, falando, mutado,
-                  transmitindo), como no Discord. A sala atual usa os
-                  participantes ao vivo; as outras usam o retrato do
-                  servidor (state.rooms[].voice). */}
-              <button
-                type="button"
-                onClick={() => setVoiceRoomsOpen((v) => !v)}
-                aria-expanded={voiceRoomsOpen}
-                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
-              >
-                <span><span className="text-[9px] mr-1">{voiceRoomsOpen ? "▾" : "▸"}</span>Canais de voz</span>
-              </button>
-              {voiceRoomsOpen && (
-              <div className="space-y-0.5">
-                {group.rooms.filter((r) => !preview || preview.groupId !== group.id || preview.visibleRoomIds.has(r.id)).map((r) => {
-                  const rAllowed = canAccessRoom(group, r);
-                  const isCurrentVoice = voice.voiceRoomId === r.id;
-                  const occupants = isCurrentVoice ? roomParticipants : r.voice;
-                  // Cronômetro da chamada (1.0.16 — Pacote 5): da sala
-                  // atual, o início ao vivo do useVoice (heartbeat);
-                  // das outras, o início do estado (getState, 8 s).
-                  // Sem início real, sem cronômetro — nunca inventado.
-                  const callStartedAt = isCurrentVoice ? voice.voiceStartedAt : (r.voiceStartedAt ?? null);
-                  return (
-                    <div key={r.id}>
-                      <button
-                        type="button"
-                        disabled={!rAllowed}
-                        onClick={() => {
-                          // 1.0.14: 1 clique só SELECIONA o canal (o Allef
-                          // pediu duplo clique para entrar/trocar de sala
-                          // — 1 clique entrava na hora). Duplo clique
-                          // (ou Enter) entra/troca.
-                          setSelectedVoiceRoomId(r.id);
-                        }}
-                        onDoubleClick={() => {
-                          setSelectedVoiceRoomId(r.id);
-                          if (!isCurrentVoice) joinVoiceRoom(r.id);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !isCurrentVoice) {
-                            e.preventDefault();
-                            setSelectedVoiceRoomId(r.id);
-                            joinVoiceRoom(r.id);
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          // Na visualização "ver como cargo" não há gestão de sala.
-                          if (preview) return;
-                          setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
-                        }}
-                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Clique para selecionar • Duplo clique (ou Enter) para entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
-                        className={`w-full text-left px-3 py-1.5 rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-[var(--border)] text-white font-semibold" : selectedVoiceRoomId === r.id ? "bg-white/5 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""}`}
-                      >
-                        {/* Alto-falante verde (1.0.16 — Pacote 5, igual ao
-                            Discord): verde com chamada ativa, cinza sem. */}
-                        {r.restricted && !rAllowed ? (
-                          <span>🔒</span>
-                        ) : (
-                          <SpeakerIcon className={`w-4 h-4 shrink-0 ${occupants.length > 0 ? "text-[#3BA55D]" : "text-[var(--dim)]"}`} />
-                        )}
-                        <span className="truncate flex-1">{r.name}</span>
-                        {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" title="Você está aqui" />}
-                        {callStartedAt !== null && occupants.length > 0 && <VoiceCallTimer startedAt={callStartedAt} />}
-                        {occupants.length > 0 && (
-                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentVoice ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-[var(--accent)]/15 text-[#BFE97A]"}`}>
-                            {occupants.length}
-                          </span>
-                        )}
-                      </button>
-                      {occupants.length > 0 && (
-                        <div className="ml-5 mt-0.5 space-y-0.5">
-                          {occupants.map((p) => {
-                            const speakingNow = isCurrentVoice && voice.speaking.has(p.peerId) && !p.muted;
-                            const occMember = memberForParticipant(p);
-                            const occName = occMember ? displayNameOf(occMember).split(" ")[0] : p.displayName.split(" ")[0];
-                            const connState = isCurrentVoice ? voice.peerConnStates[p.peerId] : undefined;
-                            // Ensurdecido é local (1.0.16 — Pacote 5): só a
-                            // minha linha mostra "Áudio desativado" — o
-                            // servidor não guarda deafen dos outros.
-                            const isSelfPeer = isCurrentVoice && p.peerId === voice.peerId;
-                            const audioOff = isSelfPeer && voice.deafened;
-                            return (
-                              <div
-                                key={p.peerId}
-                                className="flex items-start gap-1.5 px-2 py-1 rounded-md text-xs text-[var(--dim)] hover:bg-white/5"
-                                onContextMenu={(e) => {
-                                  e.preventDefault();
-                                  if (occMember) openUserMenu(occMember, e.clientX, e.clientY, group.id);
-                                }}
-                              >
-                                {/* Avatar redondo pequeno (1.0.15, validado
-                                    no Discord): com selo vermelho de mic
-                                    silenciado junto ao avatar. */}
-                                <span className="relative shrink-0">
-                                  {(() => {
-                                    // Miniatura da voz (1.0.15): foto do
-                                    // membro, senão avatar padrão por id
-                                    // quando o peão é o fallback 👤.
-                                    const oSrc = voiceAvatarSrc(occMember?.avatarUrl ?? null, occMember?.userId ?? p.userId ?? p.peerId, p.pawn);
-                                    return oSrc ? (
-                                      <img src={oSrc} alt="" className={`w-5 h-5 rounded-full object-cover shrink-0 ${speakingNow ? "speaking-ring" : ""}`} />
-                                    ) : (
-                                      <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
-                                    );
-                                  })()}
-                                  {p.muted || audioOff ? (
-                                    <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#3A2326] border border-[var(--surface)] flex items-center justify-center text-rose-400" title={audioOff ? "Áudio desativado" : "Microfone silenciado"}>
-                                      <MicOffIcon className="w-2.5 h-2.5" />
-                                    </span>
-                                  ) : null}
-                                </span>
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
-                                    {/* Ponto de conexão P2P (1.0.14): verde =
-                                        conectado, âmbar = conectando, vermelho =
-                                        falhou — o par mudo por ICE fica visível. */}
-                                    {connState && (
-                                      <span
-                                        title={peerConnLabel(connState)}
-                                        className={`w-2 h-2 rounded-full shrink-0 ${peerConnDotClass(connState)}`}
-                                      />
-                                    )}
-                                    <span className="truncate">{occName}</span>
-                                    {p.sharing && <span title="Transmitindo tela" className="shrink-0 leading-none">🖥️</span>}
-                                  </div>
-                                  {/* Texto de estado embaixo do nome
-                                      (1.0.15/1.0.16, validado no Discord):
-                                      "Silenciado(a)" quando mutado,
-                                      "Áudio desativado" quando ensurdecido
-                                      (só a minha linha — deafen é local).
-                                      "Conectado em outro cliente" não
-                                      existe no FinFo. */}
-                                  {p.muted && <p className="text-[11px] text-rose-300/90 truncate">Silenciado(a)</p>}
-                                  {audioOff && <p className="text-[11px] text-rose-300/90 truncate">🔇 Áudio desativado</p>}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-              )}
+            <section className={`${view === "voice" ? "p-1.5" : "p-2"} flex flex-col min-h-0 flex-1 overflow-y-auto custom-scroll`} aria-label="Canais do grupo">
               {/* Canais de texto (modelo Discord): cada sala é um canal de
                   texto — clicar abre o chat da sala, como antes. */}
               <button
                 type="button"
                 onClick={() => setRoomsOpen((v) => !v)}
                 aria-expanded={roomsOpen}
-                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0"
+                className={`w-full px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0`}
               >
                 <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Canais de texto</span>
               </button>
@@ -10475,7 +11605,184 @@ export function App() {
                 })()}
               </div>
               )}
-              {(!preview || preview.groupId !== group.id) && (
+              {/* Canais de voz (1.0.16 — Pacote 5,
+                  layout Discord): abaixo dos canais de texto, como no Discord.
+                  A mesma sala aparece como canal de voz — clicar entra
+                  SÓ na voz, sem trocar o chat de texto. Texto e voz são
+                  independentes: o chat continua na sala de texto atual, e
+                  a voz vai para a sala clicada. Embaixo de cada canal,
+                  quem está conectado nele (avatar, falando, mutado,
+                  transmitindo), como no Discord. A sala atual usa os
+                  participantes ao vivo; as outras usam o retrato do
+                  servidor (state.rooms[].voice). */}
+              <button
+                type="button"
+                onClick={() => setVoiceRoomsOpen((v) => !v)}
+                aria-expanded={voiceRoomsOpen}
+                className={`w-full px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0`}
+              >
+                <span><span className="text-[9px] mr-1">{voiceRoomsOpen ? "▾" : "▸"}</span>Canais de voz</span>
+              </button>
+              {voiceRoomsOpen && (
+              <div className="space-y-0.5">
+                {group.rooms.filter((r) => !preview || preview.groupId !== group.id || preview.visibleRoomIds.has(r.id)).map((r) => {
+                  const rAllowed = canAccessRoom(group, r);
+                  const isCurrentVoice = voice.voiceRoomId === r.id;
+                  const occupants = isCurrentVoice ? roomParticipants : r.voice;
+                  // Cronômetro da chamada (1.0.16 — Pacote 5): da sala
+                  // atual, o início ao vivo do useVoice (heartbeat);
+                  // das outras, o início do estado (getState, 8 s).
+                  // Sem início real, sem cronômetro — nunca inventado.
+                  const callStartedAt = isCurrentVoice ? voice.voiceStartedAt : (r.voiceStartedAt ?? null);
+                  return (
+                    <div key={r.id}>
+                      <button
+                        type="button"
+                        disabled={!rAllowed}
+                        onClick={() => {
+                          // 1.0.14: 1 clique só SELECIONA o canal (o Allef
+                          // pediu duplo clique para entrar/trocar de sala
+                          // — 1 clique entrava na hora). Duplo clique
+                          // (ou Enter) entra/troca.
+                          setSelectedVoiceRoomId(r.id);
+                        }}
+                        onDoubleClick={() => {
+                          setSelectedVoiceRoomId(r.id);
+                          if (!isCurrentVoice) joinVoiceRoom(r.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !isCurrentVoice) {
+                            e.preventDefault();
+                            setSelectedVoiceRoomId(r.id);
+                            joinVoiceRoom(r.id);
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          // Na visualização "ver como cargo" não há gestão de sala.
+                          if (preview) return;
+                          setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
+                        }}
+                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala" : "Clique para selecionar • Duplo clique (ou Enter) para entrar na voz desta sala") : "Sala restrita — você não tem a Tag necessária"}
+                        className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-[var(--border)] text-white font-semibold" : selectedVoiceRoomId === r.id ? "bg-white/5 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""}`}
+                      >
+                        {/* Alto-falante verde (1.0.16 — Pacote 5, igual ao
+                            Discord): verde com chamada ativa, cinza sem. */}
+                        {r.restricted && !rAllowed ? (
+                          <span>🔒</span>
+                        ) : (
+                          <SpeakerIcon className={`w-4 h-4 shrink-0 ${occupants.length > 0 ? "text-[#3BA55D]" : "text-[var(--dim)]"}`} />
+                        )}
+                        <span className="truncate flex-1">{r.name}</span>
+                        {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" title="Você está aqui" />}
+                        {callStartedAt !== null && occupants.length > 0 && <VoiceCallTimer startedAt={callStartedAt} />}
+                        {occupants.length > 0 && (
+                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentVoice ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-[var(--accent)]/15 text-[#BFE97A]"}`}>
+                            {occupants.length}
+                          </span>
+                        )}
+                      </button>
+                      {occupants.length > 0 && (
+                        <div className="ml-5 mt-0.5 space-y-0.5">
+                          {occupants.map((p) => {
+                            const speakingNow = isCurrentVoice && voice.speaking.has(p.peerId) && !p.muted;
+                            const occMember = memberForParticipant(p);
+                            const occName = occMember ? displayNameOf(occMember).split(" ")[0] : p.displayName.split(" ")[0];
+                            const connState = isCurrentVoice ? voice.peerConnStates[p.peerId] : undefined;
+                            // Ensurdecido é local (1.0.16 — Pacote 5): só a
+                            // minha linha mostra "Áudio desativado" — o
+                            // servidor não guarda deafen dos outros.
+                            const isSelfPeer = isCurrentVoice && p.peerId === voice.peerId;
+                            const audioOff = isSelfPeer && voice.deafened;
+                            return (
+                              <div
+                                key={p.peerId}
+                                className={`flex items-start gap-1.5 px-2 ${view === "voice" ? "py-0.5" : "py-1"} rounded-md text-xs text-[var(--dim)] hover:bg-white/5`}
+                                onDoubleClick={isCurrentVoice && p.sharing ? () => watchMemberScreen(p.peerId) : undefined}
+                                title={p.sharing ? "Transmitindo — duplo clique para assistir à transmissão" : undefined}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  if (occMember) openUserMenu(occMember, e.clientX, e.clientY, group.id);
+                                }}
+                              >
+                                {/* Avatar redondo pequeno (1.0.15, validado
+                                    no Discord): com selo vermelho de mic
+                                    silenciado junto ao avatar. */}
+                                <span className="relative shrink-0">
+                                  {(() => {
+                                    // Miniatura da voz (1.0.15): foto do
+                                    // membro, senão avatar padrão por id
+                                    // quando o peão é o fallback 👤.
+                                    const oSrc = voiceAvatarSrc(occMember?.avatarUrl ?? null, occMember?.userId ?? p.userId ?? p.peerId, p.pawn);
+                                    return oSrc ? (
+                                      <img src={oSrc} alt="" className={`w-5 h-5 rounded-full object-cover shrink-0 ${speakingNow ? "speaking-ring" : ""}`} />
+                                    ) : (
+                                      <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>{p.pawn}</span>
+                                    );
+                                  })()}
+                                  {p.muted || audioOff ? (
+                                    <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#3A2326] border border-[var(--surface)] flex items-center justify-center text-rose-400" title={audioOff ? "Áudio desativado" : "Microfone silenciado"}>
+                                      <MicOffIcon className="w-2.5 h-2.5" />
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    {/* Ponto de conexão P2P (1.0.14): verde =
+                                        conectado, âmbar = conectando, vermelho =
+                                        falhou — o par mudo por ICE fica visível. */}
+                                    {connState && (
+                                      <span
+                                        title={peerConnLabel(connState)}
+                                        className={`w-2 h-2 rounded-full shrink-0 ${peerConnDotClass(connState)}`}
+                                      />
+                                    )}
+                                    <span className="truncate">{occName}</span>
+                                    {/* Layout da tela de voz (1.0.20, imagem
+                                        de referência): quem transmite mostra
+                                        o selo AO VIVO + 👁 (espectadores),
+                                        como no Discord — não só o 🖥️. */}
+                                    {p.sharing && (
+                                      <span className="shrink-0 flex items-center gap-1">
+                                        <span className="px-1 py-px rounded bg-[#E5484D] text-white text-[9px] font-bold leading-none" title="Transmitindo tela — duplo clique para assistir">
+                                          AO VIVO
+                                        </span>
+                                        {(() => {
+                                          const v = isCurrentVoice
+                                            ? (p.peerId === voice.peerId
+                                              ? voice.shareViewers
+                                              : (voice.remoteStreamMeta[p.peerId]?.viewers ?? 0))
+                                            : 0;
+                                          return v > 0 ? (
+                                            <span className="text-[10px] text-[var(--dim)]" title={`${v} espectador${v === 1 ? "" : "es"} assistindo (limite: 50)`}>
+                                              👁 {v}
+                                            </span>
+                                          ) : null;
+                                        })()}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {/* Texto de estado embaixo do nome
+                                      (1.0.15/1.0.16, validado no Discord):
+                                      "Silenciado(a)" quando mutado,
+                                      "Áudio desativado" quando ensurdecido
+                                      (só a minha linha — deafen é local).
+                                      "Conectado em outro cliente" não
+                                      existe no FinFo. */}
+                                  {p.muted && <p className="text-[11px] text-rose-300/90 truncate">Silenciado(a)</p>}
+                                  {audioOff && <p className="text-[11px] text-rose-300/90 truncate">🔇 Áudio desativado</p>}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              )}
+              {view !== "voice" && (!preview || preview.groupId !== group.id) && (
                 <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-1.5 mb-1 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)] shrink-0">
                   ＋ Nova sala
                 </button>
@@ -10486,7 +11793,7 @@ export function App() {
             {/* Botão "Eventos" na sidebar (1.0.16 — Pacote 5, layout
                 Discord): a seção de eventos volta para a barra de canais
                 (estava só na view "Voz & Tela" desde o mockup Clean). */}
-            {navMode === "group" && renderEventsSection()}
+            {navMode === "group" && view !== "voice" && renderEventsSection()}
 
 
             {navMode === "friends" && (
@@ -10570,7 +11877,7 @@ export function App() {
                         type="button"
                         onClick={() => {
                           setDmCreateOpen(false);
-                          openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, rulesAccepted: false, verified: false });
+                          openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, nickCode: null, pawnFx: null, rulesAccepted: false, verified: false });
                         }}
                         className="w-full text-left px-2 py-1.5 rounded-lg text-xs hover:bg-white/10 truncate"
                       >
@@ -10592,7 +11899,7 @@ export function App() {
               </section>
             )}
 
-            {navMode === "group" && (
+            {navMode === "group" && view !== "voice" && (
             <>
             {/* Conversas privadas (Task 6): recentes, com última mensagem e novas */}
             <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-2" aria-label="Conversas privadas">
@@ -10654,7 +11961,7 @@ export function App() {
               />
             )}
             {voice.voiceRoomId && voicePanelRoom && (
-              <div className="border-t border-[var(--border)] bg-[#14161A] px-3 pt-2.5 pb-2 space-y-2" aria-label="Voz conectada">
+              <div className={`border-t border-[var(--border)] bg-[#14161A] px-3 ${view === "voice" ? "pt-1.5 pb-1.5 space-y-1.5" : "pt-2.5 pb-2 space-y-2"}`} aria-label="Voz conectada">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="text-[var(--accent)] shrink-0" aria-hidden="true">📶</span>
                   <div className="min-w-0 flex-1">
@@ -10668,7 +11975,7 @@ export function App() {
                     onClick={() => void voice.leave()}
                     title="Desconectar da voz"
                     aria-label="Desconectar da voz"
-                    className="w-7 h-7 rounded-lg flex items-center justify-center text-sm shrink-0 hover:bg-white/10 text-[var(--dim)] hover:text-white"
+                    className="w-7 h-7 min-h-0 rounded-lg flex items-center justify-center text-sm shrink-0 hover:bg-white/10 text-[var(--dim)] hover:text-white"
                   >
                     📞
                   </button>
@@ -10679,18 +11986,21 @@ export function App() {
                     onClick={() => void voice.toggleVideo()}
                     title={voice.videoOn ? "Câmera ligada — clique para desligar" : "Ligar a câmera (vídeo pelo SFU LiveKit)"}
                     aria-label={voice.videoOn ? "Desligar câmera" : "Ligar câmera"}
-                    className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.videoOn ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
+                    className={`px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-xs font-medium border ${voice.videoOn ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
                   >
                     {voice.videoOn ? "📹 Vídeo ligado" : "📹 Vídeo"}
                   </button>
+                  {/* Layout da tela de voz (1.0.20, imagem de referência):
+                      o botão de transmissão do painel é "Ao vivo" —
+                      vermelho quando transmitindo, como no Discord. */}
                   <button
                     type="button"
                     onClick={() => void voice.toggleShare()}
-                    title={voice.sharing ? `Transmitindo tela${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela (Ctrl+Shift+S) — no navegador, escolha a tela inteira ou só a janela do jogo; no app, escolha no seletor"}
-                    aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela"}
-                    className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
+                    title={voice.sharing ? `Você está ao vivo${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela ao vivo (Ctrl+Shift+S) — no navegador, escolha a tela inteira ou só a janela do jogo; no app, escolha no seletor"}
+                    aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela ao vivo"}
+                    className={`px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-xs font-medium border ${voice.sharing ? "bg-[#E5484D] hover:bg-[#D13438] text-white border-[#E5484D]" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
                   >
-                    {voice.sharing ? "🖥️ Parar tela" : "🖥️ Compartilhar tela"}
+                    🖥️ Ao vivo
                   </button>
                 </div>
               </div>
@@ -10766,7 +12076,7 @@ export function App() {
               onRemove={(friendUserId) => removeFriendMut.mutate(friendUserId)}
               confirmingRemoveFriend={confirmingRemoveFriend}
               onConfirmRemove={setConfirmingRemoveFriend}
-              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, rulesAccepted: false, verified: false })}
+              onOpenPv={(f) => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, nickCode: null, pawnFx: null, rulesAccepted: false, verified: false })}
               onNewGroupDm={() => setNewGroupDmOpen(true)}
             />
             {/* Painel direito "Ativo agora" (1.0.16 — PACOTE 8, igual ao
@@ -10813,7 +12123,7 @@ export function App() {
                           </div>
                         </div>
                         {where && <p className="text-[11px] text-[var(--dim)] mt-1.5 truncate">{where}</p>}
-                        <button type="button" onClick={() => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, rulesAccepted: false, verified: false })} className={`${btnPrimary} text-xs px-3 py-1.5 mt-2 w-full`}>
+                        <button type="button" onClick={() => openPv({ id: f.userId, name: f.displayName, pawn: "👤", magic: null, isSelf: false, tagIds: [], roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, canEditTags: false, timeoutUntil: null, powersFree: false, bannerUrl: null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, nickCode: null, pawnFx: null, rulesAccepted: false, verified: false })} className={`${btnPrimary} text-xs px-3 py-1.5 mt-2 w-full`}>
                           💬 Mensagem
                         </button>
                       </div>
@@ -10827,19 +12137,35 @@ export function App() {
           <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative flex-1 min-w-0" aria-label="Sala ativa">
             {view === "voice" ? (
               <>
-                <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0 flex items-center gap-2">
+                {/* Cabeçalho em UMA linha (1.0.20, imagem de referência):
+                    os botões de Grade/Focada, Convidar e Chat saíram do
+                    topo — Grade/Focada já existe na pílula inferior, e
+                    Convidar/Chat continuam na navegação da sidebar. Só
+                    ficam o nome da sala, a linha ao vivo (flex-1 com
+                    ellipsis) e o toggle de membros. Sem isso, o centro
+                    (~655 px a 1280) não cabia e o topo quebrava em 2
+                    linhas no PNG de prova. */}
+                <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0 flex flex-nowrap items-center gap-2 min-w-0">
                   <span className="text-base shrink-0">🔊</span>
-                  <h2 className="font-bold text-[15px] truncate min-w-0">{stageRoomName}</h2>
-                  <span className="text-[11px] text-[var(--dim)] shrink-0">
-                    {voiceGridParticipants.length + gridShareOnly.length} na voz
-                    {liveSharer
-                      ? ` · Tela de ${liveSharer.displayName} ao vivo`
-                      : liveShareOnly
-                        ? ` · Tela de ${liveShareOnly.displayName} ao vivo`
-                        : ""}
-                    {voice.sharing ? " · você está transmitindo" : ""}
-                    {voice.videoOn ? " · câmera ligada" : ""}
-                  </span>
+                  {/* O nome da sala nunca some: sem o shrink-0, a linha
+                      ao vivo (shrink-0) espremia o h2 até largura zero
+                      no modo Grade — no PNG de prova o topo mostrava só
+                      "| Ana está ao vivo…", sem "Voz Teste". Agora o h2
+                      é fixo (com max-w para truncar nome longo) e a
+                      linha ao vivo é quem encolhe/trunca. */}
+                  <h2 className="font-bold text-[15px] truncate min-w-0 shrink-0 max-w-[220px]">{stageRoomName}</h2>
+                  {/* Layout da tela de voz (1.0.20, imagem de referência):
+                      linha ao vivo no topo — "{nome} está ao vivo ·
+                      Janela do aplicativo · 720p/30fps · com áudio". */}
+                  {liveLine && (
+                    <>
+                      <span className="text-[var(--dim)] shrink-0" aria-hidden="true">|</span>
+                      <span className="text-[13px] truncate min-w-0 flex-1 flex items-center gap-1.5" title={liveLine}>
+                        <span className="w-2 h-2 rounded-full bg-[#E5484D] shrink-0" />
+                        <span className="truncate">{liveLine}</span>
+                      </span>
+                    </>
+                  )}
                   <div className="ml-auto flex items-center gap-1 shrink-0">
                     <button
                       type="button"
@@ -10851,24 +12177,6 @@ export function App() {
                     >
                       👥
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => { setInvitePrefill(""); setModal("invite"); }}
-                      title="Convidar alguém para o grupo"
-                      aria-label="Convidar para o grupo"
-                      className="px-2 py-1.5 rounded-lg border text-xs bg-white/5 hover:bg-white/10 border-[var(--border)]"
-                    >
-                      🔑 Convidar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setView("arena")}
-                      title="Voltar ao chat de texto"
-                      aria-label="Voltar ao chat"
-                      className="px-2 py-1.5 rounded-lg border text-xs bg-white/5 hover:bg-white/10 border-[var(--border)]"
-                    >
-                      💬 Chat
-                    </button>
                   </div>
                 </div>
                 {!allowed ? (
@@ -10879,15 +12187,57 @@ export function App() {
                   </div>
                 ) : (
                   <>
-                    <div className="px-3 pt-3 shrink-0">{renderVoiceBar(voiceViewRoomId, true)}</div>
                     <div className="flex-1 overflow-y-auto custom-scroll px-3 py-3 space-y-4 min-h-0">
-                      {renderStage()}
+                      {/* Layout da tela de voz (1.0.20): no modo Grade a
+                          transmissão vive como PRIMEIRO TILE da grade
+                          (abaixo), não no palco separado — o palco só
+                          aparece na Focada. Minimizado, o PiP assume e
+                          o tile some junto com o palco. */}
+                      {voiceViewMode === "grid" && stageActive && !stageMinimized ? null : renderStage()}
                       <section aria-label="Participantes da voz">
-                        <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">
-                          Participantes · {voiceGridParticipants.length + gridShareOnly.length}
-                        </h3>
-                        <div className="grid grid-cols-2 xl:grid-cols-3 gap-2">
-                          {voiceGridParticipants.map((pp) => {
+                        <div className={voiceViewMode === "focused" ? "flex gap-2 overflow-x-auto custom-scroll pb-1" : "grid grid-cols-2 gap-2"}>
+                          {/* Tile da transmissão em destaque (imagem de
+                              referência do Allef): primeiro tile da
+                              grade, com o vídeo, o selo "AO VIVO ·
+                              720p/30" e o nome de quem transmite. Clique
+                              abre a Focada (palco grande). */}
+                          {voiceViewMode === "grid" && stageActive && !stageMinimized && (
+                            <button
+                              type="button"
+                              onClick={() => setVoiceViewMode("focused")}
+                              title="Clique para ver a transmissão em destaque"
+                              aria-label="Ver transmissão em destaque"
+                              className="relative rounded-xl border border-[var(--border)] bg-black overflow-hidden text-left"
+                            >
+                              {gridStream ? (
+                                <video
+                                  ref={gridStreamVideoRef}
+                                  autoPlay
+                                  playsInline
+                                  muted={voice.sharing && !displayedRemoteScreen}
+                                  className="w-full aspect-video bg-black object-contain"
+                                  aria-label={`Transmissão de ${gridStreamFirstName}`}
+                                />
+                              ) : (
+                                <div className="w-full aspect-video bg-[var(--surface-3)] flex flex-col items-center justify-center gap-1 text-center p-3">
+                                  <span className="text-2xl" aria-hidden="true">🖥️</span>
+                                  <p className="text-xs font-semibold">{gridStreamFirstName} iniciou uma transmissão</p>
+                                  <p className="text-[11px] text-[var(--dim)]">Conectando à transmissão…</p>
+                                </div>
+                              )}
+                              <span className="absolute left-2 bottom-2 flex items-center gap-1.5 rounded bg-black/70 px-2 py-1 text-xs max-w-[calc(100%-16px)]">
+                                <span className="font-bold truncate">{gridStreamFirstName}</span>
+                                <span className="px-1.5 py-px rounded bg-[#E5484D] text-white font-bold shrink-0">AO VIVO</span>
+                                {liveTileQ && <span className="text-white/70 shrink-0">· {liveTileQ}</span>}
+                              </span>
+                              {gridStreamHeld && (
+                                <span className="absolute left-2 top-2 rounded bg-amber-500/90 text-zinc-950 text-[11px] font-bold px-2 py-0.5">
+                                  ⏸ Último quadro segurado
+                                </span>
+                              )}
+                            </button>
+                          )}
+                          {voiceGridParticipants.filter((pp) => pp.peerId !== displayedSharerPeerId).map((pp) => {
                             const speakingNow = voice.speaking.has(pp.peerId) && !pp.muted;
                             const cam = voice.remoteCameras.find((c) => c.peerId === pp.peerId);
                             const isMe = pp.peerId === voice.peerId;
@@ -10896,9 +12246,23 @@ export function App() {
                             const pName = pm ? displayNameOf(pm) : pp.displayName;
                             const connState = isMe ? undefined : voice.peerConnStates[pp.peerId];
                             return (
+                              // Layout da tela de voz (1.0.20): no modo
+                              // Grade, clicar no tile de quem transmite
+                              // troca a tela exibida no tile de
+                              // transmissão (multistream por abas só
+                              // existe no palco da Focada).
                               <div
                                 key={pp.peerId}
-                                className={`rounded-xl border bg-black/30 p-3 ${speakingNow ? "border-[var(--accent)] speaking-ring" : "border-[var(--border)]"}`}
+                                onClick={
+                                  pp.sharing
+                                    ? () => {
+                                        if (pp.peerId === voice.peerId) voice.selectRemoteScreen(null);
+                                        else voice.selectRemoteScreen(pp.peerId);
+                                      }
+                                    : undefined
+                                }
+                                title={pp.sharing ? "Clique para ver a transmissão desta pessoa" : undefined}
+                                className={`rounded-xl border bg-black/30 p-3 ${voiceViewMode === "focused" ? "w-44 shrink-0" : ""} ${speakingNow ? "border-[var(--accent)] speaking-ring" : "border-[var(--border)]"} ${pp.sharing ? "cursor-pointer" : ""}`}
                               >
                                 {cam || myCam ? (
                                   <video
@@ -10946,7 +12310,7 @@ export function App() {
                               </div>
                             );
                           })}
-                          {gridShareOnly.map((ss) => {
+                          {gridShareOnly.filter((ss) => ss.peerId !== displayedSharerPeerId).map((ss) => {
                             const isMe = ss.peerId === voice.peerId;
                             const myCam = isMe && ss.kind === "video" ? voice.localVideoStream : null;
                             return (
@@ -10974,9 +12338,23 @@ export function App() {
                               </div>
                             );
                           })}
+                          {/* Tile informativo (imagem de referência do
+                              Allef): "Até 50 pessoas transmitindo ao
+                              mesmo tempo" — é SÓ um texto informativo
+                              sobre o limite de transmissões simultâneas
+                              no canal, NÃO um recurso novo (multistream
+                              é backlog). Aparece na grade quando alguém
+                              está ao vivo. */}
+                          {voiceViewMode === "grid" && stageActive && !stageMinimized && (
+                            <div className="rounded-xl border border-[var(--border)] bg-black/30 p-3 flex flex-col items-center justify-center gap-1 text-center min-h-[96px]">
+                              <span className="text-2xl" aria-hidden="true">🖥️</span>
+                              <p className="text-sm font-bold leading-tight">Até 50 pessoas transmitindo ao mesmo tempo</p>
+                              <p className="text-[11px] text-[var(--dim)] leading-tight">Transmissões simultâneas no canal.</p>
+                            </div>
+                          )}
                           <button
                             type="button"
-                            onClick={() => { setInvitePrefill(""); setModal("invite"); }}
+                            onClick={() => setModal("inviteShare")}
                             className="rounded-xl border border-dashed border-[var(--border)] bg-black/20 p-3 flex flex-col items-center justify-center gap-1 hover:bg-white/5 min-h-[96px]"
                           >
                             <span className="w-10 h-10 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-lg">+</span>
@@ -10985,7 +12363,93 @@ export function App() {
                           </button>
                         </div>
                       </section>
-                      {renderEventsSection()}
+                    </div>
+                    {/* Layout da tela de voz (1.0.20, imagem de referência):
+                        barra inferior de controles da voz, centralizada —
+                        microfone, ensurdecer, câmera, compartilhar tela
+                        (vermelho quando ao vivo), Grade/Focada e sair.
+                        Fora da voz, os botões de entrar/transmitir. */}
+                    <div className="shrink-0 flex justify-center px-3 pb-3 pt-1">
+                      {voice.voiceRoomId ? (
+                        <div className="flex items-center gap-1 rounded-full border border-[var(--border)] bg-[#14161A] px-2 py-1.5 shadow-xl" aria-label="Controles da voz">
+                          <button
+                            type="button"
+                            onClick={voice.toggleMute}
+                            title={voice.muted ? "Microfone mutado — clique para ativar (Ctrl+M)" : "Silenciar microfone (Ctrl+M)"}
+                            aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"}
+                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.muted ? "bg-rose-500/25 text-rose-300" : "hover:bg-white/10"}`}
+                          >
+                            {voice.muted ? "🔇" : "🎙️"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={voice.toggleDeafen}
+                            title={voice.deafened ? "Ensurdecido — clique para voltar a ouvir" : "Ensurdecer (não ouvir ninguém)"}
+                            aria-label={voice.deafened ? "Voltar a ouvir" : "Ensurdecer"}
+                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.deafened ? "bg-rose-500/25 text-rose-300" : "hover:bg-white/10"}`}
+                          >
+                            {voice.deafened ? "🔕" : "🎧"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void voice.toggleVideo()}
+                            title={voice.videoOn ? "Câmera ligada — clique para desligar" : "Ligar a câmera (vídeo pelo SFU LiveKit)"}
+                            aria-label={voice.videoOn ? "Desligar câmera" : "Ligar câmera"}
+                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.videoOn ? "bg-[var(--accent)]/20 text-[#BFE97A]" : "hover:bg-white/10"}`}
+                          >
+                            📹
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void voice.toggleShare()}
+                            title={voice.sharing ? "Você está ao vivo — clique para encerrar a transmissão" : "Transmitir tela ao vivo (Ctrl+Shift+S)"}
+                            aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela ao vivo"}
+                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.sharing ? "bg-[#E5484D] text-white" : "hover:bg-white/10"}`}
+                          >
+                            🖥️
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setVoiceViewMode(voiceViewMode === "grid" ? "focused" : "grid")}
+                            title={voiceViewMode === "grid" ? "Mudar para visualização focada" : "Mudar para grade"}
+                            aria-label={voiceViewMode === "grid" ? "Visualização focada" : "Visualização em grade"}
+                            className="w-10 h-10 rounded-full flex items-center justify-center text-base hover:bg-white/10"
+                          >
+                            {voiceViewMode === "grid" ? "◎" : "▦"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void voice.leave()}
+                            title="Sair da voz"
+                            aria-label="Sair da voz"
+                            className="w-10 h-10 rounded-full flex items-center justify-center text-base hover:bg-white/10 text-[#FF9A9E]"
+                          >
+                            🚪
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => joinVoiceRoom(voiceViewRoomId)}
+                            disabled={voice.joining}
+                            title="Entrar na voz desta sala"
+                            className="px-4 py-2 rounded-full bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
+                          >
+                            {voice.joining ? "🎙️ Entrando…" : "🎙️ Entrar na voz"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void voice.toggleShare(voiceViewRoomId)}
+                            disabled={voice.joining}
+                            title="Transmitir a tela desta sala sem entrar na voz"
+                            aria-label="Transmitir tela sem entrar na voz"
+                            className="px-4 py-2 rounded-full bg-[var(--surface-2)] border border-[var(--border)] hover:bg-white/10 text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50"
+                          >
+                            🖥️ Transmitir tela
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </>
                 )}
@@ -11836,7 +13300,7 @@ export function App() {
                                   if (authorMember) openUserMenu(authorMember, e.clientX, e.clientY, group.id);
                                 }}
                               >
-                                <PawnBadge pawn={msg.pawn} nickCode={(authorMember as { nickCode?: string | null })?.nickCode ?? null} pawnFx={(authorMember as { pawnFx?: string | null })?.pawnFx ?? null} avatarUrl={authorMember?.avatarUrl ?? null} userId={authorMember?.userId ?? msg.authorId ?? null} />
+                                <PawnBadge pawn={msg.pawn} nickCode={authorMember?.nickCode ?? null} pawnFx={authorMember?.pawnFx ?? null} avatarUrl={authorMember?.avatarUrl ?? null} userId={authorMember?.userId ?? msg.authorId ?? null} />
                               </div>
                             )
                           ) : (
@@ -11854,10 +13318,14 @@ export function App() {
                                   // mensagens legadas ainda o guardam no
                                   // banco. O clique/hover card continuam.
                                   const authorName = baseMemberName(msg.senderName);
-                                  const nameEl = isOwn ? (
+                                  // Nome com o estilo DO AUTOR (1.0.19):
+                                  // o nickCode viaja carimbado na mensagem
+                                  // (por autor, migração 0035) — sem ele,
+                                  // StyledName cai no fallback da classe
+                                  // do power, igual ao comportamento antigo
+                                  // do ramo de terceiros.
+                                  const nameEl = (
                                     <StyledName name={authorName} nickCode={msg.nickCode} fallbackClass={magicNameClass(msg.magic, group.isSupreme, true)} className="text-[15px] font-bold" />
-                                  ) : (
-                                    <span className={`text-[15px] font-bold ${magicNameClass(msg.magic, group.isSupreme, true)}`}>{authorName}</span>
                                   );
                                   return author ? (
                                     <button
@@ -13008,6 +14476,38 @@ export function App() {
         </Modal>
       )}
 
+      {/* Compartilhar convite (fix 2026-12-11): os botões "Convidar"
+          abriam o formulário de ENTRAR com código, e não havia como
+          copiar/compartilhar o link — copyInvite/copyInviteLink eram
+          código morto. Esta tela mostra o código e o link do grupo com
+          os botões de copiar. O formulário de entrar continua no
+          modal "invite" (trilho 🔑, 🧭 e grupo bloqueado). */}
+      {modal === "inviteShare" && (
+        <Modal title={`👤➕ Convidar para ${group.name}`} onClose={() => setModal(null)}>
+          <div className="space-y-3">
+            <p className="text-xs text-[var(--dim)]">Envie o código ou o link para quem você quer chamar — quem entrar com ele vira membro do grupo.</p>
+            <div>
+              <label className="block text-xs text-[var(--dim)] mb-1">Código de convite</label>
+              <div className="flex gap-2">
+                <code className="mono text-sm font-bold flex-1 bg-black/30 rounded-lg px-3 py-2 break-all">{group.inviteCode}</code>
+                <button type="button" onClick={copyInvite} className={`${btnPrimary} shrink-0`}>Copiar código</button>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs text-[var(--dim)] mb-1">Link de convite</label>
+              <div className="flex gap-2">
+                <code className="mono text-xs flex-1 bg-black/30 rounded-lg px-3 py-2 break-all">{displayInviteLink(`${window.location.origin}/invite/${group.inviteCode}`)}</code>
+                <button type="button" onClick={copyInviteLink} className={`${btnPrimary} shrink-0`}>Copiar link</button>
+              </div>
+            </div>
+            <p className="text-[11px] text-[var(--dim)]">Para convites com expiração ou limite de usos, use Configurações do canal → Convites.</p>
+            <div className="flex justify-end">
+              <button type="button" onClick={() => setModal(null)} className={btnGhost}>Fechar</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {/* Baixar apps (1.0.16 — Pacote 5, trilho do Discord): o app de
           desktop (Windows) e a versão web — sem inventar loja de apps. */}
       {downloadAppsOpen && (
@@ -13103,15 +14603,17 @@ export function App() {
       {/* PiP flutuante (1.0.12, mockup Clean): ancorado no canto
           inferior direito da janela por padrão e arrastável pelo
           cabeçalho — nunca sobre o texto do chat. Fechar para de
-          assistir; ⤢ volta ao palco; ⛶ tela cheia. */}
-      {stageActive && allowed && stageMinimized && (
+          assistir; ⤢ volta ao palco; ⛶ tela cheia. Na view de voz em
+          grade, o PiP também aparece enquanto transmito (imagem de
+          referência do Allef) — não só quando minimizado. */}
+      {stageActive && allowed && (stageMinimized || (view === "voice" && voiceViewMode === "grid" && voice.sharing && !voicePipClosed)) && (
         <div
           ref={pipBoxRef}
-          className={`pip-box fixed z-50 w-[320px] max-w-[calc(100vw-32px)] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}
-          style={pipPos ? { left: pipPos.x, top: pipPos.y } : { right: 16, bottom: 16 }}
+          className={`pip-box fixed z-50 w-[360px] max-w-[calc(100vw-32px)] rounded-xl overflow-hidden border border-[var(--border)] bg-zinc-950 shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}
+          style={pipPos ? { left: pipPos.x, top: pipPos.y } : { right: membersOpen ? membersWidth + 16 : 16, bottom: view === "voice" && voiceViewMode === "grid" ? 76 : 16 }}
         >
           <div
-            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs cursor-grab active:cursor-grabbing touch-none select-none"
+            className="flex items-center gap-1 px-2.5 py-1.5 bg-[var(--surface-2)] text-xs cursor-grab active:cursor-grabbing touch-none select-none"
             title="Arrastar para mover o mini-player"
             onPointerDown={(e) => {
               const box = pipBoxRef.current;
@@ -13134,15 +14636,47 @@ export function App() {
             }}
           >
             <span className="px-1.5 py-0.5 rounded bg-[#E5484D] text-white border border-[#E5484D] font-bold shrink-0">AO VIVO</span>
-            <span className="font-semibold truncate flex-1">
-              {displayedRemoteScreen ? `${sharerName(displayedRemoteScreen.peerId)} está transmitindo` : voice.sharing ? "Você está transmitindo" : remoteSharer ? `${remoteSharer.displayName} está transmitindo` : "Transmissão de tela"}
+            {(() => {
+              const viewers = displayedRemoteScreen
+                ? (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.viewers ?? 0)
+                : voice.sharing
+                  ? voice.shareViewers
+                  : remoteSharer
+                    ? (voice.remoteStreamMeta[remoteSharer.peerId]?.viewers ?? 0)
+                    : 0;
+              return viewers > 0 ? (
+                <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[var(--dim)] shrink-0" title={`${viewers} espectador${viewers === 1 ? "" : "es"} assistindo (limite: 50)`}>
+                  👁 {viewers}
+                </span>
+              ) : null;
+            })()}
+            <span className="font-semibold truncate flex-1 min-w-0">
+              {/* Layout da tela de voz (1.0.20, imagem de referência):
+                  o PiP mostra "AO VIVO · Sua transmissão" quando sou eu
+                  quem transmite. */}
+              {displayedRemoteScreen ? `${sharerName(displayedRemoteScreen.peerId)} · ao vivo` : voice.sharing ? "Sua transmissão" : remoteSharer ? `${remoteSharer.displayName} · ao vivo` : "Transmissão de tela"}
             </span>
-            {voice.sharing && voice.isDesktop && (
-              <button type="button" onClick={() => void voice.switchShareSource()} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Trocar a tela ou janela transmitida sem sair da voz" aria-label="Trocar fonte da transmissão">
-                ⇄
-              </button>
+            {voice.sharing && (
+              <div>
+                <button ref={pipGearBtnRef} type="button" onClick={() => setPipMenuOpen((v) => !v)} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Qualidade da transmissão, alterar janela ou encerrar" aria-label="Opções da transmissão">
+                  ⚙️
+                </button>
+                {pipMenuOpen && (
+                  <ShareGearMenuPortal
+                    anchorRef={pipGearBtnRef}
+                    quality={voice.shareQualityChoice}
+                    onChangeQuality={(q) => void voice.changeShareQuality(q)}
+                    onSwitchSource={() => void voice.switchShareSource("apps")}
+                    onEnd={() => void voice.toggleShare()}
+                    onClose={() => setPipMenuOpen(false)}
+                  />
+                )}
+              </div>
             )}
-            <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current, "pip")} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
+            <button type="button" onClick={openScreenPopout} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Abrir a transmissão numa janela separada" aria-label="Abrir transmissão em janela separada">
+              ⧉
+            </button>
+            <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current, "pip")} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
               ⛶
             </button>
             {/* No PiP só cabe o mudo (o slider fica no palco): o
@@ -13153,45 +14687,77 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setScreenMuted((m) => !m)}
-                className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
                 title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
                 aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
               >
                 {screenMuted || screenVolume === 0 ? "🔇" : "🔊"}
               </button>
             )}
-            <button type="button" onClick={() => setStageMinimized(false)} className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Voltar ao palco" aria-label="Voltar ao palco">
+            <button type="button" onClick={() => { if (view === "voice" && voiceViewMode === "grid") { setVoiceViewMode("focused"); setStageMinimized(false); } else setStageMinimized(false); }} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Voltar ao palco" aria-label="Voltar ao palco">
               ⤢
             </button>
             <button
               type="button"
               onClick={() => {
-                // Transmitindo, o ✕ só volta ao palco (o "Encerrar
-                // Tela" é o que acaba a live). Assistindo, fecha a
-                // live só para mim — a transmissão continua.
+                // Na grade da view de voz, o ✕ fecha o PiP (a
+                // transmissão continua no tile da grade; reabre na
+                // próxima transmissão). Minimizado fora da grade,
+                // transmitindo, o ✕ volta ao palco (o "Encerrar Tela"
+                // é o que acaba a live). Assistindo, fecha a live só
+                // para mim — a transmissão continua para os outros.
+                if (view === "voice" && voiceViewMode === "grid") {
+                  setVoicePipClosed(true);
+                  setStageMinimized(false);
+                  return;
+                }
                 if (voice.sharing) {
                   setStageMinimized(false);
                   return;
                 }
                 closeScreenForMe();
               }}
-              className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10"
+              className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
               title={voice.sharing ? "Voltar ao palco" : "Fechar só para mim — a transmissão continua para os outros"}
               aria-label={voice.sharing ? "Voltar ao palco" : "Fechar transmissão só para mim"}
             >
               ✕
             </button>
           </div>
+          {/* Go Live — quadro segurado no PiP (mesmo aviso do palco). */}
+          {voice.sharing && voice.shareHeld && (
+            <div className="px-2.5 py-1.5 bg-amber-500/15 border-b border-amber-500/30 text-[11px] text-amber-200 flex items-center justify-center gap-2 flex-wrap">
+              <span>⏸ Último quadro segurado — janela minimizada</span>
+              <button type="button" onClick={() => void voice.switchShareSource("apps")} className="px-1.5 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold">
+                Trocar janela
+              </button>
+              <button type="button" onClick={() => void voice.switchShareSource("screens")} className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 border border-white/20 font-bold">
+                Tela inteira
+              </button>
+            </div>
+          )}
+          {displayedRemoteScreen &&
+            (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.held ||
+              voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.heldLocal) && (
+              <div className="px-2.5 py-1.5 bg-amber-500/15 border-b border-amber-500/30 text-[11px] text-amber-200 text-center">
+                ⏸ Transmissão pausada — aguardando a janela voltar.
+              </div>
+            )}
           {voice.sharing || displayedRemoteScreen ? (
-            <video
-              ref={pipVideoRef}
-              autoPlay
-              playsInline
-              muted={voice.sharing && !displayedRemoteScreen}
-              onDoubleClick={() => toggleFullscreen(pipBoxRef.current, "pip")}
-              className="pip-video w-full aspect-video bg-black object-contain"
-              aria-label="Transmissão de tela minimizada"
-            />
+            <div className="relative">
+              <video
+                ref={pipVideoRef}
+                autoPlay
+                playsInline
+                muted={voice.sharing && !displayedRemoteScreen}
+                onDoubleClick={() => toggleFullscreen(pipBoxRef.current, "pip")}
+                className="pip-video w-full aspect-video bg-black object-contain"
+                aria-label="Transmissão de tela minimizada"
+              />
+              {pipPreviewPaused && voice.sharing && !displayedRemoteScreen && (
+                <div className="absolute inset-x-0 bottom-0 bg-black/70 text-center text-[11px] py-1 text-amber-200">⏸ Prévia pausada — o jogo está em foco</div>
+              )}
+            </div>
           ) : (
             <div className="aspect-video bg-black flex flex-col items-center justify-center p-3 text-center">
               <p className="text-xs font-semibold">{voice.spectating ? "Conectando à transmissão…" : "Aguardando transmissão…"}</p>
@@ -13213,8 +14779,8 @@ export function App() {
           ownedMagics={state?.ownedMagics ?? []}
           catalog={catalogPowers}
           statusText={profileMember.isSelf ? (profile?.statusText ?? null) : null}
-          nickCode={profileMember.isSelf ? (profile?.nickCode ?? null) : null}
-          pawnFx={profile?.pawnFx ?? null}
+          nickCode={profileMember.nickCode ?? null}
+          pawnFx={profileMember.pawnFx ?? null}
           avatarUrl={profile?.avatarUrl ?? null}
           friendState={friendStateFor(profileMember.userId)}
           addFriendPending={sendFriendRequestByIdMut.isPending}
@@ -13264,8 +14830,8 @@ export function App() {
           group={group}
           isSelf={hoverMember.member.isSelf}
           statusText={hoverMember.member.isSelf ? (profile?.statusText ?? null) : null}
-          nickCode={hoverMember.member.isSelf ? (profile?.nickCode ?? null) : null}
-          pawnFx={profile?.pawnFx ?? null}
+          nickCode={hoverMember.member.nickCode ?? null}
+          pawnFx={hoverMember.member.pawnFx ?? null}
           avatarUrl={profile?.avatarUrl ?? null}
           onOpenShop={() => {
             clearHoverCard();
@@ -13640,10 +15206,10 @@ export function App() {
                 setServerHubGroup(g);
                 close();
               }}
-              onCopyInvite={() => {
+              onCopyInvite={async () => {
                 const url = `${window.location.origin}/invite/${g.inviteCode}`;
-                void navigator.clipboard?.writeText(url).catch(() => undefined);
-                notify("Link de convite copiado");
+                const ok = await copyToClipboard(url);
+                notify(ok ? "Link de convite copiado" : "Não consegui copiar — selecione o link e copie manualmente.");
                 close();
               }}
               onSetMute={(until) => {
@@ -14341,10 +15907,10 @@ export function App() {
                     <span className="mono text-xs font-bold break-all">{g.inviteCode}</span>
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={async () => {
                         const url = `${window.location.origin}/invite/${g.inviteCode}`;
-                        void navigator.clipboard?.writeText(url).catch(() => undefined);
-                        notify("Link de convite copiado");
+                        const ok = await copyToClipboard(url);
+                        notify(ok ? "Link de convite copiado" : "Não consegui copiar — selecione o link e copie manualmente.");
                       }}
                       className={btnGhost + " text-xs"}
                     >
@@ -15864,7 +17430,14 @@ function NickStudio({
   const patch = (p: Partial<NickBuilderState>) => setB((cur) => ({ ...cur, ...p }));
 
   const code = buildNickCode(b);
+  // 1.0.19: Nameglow e Namecolor são gratuitos para todos (como os
+  // banners na 1.0.14) — valem como possuídos aqui, para o botão
+  // Salvar não bloquear a cor do nome de quem não tem os powers.
+  // Os demais requisitos (Namegrad, Namewave, Nameflag, Ruby, cores
+  // de letra, hats, Status e peões) continuam exigindo o power.
   const ownedSet = new Set(ownedMagics);
+  ownedSet.add("nameglow");
+  ownedSet.add("namecolor");
   const collUnlocked = (id: string) => collections.find((c) => c.id === id)?.unlocked ?? false;
   const powerName = (id: string) => powers.find((p) => p.id === id)?.name ?? id;
 
@@ -18968,10 +20541,10 @@ function GroupInvitesSection({ groupId, token, notify }: { groupId: string; toke
               <span className="flex gap-1.5 ml-auto">
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     const url = `${window.location.origin}/invite/${inv.code}`;
-                    void navigator.clipboard?.writeText(url).catch(() => undefined);
-                    notify("Link de convite copiado");
+                    const ok = await copyToClipboard(url);
+                    notify(ok ? "Link de convite copiado" : "Não consegui copiar — selecione o link e copie manualmente.");
                   }}
                   className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
                 >
@@ -19297,11 +20870,11 @@ function MemberProfileCard({
         <div className="p-5 pt-0 space-y-4">
         <div className="flex items-end justify-between gap-3 -mt-8 relative">
           <div className="relative shrink-0">
-            {isSelf ? (
-              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} userId={member.userId} big />
-            ) : (
-              <PawnBadge pawn={member.pawn} nickCode={(member as { nickCode?: string | null }).nickCode ?? null} pawnFx={(member as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={member.avatarUrl} userId={member.userId} big />
-            )}
+            {/* nickCode/pawnFx chegam como props com os valores DO MEMBRO
+                exibido (o call site passa member.nickCode/member.pawnFx
+                desde a 0035); só o avatar ainda difere — o próprio usa a
+                prop (profile.avatarUrl), os outros usam member.avatarUrl. */}
+            <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={isSelf ? avatarUrl : member.avatarUrl} userId={member.userId} big />
             {/* Bolinha de status: verde quando há atividade (jogando);
                 o servidor ainda não manda online/offline por membro. */}
             <span
@@ -19332,7 +20905,7 @@ function MemberProfileCard({
             <MemberName
               user={{
                 name: displayName,
-                nickCode: isSelf ? nickCode : ((member as { nickCode?: string | null }).nickCode ?? null),
+                nickCode: nickCode ?? null,
                 magic: member.magic,
                 highestRoleColor: member.highestRoleColor,
                 tagColor: highestNonVipRoleColor(member, group.roles, group.tags),
@@ -19618,11 +21191,11 @@ function MemberHoverCard({
       <div className="p-4 pt-0 space-y-3">
         <div className="flex items-end justify-between gap-2 -mt-6 relative">
           <div className="relative shrink-0">
-            {isSelf ? (
-              <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={avatarUrl} userId={member.userId} big />
-            ) : (
-              <PawnBadge pawn={member.pawn} nickCode={(member as { nickCode?: string | null }).nickCode ?? null} pawnFx={(member as { pawnFx?: string | null }).pawnFx ?? null} avatarUrl={member.avatarUrl} userId={member.userId} big />
-            )}
+            {/* nickCode/pawnFx chegam como props com os valores DO MEMBRO
+                exibido (o call site passa member.nickCode/member.pawnFx
+                desde a 0035); só o avatar ainda difere — o próprio usa a
+                prop (profile.avatarUrl), os outros usam member.avatarUrl. */}
+            <PawnBadge pawn={member.pawn} nickCode={nickCode} pawnFx={pawnFx} avatarUrl={isSelf ? avatarUrl : member.avatarUrl} userId={member.userId} big />
             <span
               className={`absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full border-[3px] border-[var(--surface-2)] ${member.presence || isSelf ? "bg-[var(--accent)]" : "bg-zinc-500"}`}
               title={member.presence ? `Jogando ${member.presence.name}` : isSelf ? "Online" : "Offline"}
@@ -19646,7 +21219,7 @@ function MemberHoverCard({
             <MemberName
               user={{
                 name: displayName,
-                nickCode: isSelf ? nickCode : ((member as { nickCode?: string | null }).nickCode ?? null),
+                nickCode: nickCode ?? null,
                 magic: member.magic,
                 highestRoleColor: member.highestRoleColor,
                 tagColor: highestNonVipRoleColor(member, group.roles, group.tags),
@@ -20230,6 +21803,176 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
 }
 
 // ---------------------------------------------------------------------------
+// Pop-out da transmissão (Go Live, 1.0.20): janela separada com a tela de
+// quem transmite (?popout=screen&room=...&peer=...&title=...). Join
+// watch-only no LiveKit com o token da sessão guardada (sem publicar
+// nada, sem entrar na voz) — o pop-out conta como espectador. Vídeo +
+// volume/mudo/tela cheia/fechar + "Ficar no topo" no desktop (IPC
+// finfo:set-always-on-top). Fechar usa IPC finfo:close-window — NUNCA
+// window.close() no renderer (contorna o handler de bandeja). No web, o
+// pop-out é só uma aba normal (sem fixar no topo). Sem LiveKit ou sem
+// token, mostra a mensagem de erro em vez de tela preta.
+// ---------------------------------------------------------------------------
+function ScreenPopout() {
+  const params = new URLSearchParams(window.location.search);
+  const roomId = params.get("room") ?? "";
+  const peerId = params.get("peer") ?? "";
+  const title = params.get("title") ?? "Transmissão";
+  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(true);
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(80);
+  const [onTop, setOnTop] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const token = (() => {
+      try {
+        return localStorage.getItem(SESSION_KEY) ?? "";
+      } catch {
+        return "";
+      }
+    })();
+    if (!token) {
+      setError("Sem sessão — abra o pop-out a partir do app logado.");
+      setConnecting(false);
+      return;
+    }
+    if (!roomId || !peerId) {
+      setError("Pop-out sem sala ou transmissor.");
+      setConnecting(false);
+      return;
+    }
+    const session = new ScreenShareSession({
+      onRemoteScreen: (pid, s) => {
+        if (pid === peerId) {
+          setStream(s);
+          setConnecting(false);
+        }
+      },
+      onRemoteScreenGone: (pid) => {
+        if (pid === peerId) setStream(null);
+      },
+      onQuality: () => undefined,
+    });
+    // Identidade própria no SFU (não colide com a conexão principal do
+    // app): só assiste, nunca publica.
+    const popoutPeerId = `popout-${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
+    let cancelled = false;
+    void session
+      .join(roomId, token, popoutPeerId, false)
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setError(e instanceof Error ? e.message : "Não consegui entrar na transmissão.");
+        setConnecting(false);
+      });
+    return () => {
+      cancelled = true;
+      void session.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomId, peerId]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.srcObject = stream;
+    if (stream) void el.play().catch(() => undefined);
+  }, [stream]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (el) el.volume = muted ? 0 : volume / 100;
+  }, [muted, volume]);
+
+  const toggleTop = async () => {
+    const next = !onTop;
+    const ok = await setAlwaysOnTop(next);
+    if (ok) setOnTop(next);
+  };
+
+  return (
+    <div data-theme="dark" className="h-screen w-screen bg-zinc-950 text-white flex flex-col overflow-hidden">
+      <div className="px-3 py-2 border-b border-white/10 bg-zinc-900 flex items-center gap-2 text-xs shrink-0">
+        <span className="px-2 py-0.5 rounded bg-[#E5484D] text-white font-bold shrink-0">AO VIVO</span>
+        <span className="font-semibold truncate flex-1">{title} está transmitindo</span>
+        <span className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setMuted((m) => !m)}
+            className="px-2 py-1 rounded bg-white/5 hover:bg-white/10"
+            title={muted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+            aria-label={muted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+          >
+            {muted || volume === 0 ? "🔇" : "🔊"}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={volume}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setVolume(v);
+              if (v > 0) setMuted(false);
+            }}
+            aria-label="Volume da transmissão"
+            className="w-20 accent-[#76B900]"
+          />
+          {isDesktopApp() && (
+            <button
+              type="button"
+              onClick={() => void toggleTop()}
+              className={`px-2 py-1 rounded ${onTop ? "bg-[var(--accent)]/20 text-[#BFE97A] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
+              title={onTop ? "Remover do topo" : "Ficar no topo — a janela fica acima das outras"}
+              aria-label={onTop ? "Remover do topo" : "Ficar no topo"}
+            >
+              📌 {onTop ? "No topo" : "Ficar no topo"}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const el = videoRef.current;
+              if (el?.requestFullscreen) void el.requestFullscreen().catch(() => undefined);
+            }}
+            className="px-2 py-1 rounded bg-white/5 hover:bg-white/10"
+            title="Tela cheia"
+            aria-label="Tela cheia"
+          >
+            ⛶
+          </button>
+          <button
+            type="button"
+            onClick={() => void closeWindow()}
+            className="px-2 py-1 rounded bg-white/5 hover:bg-white/10"
+            title="Fechar o pop-out"
+            aria-label="Fechar o pop-out"
+          >
+            ✕
+          </button>
+        </span>
+      </div>
+      <div className="flex-1 min-h-0 bg-black flex items-center justify-center">
+        {error ? (
+          <div className="text-center px-6">
+            <p className="text-sm font-semibold">Não consegui abrir a transmissão.</p>
+            <p className="text-xs text-zinc-400 mt-1">{error}</p>
+            <p className="text-[11px] text-zinc-500 mt-2">Feche esta janela e use “Assistir transmissão” no app.</p>
+          </div>
+        ) : stream ? (
+          <video ref={videoRef} autoPlay playsInline muted={muted} className="w-full h-full object-contain" aria-label={`Transmissão de ${title}`} />
+        ) : (
+          <p className="text-sm text-zinc-400">{connecting ? "Conectando à transmissão…" : "Aguardando a transmissão…"}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Seletor próprio de fonte de captura (só no app de desktop, estilo
 // Discord): grade com miniaturas das telas e janelas, opção de áudio do
 // sistema quando a fonte é uma tela inteira. A escolha é gravada no main
@@ -20242,28 +21985,38 @@ function CaptureSourceModal({
   onCancel,
 }: {
   picker: CapturePickerState;
-  onConfirm: (id: string, audio: boolean) => void;
+  onConfirm: (id: string, audio: boolean, quality: StreamQuality, hidePreview: boolean) => void;
   onCancel: () => void;
 }) {
   const screens = picker.sources.filter((s) => isScreenSourceId(s.id));
   const windows = picker.sources.filter((s) => !isScreenSourceId(s.id));
-  // "Somente o jogo": escolha de primeira classe entre tela inteira e só
-  // a janela do game — quem assiste vê só o jogo, nada do resto da tela.
-  // Detecção automática do jogo pelo processo não é possível aqui: o
-  // desktopCapturer só entrega id/nome/miniatura — a lista mostra as
-  // janelas pelo título e quem transmite escolhe a do jogo.
-  const [shareMode, setShareMode] = useState<"screen" | "game">("screen");
+  // Go Live (1.0.20): abas Aplicativos/Telas, igual ao Discord —
+  // Aplicativos primeiro. "Somente o jogo" é a aba Aplicativos: a
+  // detecção automática do jogo pelo processo não é possível aqui (o
+  // desktopCapturer só entrega id/nome/miniatura) — a lista mostra as
+  // janelas pelo título e quem transmite escolhe a do jogo. Detecção de
+  // jogo + overlay ficam para depois da primeira leva.
+  const [shareTab, setShareTab] = useState<"apps" | "screens">(picker.initialTab ?? "apps");
   const [selectedId, setSelectedId] = useState(
-    () => screens[0]?.id ?? picker.sources[0]?.id ?? "",
+    () =>
+      (picker.initialTab === "screens" ? screens[0]?.id : windows[0]?.id) ??
+      picker.sources[0]?.id ??
+      "",
   );
   const [includeAudio, setIncludeAudio] = useState(true);
+  // Qualidade Go Live: 480p/720p/1080p/1440p/Fonte e 15/30/60 fps —
+  // TUDO liberado para todos por enquanto (decisão do Allef, 2026-12-11
+  // 10:38): sem trava por Turbo, sem selo TURBO no seletor.
+  const [resolution, setResolution] = useState<StreamResolution>("720p");
+  const [fps, setFps] = useState<StreamFps>(30);
+  const [hidePreview, setHidePreview] = useState(false);
   const selectedIsScreen = isScreenSourceId(selectedId);
 
-  // Trocar o modo já deixa uma fonte válida selecionada (primeira tela ou
-  // primeira janela) para o confirmar não ficar sem nada.
-  const pickMode = (mode: "screen" | "game") => {
-    setShareMode(mode);
-    if (mode === "game") {
+  // Trocar a aba já deixa uma fonte válida selecionada (primeira janela
+  // ou primeira tela) para o confirmar não ficar sem nada.
+  const pickTab = (tab: "apps" | "screens") => {
+    setShareTab(tab);
+    if (tab === "apps") {
       if (!windows.some((w) => w.id === selectedId)) setSelectedId(windows[0]?.id ?? "");
     } else if (!screens.some((s) => s.id === selectedId)) {
       setSelectedId(screens[0]?.id ?? "");
@@ -20280,7 +22033,7 @@ function CaptureSourceModal({
 
   const confirm = () => {
     if (!selectedId) return;
-    onConfirm(selectedId, selectedIsScreen && includeAudio);
+    onConfirm(selectedId, selectedIsScreen && includeAudio, { resolution, fps }, hidePreview);
   };
 
   const renderSource = (s: CaptureSource) => (
@@ -20314,40 +22067,41 @@ function CaptureSourceModal({
       <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
         <div className="px-5 pt-4 pb-3 border-b border-[var(--border)]">
           <h3 className="font-bold text-base">
-            {picker.mode === "switch" ? "⇄ Trocar o que você está transmitindo" : "🖥️ Escolha o que transmitir"}
+            {picker.mode === "switch" ? "⇄ Alterar janela" : "🖥️ Escolha o que transmitir"}
           </h3>
           <p className="text-xs text-[var(--dim)] mt-0.5">
             {picker.mode === "switch"
               ? "A transmissão atual continua até você confirmar a nova fonte — dá para trocar para só o jogo também."
-              : "Tela inteira ou só a janela do jogo — só o app de desktop vê esta lista."}
+              : "Aplicativo ou tela inteira — só o app de desktop vê esta lista."}
           </p>
         </div>
         <div className="flex-1 min-w-0 overflow-y-auto custom-scroll p-5 space-y-5">
-          {/* O que transmitir: tela inteira ou só a janela do jogo. */}
-          <div className="grid grid-cols-2 gap-2" role="group" aria-label="O que transmitir">
+          {/* Abas Aplicativos / Telas (Go Live, igual ao Discord):
+              Aplicativos primeiro — é onde fica o jogo. */}
+          <div className="flex gap-1 p-1 rounded-xl bg-black/30 border border-[var(--border)]" role="tablist" aria-label="O que transmitir">
             <button
               type="button"
-              onClick={() => pickMode("screen")}
-              aria-pressed={shareMode === "screen"}
-              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "screen" ? "border-[var(--accent)] bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+              role="tab"
+              aria-selected={shareTab === "apps"}
+              onClick={() => pickTab("apps")}
+              className={`flex-1 px-3 py-2 rounded-lg text-sm font-bold transition ${shareTab === "apps" ? "bg-[var(--accent)]/20 text-[#BFE97A] ring-1 ring-[var(--accent)]/40" : "text-[var(--dim)] hover:text-white"}`}
             >
-              <span className="block text-sm font-bold">🖥️ Tela inteira</span>
-              <span className="block text-[11px] text-[var(--dim)] mt-0.5">Tudo o que está no seu monitor</span>
+              📱 Aplicativos
             </button>
             <button
               type="button"
-              onClick={() => pickMode("game")}
-              aria-pressed={shareMode === "game"}
-              className={`px-3 py-2.5 rounded-xl border text-left transition ${shareMode === "game" ? "border-[var(--accent)] bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+              role="tab"
+              aria-selected={shareTab === "screens"}
+              onClick={() => pickTab("screens")}
+              className={`flex-1 px-3 py-2 rounded-lg text-sm font-bold transition ${shareTab === "screens" ? "bg-[var(--accent)]/20 text-[#BFE97A] ring-1 ring-[var(--accent)]/40" : "text-[var(--dim)] hover:text-white"}`}
             >
-              <span className="block text-sm font-bold">🎮 Somente o jogo</span>
-              <span className="block text-[11px] text-[var(--dim)] mt-0.5">Só a janela do game — o resto fica escondido</span>
+              🖥️ Telas
             </button>
           </div>
-          {shareMode === "screen" ? (
+          {shareTab === "screens" ? (
             screens.length > 0 ? (
               <section>
-                <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Telas</h4>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Telas — tudo o que está no monitor</h4>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{screens.map(renderSource)}</div>
               </section>
             ) : (
@@ -20355,29 +22109,72 @@ function CaptureSourceModal({
             )
           ) : windows.length > 0 ? (
             <section>
-              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Janelas — escolha a do jogo</h4>
-              <p className="text-xs text-[var(--dim)] mb-2">Só a janela escolhida aparece para quem assiste. Procure o jogo pelo título e pela miniatura.</p>
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Aplicativos — escolha a janela (inclusive a do jogo)</h4>
+              <p className="text-xs text-[var(--dim)] mb-2">Só a janela escolhida aparece para quem assiste. Procure o jogo pelo título e pela miniatura — a transmissão fica na janela, mesmo que você troque de janela depois. Se você minimizar a janela, quem assiste vê o último quadro congelado — prefira Tela inteira para mostrar várias janelas.</p>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{windows.map(renderSource)}</div>
             </section>
           ) : (
-            <p className="text-sm text-[var(--dim)]">Nenhuma janela aberta para transmitir — abra o jogo e tente de novo.</p>
+            <p className="text-sm text-[var(--dim)]">Nenhuma janela aberta para transmitir — abra o jogo ou o aplicativo e tente de novo.</p>
           )}
           {picker.sources.length === 0 && (
             <p className="text-sm text-[var(--dim)]">Nenhuma tela ou janela encontrada para transmitir.</p>
           )}
+          {/* Qualidade da transmissão (Go Live): resolução e fps — tudo
+              liberado para todos por enquanto (sem trava por Turbo). */}
+          <section className="space-y-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Qualidade da transmissão</h4>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Resolução">
+              {STREAM_RESOLUTIONS.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => setResolution(r.id)}
+                  aria-pressed={resolution === r.id}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold transition ${resolution === r.id ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#BFE97A]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Quadros por segundo">
+              {STREAM_FPS_OPTIONS.map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setFps(f)}
+                  aria-pressed={fps === f}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold transition ${fps === f ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#BFE97A]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+                >
+                  {f} fps
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-[var(--dim)]">Dá para trocar a qualidade no meio da transmissão, pela engrenagem ⚙️ do mini-player. Qualidade maior pesa mais na conexão.</p>
+          </section>
         </div>
         <div className="px-5 py-3.5 border-t border-[var(--border)] flex items-center justify-between gap-3 flex-wrap">
-          <label className={`flex items-center gap-2 text-xs select-none ${selectedIsScreen ? "cursor-pointer" : "opacity-40 cursor-not-allowed"}`}>
-            <input
-              type="checkbox"
-              checked={includeAudio}
-              disabled={!selectedIsScreen}
-              onChange={(e) => setIncludeAudio(e.target.checked)}
-              className="accent-[#76B900]"
-            />
-            🔊 Incluir o áudio do sistema
-            {!selectedIsScreen && <span className="text-[var(--dim)]">(só para tela inteira)</span>}
-          </label>
+          <div className="flex flex-col gap-2">
+            <label className={`flex items-center gap-2 text-xs select-none ${selectedIsScreen ? "cursor-pointer" : "opacity-40 cursor-not-allowed"}`}>
+              <input
+                type="checkbox"
+                checked={includeAudio}
+                disabled={!selectedIsScreen}
+                onChange={(e) => setIncludeAudio(e.target.checked)}
+                className="accent-[#76B900]"
+              />
+              🔊 Incluir o áudio do sistema
+              {!selectedIsScreen && <span className="text-[var(--dim)]">(só para tela inteira)</span>}
+            </label>
+            <label className="flex items-center gap-2 text-xs select-none cursor-pointer" title="Quem assiste não vê a prévia automática no palco — entra pelo botão Assistir transmissão">
+              <input
+                type="checkbox"
+                checked={hidePreview}
+                onChange={(e) => setHidePreview(e.target.checked)}
+                className="accent-[#76B900]"
+              />
+              🙈 Ocultar visualização da transmissão
+            </label>
+          </div>
           <div className="flex gap-2">
             <button type="button" onClick={onCancel} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-medium">
               Cancelar
@@ -20388,7 +22185,7 @@ function CaptureSourceModal({
               disabled={!selectedId}
               className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 disabled:opacity-40 text-[var(--accent-ink)] text-xs font-bold"
             >
-              {picker.mode === "switch" ? "Trocar fonte" : "Transmitir"}
+              {picker.mode === "switch" ? "Alterar janela" : "Transmitir"}
             </button>
           </div>
         </div>
@@ -22169,10 +23966,10 @@ function VanityCodeSection({ group, token, notify }: { group: Group; token: stri
           <span className="mono text-xs font-bold break-all">FNF-{vanity}</span>
           <button
             type="button"
-            onClick={() => {
+            onClick={async () => {
               const url = `${window.location.origin}/invite/FNF-${vanity}`;
-              void navigator.clipboard?.writeText(url).catch(() => undefined);
-              notify("Link personalizado copiado");
+              const ok = await copyToClipboard(url);
+              notify(ok ? "Link personalizado copiado" : "Não consegui copiar — selecione o link e copie manualmente.");
             }}
             className={btnGhost + " text-xs"}
           >
@@ -22180,9 +23977,9 @@ function VanityCodeSection({ group, token, notify }: { group: Group; token: stri
           </button>
           <button
             type="button"
-            onClick={() => {
-              void navigator.clipboard?.writeText(`finfo://invite/FNF-${vanity}`).catch(() => undefined);
-              notify("Deep link copiado");
+            onClick={async () => {
+              const ok = await copyToClipboard(`finfo://invite/FNF-${vanity}`);
+              notify(ok ? "Deep link copiado" : "Não consegui copiar — selecione o link e copie manualmente.");
             }}
             className={btnGhost + " text-xs"}
           >
@@ -24195,6 +25992,138 @@ function SystemSettings({
     ? voice.selectedMicId
     : (voice.micDevices[0]?.deviceId ?? "");
   const outValue = voice.outputDevices.some((d) => d.deviceId === voice.selectedOutputId) ? voice.selectedOutputId : "";
+  // Go Live — teste de microfone (Voz e Vídeo): grava ~5 s com o
+  // microfone escolhido, mostra o nível em tempo real e reproduz para
+  // ouvir como os outros ouvem você.
+  const [micTestState, setMicTestState] = useState<"idle" | "recording" | "recorded">("idle");
+  const [micLevel, setMicLevel] = useState(0);
+  const [micTestUrl, setMicTestUrl] = useState<string | null>(null);
+  const [micTestError, setMicTestError] = useState<string | null>(null);
+  const micTestStreamRef = useRef<MediaStream | null>(null);
+  const micTestRecorderRef = useRef<MediaRecorder | null>(null);
+  const micTestChunksRef = useRef<Blob[]>([]);
+  const micTestRafRef = useRef<number | null>(null);
+  const micTestTimerRef = useRef<number | null>(null);
+  const micTestAudioCtxRef = useRef<AudioContext | null>(null);
+  const micTestUrlRef = useRef<string | null>(null);
+  const startMicTest = useCallback(async () => {
+    setMicTestError(null);
+    if (micTestUrlRef.current) {
+      URL.revokeObjectURL(micTestUrlRef.current);
+      micTestUrlRef.current = null;
+      setMicTestUrl(null);
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: voice.selectedMicId ? { exact: voice.selectedMicId } : undefined,
+          echoCancellation: true,
+          noiseSuppression: voice.noiseReduction,
+        },
+      });
+    } catch {
+      setMicTestError("Não consegui abrir o microfone para o teste. Confira a permissão do navegador e o microfone escolhido acima.");
+      return;
+    }
+    micTestStreamRef.current = stream;
+    micTestChunksRef.current = [];
+    // Medidor de nível em tempo real (AnalyserNode, RMS).
+    try {
+      const ctx = new AudioContext();
+      micTestAudioCtxRef.current = ctx;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+      const data = new Uint8Array(analyser.fftSize);
+      const tick = () => {
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          const v = ((data[i] ?? 128) - 128) / 128;
+          sum += v * v;
+        }
+        setMicLevel(Math.min(100, Math.round(Math.sqrt(sum / data.length) * 100 * 2.2)));
+        micTestRafRef.current = requestAnimationFrame(tick);
+      };
+      tick();
+    } catch {
+      // Sem medidor, a gravação continua.
+    }
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream);
+    } catch {
+      stream.getTracks().forEach((t) => t.stop());
+      setMicTestError("Este navegador não suporta gravação de áudio para o teste.");
+      return;
+    }
+    micTestRecorderRef.current = recorder;
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) micTestChunksRef.current.push(ev.data);
+    };
+    recorder.onstop = () => {
+      if (micTestRafRef.current) {
+        cancelAnimationFrame(micTestRafRef.current);
+        micTestRafRef.current = null;
+      }
+      stream.getTracks().forEach((t) => t.stop());
+      micTestStreamRef.current = null;
+      void micTestAudioCtxRef.current?.close().catch(() => undefined);
+      micTestAudioCtxRef.current = null;
+      setMicLevel(0);
+      const blob = new Blob(micTestChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+      if (blob.size > 0) {
+        const url = URL.createObjectURL(blob);
+        micTestUrlRef.current = url;
+        setMicTestUrl(url);
+        setMicTestState("recorded");
+      } else {
+        setMicTestState("idle");
+      }
+    };
+    recorder.start(250);
+    setMicTestState("recording");
+    micTestTimerRef.current = window.setTimeout(() => {
+      if (micTestRecorderRef.current && micTestRecorderRef.current.state !== "inactive") {
+        micTestRecorderRef.current.stop();
+      }
+    }, 5000);
+  }, [voice.selectedMicId, voice.noiseReduction]);
+  const stopMicTest = useCallback(() => {
+    if (micTestTimerRef.current) {
+      window.clearTimeout(micTestTimerRef.current);
+      micTestTimerRef.current = null;
+    }
+    const rec = micTestRecorderRef.current;
+    if (rec && rec.state !== "inactive") rec.stop();
+  }, []);
+  const playMicTest = useCallback(() => {
+    if (!micTestUrlRef.current) return;
+    const audio = new Audio(micTestUrlRef.current);
+    voice.applyOutputSink(audio);
+    void audio.play().catch(() => setMicTestError("Não consegui reproduzir a gravação."));
+  }, [voice]);
+  // Limpeza do teste ao fechar as Configurações.
+  useEffect(
+    () => () => {
+      if (micTestTimerRef.current) window.clearTimeout(micTestTimerRef.current);
+      if (micTestRafRef.current) cancelAnimationFrame(micTestRafRef.current);
+      const rec = micTestRecorderRef.current;
+      if (rec && rec.state !== "inactive") {
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+      micTestStreamRef.current?.getTracks().forEach((t) => t.stop());
+      if (micTestUrlRef.current) URL.revokeObjectURL(micTestUrlRef.current);
+      void micTestAudioCtxRef.current?.close().catch(() => undefined);
+    },
+    [],
+  );
   // Clean (correção 1.0.9): só o tema escuro existe — Grafite (azul) e
   // Nebula (roxo) contrariavam a proposta ("verde como único destaque").
   const themes: { id: "dark" | "graphite" | "nebula"; label: string; desc: string }[] = [
@@ -24457,13 +26386,87 @@ function SystemSettings({
                     {voice.noiseReduction ? "Ligada" : "Desligada"}
                   </span>
                 </button>
+                {/* Go Live — teste de microfone (guia do Discord): grava
+                    ~5 s e reproduz para ouvir como os outros ouvem você. */}
+                <div className="px-3 py-2.5 rounded-xl border border-[var(--border)] bg-black/30">
+                  <div className="flex items-center justify-between gap-3">
+                    <span>
+                      <span className="block text-sm font-semibold">🎙️ Teste de microfone</span>
+                      <span className="block text-[11px] text-[var(--dim)] mt-0.5">Grave ~5 s e ouça como os outros ouvem você. O medidor mostra o nível em tempo real.</span>
+                    </span>
+                    {micTestState === "recording" ? (
+                      <button type="button" onClick={stopMicTest} className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/30 text-rose-200 text-xs font-bold shrink-0">
+                        ⏹ Parar
+                      </button>
+                    ) : (
+                      <button type="button" onClick={() => void startMicTest()} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-bold shrink-0">
+                        ▶ Testar microfone
+                      </button>
+                    )}
+                  </div>
+                  {micTestState === "recording" && (
+                    <div className="mt-2">
+                      <div className="h-2 rounded bg-white/10 overflow-hidden">
+                        <div className="h-full bg-[var(--accent)] transition-[width] duration-100" style={{ width: `${micLevel}%` }} />
+                      </div>
+                      <p className="text-[11px] text-[var(--dim)] mt-1">Gravando… para sozinho em 5 s. Fale normalmente — se o medidor quase não mexer, o microfone pode estar baixo ou errado.</p>
+                    </div>
+                  )}
+                  {micTestState === "recorded" && micTestUrl && (
+                    <div className="mt-2 flex items-center gap-2 flex-wrap">
+                      <button type="button" onClick={playMicTest} className="px-3 py-1.5 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 border border-[var(--accent)]/40 text-[#BFE97A] text-xs font-bold">
+                        ▶ Ouvir gravação
+                      </button>
+                      <span className="text-[11px] text-[var(--dim)]">Se a sua voz saiu baixa ou cortada, troque o microfone acima.</span>
+                    </div>
+                  )}
+                  {micTestError && <p className="text-[11px] text-rose-300 mt-2">{micTestError}</p>}
+                </div>
               </section>
 
               <section className="space-y-3">
                 <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Entrada de voz</h5>
                 <p className="text-xs text-[var(--dim)] px-3 py-2.5 rounded-xl bg-black/30 border border-[var(--border)] leading-relaxed">
-                  O FinFo usa detecção de voz automática (atividade de voz). Apertar para falar (PTT) chega na 1.1.0. Não há teste de microfone nem ajuste de sensibilidade de entrada — o cancelamento de eco já vem ligado na captura.
+                  O FinFo usa detecção de voz automática (atividade de voz). O teste de microfone fica na seção Microfone acima. Apertar para falar (PTT) e sensibilidade de entrada chegam na 1.1.0. O cancelamento de eco já vem ligado na captura.
                 </p>
+              </section>
+
+              {/* Go Live — Videochamada (guia do Discord): prévia da
+                  transmissão e aceleração de hardware. */}
+              <section className="space-y-3">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Videochamada</h5>
+                <button
+                  type="button"
+                  onClick={() => voice.setStreamPreviewsEnabled(!voice.streamPreviewsEnabled)}
+                  aria-pressed={voice.streamPreviewsEnabled}
+                  className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
+                    voice.streamPreviewsEnabled ? "bg-[var(--accent)]/10 border-[var(--accent)]/30" : "bg-black/30 border-[var(--border)]"
+                  }`}
+                >
+                  <span>
+                    <span className="block text-sm font-semibold">👁️ Pré-visualizações de transmissão</span>
+                    <span className="block text-[11px] text-[var(--dim)] mt-0.5">Quando alguém começa a transmitir, a tela abre sozinha no palco. Desligada, você entra pelo botão “Assistir transmissão”.</span>
+                  </span>
+                  <span className={`text-xs font-bold shrink-0 ${voice.streamPreviewsEnabled ? "text-[#BFE97A]" : "text-[var(--dim)]"}`}>
+                    {voice.streamPreviewsEnabled ? "Ligadas" : "Desligadas"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => voice.setHardwareAcceleration(!voice.hardwareAcceleration)}
+                  aria-pressed={voice.hardwareAcceleration}
+                  className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
+                    voice.hardwareAcceleration ? "bg-[var(--accent)]/10 border-[var(--accent)]/30" : "bg-black/30 border-[var(--border)]"
+                  }`}
+                >
+                  <span>
+                    <span className="block text-sm font-semibold">⚡ Aceleração de hardware</span>
+                    <span className="block text-[11px] text-[var(--dim)] mt-0.5">Usa a placa de vídeo para codificar a transmissão. Se a transmissão estiver atrasada ou travando, desligue — pode resolver. (Nesta versão o interruptor é só o ajuste salvo; a aplicação no pipeline de captura vem na próxima leva.)</span>
+                  </span>
+                  <span className={`text-xs font-bold shrink-0 ${voice.hardwareAcceleration ? "text-[#BFE97A]" : "text-[var(--dim)]"}`}>
+                    {voice.hardwareAcceleration ? "Ligada" : "Desligada"}
+                  </span>
+                </button>
               </section>
 
               <section className="space-y-3">

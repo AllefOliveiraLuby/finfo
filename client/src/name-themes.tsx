@@ -25,9 +25,8 @@
 //
 // PRECEDÊNCIA DO NOME (a mesma do chat, do mais forte ao mais fraco):
 //   1. Código de nick (nickCode) com efeito — glow/cor/gradiente/onda/
-//      bandeira/gema. Hoje o servidor só manda o nickCode do próprio
-//      usuário (profile.nickCode); os outros membros ainda não trazem
-//      nickCode no loadState, então para eles vale o passo 2.
+//      bandeira/gema. Desde a migração 0035 o servidor manda o nickCode
+//      de cada membro no loadState (users.nick_code, por usuário).
 //   2. Power equipado (magic) — classe magic-neon/magic-gold/etc.
 //   3. Cor do cargo mais alto (highestRoleColor do servidor, ou a cor da
 //      primeira tag do membro) — aplicada como cor do texto.
@@ -153,7 +152,7 @@ function magicNameClassOf(user: MemberNameUser): string {
 
 export type MemberNameUser = {
   name: string;
-  /** Código de nick "(glow#...)" — hoje só o próprio usuário tem. */
+  /** Código de nick "(glow#...)" — por membro desde a migração 0035. */
   nickCode?: string | null;
   /** Power equipado (member.magic). */
   magic?: string | null;

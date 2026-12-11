@@ -18,6 +18,15 @@ export type CaptureSource = {
 export type FinfoDesktopApi = {
   isDesktop: () => boolean;
   getVersion: () => Promise<string>;
+  /**
+   * Escreve texto no clipboard do sistema pelo main (fix 2026-12-11).
+   * O renderer não pode confiar em navigator.clipboard.writeText() no
+   * app instalado (permissão clipboard-sanitized-write negada no
+   * renderer / falta de foco) — o main escreve com o clipboard do
+   * Electron e devolve se copiou de verdade. false para texto
+   * inválido/vazio ou se a escrita falhar.
+   */
+  writeClipboard: (text: string) => Promise<boolean>;
   getPlatform: () => string;
   onDeepLink: (cb: (payload: { code: string; url: string }) => void) => () => void;
   /** Lista telas e janelas capturáveis (miniaturas incluídas). */
@@ -31,6 +40,38 @@ export type FinfoDesktopApi = {
   setCaptureSource: (id: string, opts?: { audio?: boolean }) => Promise<boolean>;
   /** Confirma o caminho de áudio nativo do desktop. */
   getAudioInfo: () => Promise<{ native: boolean; platform: string }>;
+  /**
+   * Pop-out da transmissão (Go Live): fixa ESTA janela no topo
+   * ("Ficar no topo" / "Remover do topo", igual ao Discord). O main
+   * aplica na janela que enviou o IPC — o pop-out fixa a si mesmo.
+   * false no web ou se falhar.
+   */
+  setAlwaysOnTop: (enabled: boolean) => Promise<boolean>;
+  /**
+   * Fecha ESTA janela pelo main. Nunca window.close() no renderer — no
+   * Electron 44 ele destrói a janela sem passar pelo handler de
+   * fechar-para-bandeja do main (a presença some em < 10 s). Na janela
+   * principal o handler esconde para a bandeja; no pop-out a janela é
+   * destruída de verdade. false no web ou se falhar.
+   */
+  closeWindow: () => Promise<boolean>;
+  /**
+   * Inicia o keepalive de voz/share no processo main (Go Live, segundo
+   * plano, Fase 0): o main repete os POSTs de presença (voiceHeartbeat
+   * 4 s, shareHeartbeat 10 s) mesmo com o renderer escondido/throttled.
+   * O token vive só na memória do main, nunca em disco. Chamar de novo
+   * substitui o registro anterior. false no web ou se falhar.
+   */
+  keepaliveStart: (payload: KeepalivePayload) => Promise<boolean>;
+  /** Atualiza mudo/compartilhando/câmera do registro de keepalive. */
+  keepaliveUpdate: (patch: { muted?: boolean; sharing?: boolean; video?: boolean }) => Promise<boolean>;
+  /** Para o keepalive do main (saiu da voz e da sessão de share). */
+  keepaliveStop: () => Promise<boolean>;
+  /**
+   * Registra cb para quando o main perder o keepalive (3 falhas
+   * seguidas ou sessão morta no servidor); retorna unsubscribe.
+   */
+  onKeepaliveLost: (cb: (payload: KeepaliveLostPayload) => void) => () => void;
   /**
    * Abre o login Google no navegador do sistema (o Google bloqueia o
    * login dentro da janela do Electron). O token volta por deep link
@@ -118,6 +159,24 @@ export type UpdateActionResult = {
   status?: string;
 };
 
+/** Registro do keepalive no main (Go Live, segundo plano, Fase 0). */
+export type KeepalivePayload = {
+  token: string;
+  roomId?: string;
+  peerId?: string;
+  muted?: boolean;
+  sharing?: boolean;
+  video?: boolean;
+  shareSessionId?: string;
+};
+
+/** Aviso do main quando o keepalive se perde. */
+export type KeepaliveLostPayload = {
+  channel?: string;
+  present?: boolean;
+  active?: boolean;
+};
+
 declare global {
   interface Window {
     finfo?: FinfoDesktopApi;
@@ -169,6 +228,73 @@ export async function setCaptureSource(id: string, opts?: { audio?: boolean }): 
   }
 }
 
+/**
+ * Pop-out da transmissão (Go Live): fixa ESTA janela no topo ("Ficar
+ * no topo" / "Remover do topo"). Só existe no app de desktop — no web
+ * devolve false e o botão de fixar nem aparece.
+ */
+export async function setAlwaysOnTop(enabled: boolean): Promise<boolean> {
+  try {
+    return (await window.finfo?.setAlwaysOnTop?.(enabled)) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fecha ESTA janela pelo main (ver FinfoDesktopApi.closeWindow). No web
+ * devolve false — a janela do navegador não pode ser fechada por script.
+ */
+export async function closeWindow(): Promise<boolean> {
+  try {
+    return (await window.finfo?.closeWindow?.()) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Inicia/substitui o keepalive de voz/share no processo main. No web
+ * devolve false (o renderer mantém os heartbeats sozinho).
+ */
+export async function keepaliveStart(payload: KeepalivePayload): Promise<boolean> {
+  try {
+    return (await window.finfo?.keepaliveStart?.(payload)) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Atualiza mudo/compartilhando/câmera do registro de keepalive. */
+export async function keepaliveUpdate(patch: { muted?: boolean; sharing?: boolean; video?: boolean }): Promise<boolean> {
+  try {
+    return (await window.finfo?.keepaliveUpdate?.(patch)) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Para o keepalive do main. */
+export async function keepaliveStop(): Promise<boolean> {
+  try {
+    return (await window.finfo?.keepaliveStop?.()) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Assina o aviso de keepalive perdido; retorna unsubscribe. No web,
+ * devolve um unsubscribe vazio.
+ */
+export function onKeepaliveLost(cb: (payload: KeepaliveLostPayload) => void): () => void {
+  try {
+    return window.finfo?.onKeepaliveLost?.(cb) ?? (() => {});
+  } catch {
+    return () => {};
+  }
+}
+
 /** Versão do app instalado (package.json); null no web ou se falhar. */
 export async function getAppVersion(): Promise<string | null> {
   try {
@@ -176,6 +302,21 @@ export async function getAppVersion(): Promise<string | null> {
     return typeof v === "string" && v ? v : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Escreve texto no clipboard do sistema (fix 2026-12-11); devolve se
+ * copiou de verdade. No desktop, usa o clipboard do Electron via IPC
+ * (não depende da permissão do renderer nem de foco); no web, usa a
+ * API padrão do navegador. false no web, sem ponte, ou se falhar.
+ */
+export async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    const ok = await window.finfo?.writeClipboard?.(text);
+    return ok === true;
+  } catch {
+    return false;
   }
 }
 
