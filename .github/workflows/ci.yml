@@ -119,7 +119,7 @@ jobs:
 
       - name: Bateria de API (test-api.sh)
         timeout-minutes: 20
-        run: ./test-api.sh "$CI_BASE_URL" "$CI_DB"
+        run: bash ./test-api.sh "$CI_BASE_URL" "$CI_DB"
 
       - name: Derrubar o servidor de teste
         if: always()
