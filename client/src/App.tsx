@@ -7544,8 +7544,18 @@ export function App() {
   // O teatro morre junto com o palco/PiP (minimizou, fechou a live):
   // sem isso, o estado ficaria preso e o próximo ⛶ só desligaria o
   // teatro invisível em vez de abrir a tela cheia.
+  // BUG 1.0.20 (2026-12-11): o palco expandido também morre aqui.
+  // stageExpanded só existia dentro do palco (botão ⤢/⤡ no cabeçalho
+  // do stage) — se a live terminasse (ou minimizasse) com o palco
+  // expandido, o botão sumia junto com o palco e o estado ficava
+  // preso em true para sempre, escondendo a lista de membros até
+  // recarregar o app ("ao transmitir tela os usuarios do lado
+  // direito somem e n voltam para tela").
   useEffect(() => {
-    if (stageMinimized || !stageActive) setTheaterMode(null);
+    if (stageMinimized || !stageActive) {
+      setTheaterMode(null);
+      setStageExpanded(false);
+    }
   }, [stageMinimized, stageActive]);
 
   // Esc sai da tela cheia de verdade e do modo teatro. O navegador nem
@@ -14054,8 +14064,15 @@ export function App() {
           )}
 
           {/* Divisor arrastável (1.0.16 — Pacote 5): lista de membros
-              redimensionável, como no Discord. */}
-          {!stageExpanded && navMode === "group" && membersOpen && (
+              redimensionável, como no Discord.
+              BUG 1.0.20 (2026-12-11): o divisor E a lista de membros
+              dependiam de !stageExpanded — o palco expandido escondia
+              os membros e, como o botão ⤢/⤡ sumia junto com o palco
+              ao fim da live, o estado travava e os membros nunca
+              voltavam. A lista agora depende só de navMode/membersOpen
+              (como no Discord, visível durante a transmissão); o ⤢ só
+              aumenta a altura do vídeo do palco. */}
+          {navMode === "group" && membersOpen && (
             <div
               role="separator"
               aria-orientation="vertical"
@@ -14070,7 +14087,7 @@ export function App() {
               Atividade no topo, grupos de cargo com contagens ao vivo,
               Disponível e Offline no fim; offline com nome apagado e
               avatar dessaturado, como na 1.0.15) --- */}
-          {!stageExpanded && navMode === "group" && membersOpen && (
+          {navMode === "group" && membersOpen && (
             <aside className="bg-[var(--surface-2)] border-l border-[var(--border)] p-3 flex flex-col min-h-0 shrink-0" style={{ width: membersWidth }} aria-label="Membros do grupo">
               <div className="flex items-center justify-between shrink-0 px-1">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros ({group.members.length})</h3>
