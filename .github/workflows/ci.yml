@@ -34,8 +34,8 @@
 #   bun run build
 #   rm -f /tmp/finfo-ci.db
 #   PORT=3123 DB_PATH=/tmp/finfo-ci.db \
-#     LIVEKIT_URL=wss://127.0.0.1:7880 LIVEKIT_API_KEY=ci-dummy-key \
-#     LIVEKIT_API_SECRET=ci-dummy-secret FINFO_ADMIN_USER_ID=admin \
+#     LIVEKIT_URL=wss://srv2249740.hstgr.cloud:7880 LIVEKIT_API_KEY=teste-chave-1014 \
+#     LIVEKIT_API_SECRET=teste-segredo-1014
 #     bun ./server/src/server.ts > /tmp/finfo-ci-server.log 2>&1 &
 #   # aguardar o /health responder, depois:
 #   ./test-api.sh http://127.0.0.1:3123 /tmp/finfo-ci.db
@@ -83,9 +83,9 @@ jobs:
           DB_PATH: ${{ env.CI_DB }}
           # LiveKit dummy: só para a bateria testar o caminho de token
           # JWT (§15); nenhum pacote sai para um SFU de verdade.
-          LIVEKIT_URL: wss://127.0.0.1:7880
-          LIVEKIT_API_KEY: ci-dummy-key
-          LIVEKIT_API_SECRET: ci-dummy-secret
+          LIVEKIT_URL: wss://srv2249740.hstgr.cloud:7880
+          LIVEKIT_API_KEY: teste-chave-1014
+          LIVEKIT_API_SECRET: teste-segredo-1014
           # Só no ambiente do servidor (nunca dentro do test-api.sh).
           FINFO_ADMIN_USER_ID: admin
         run: |
