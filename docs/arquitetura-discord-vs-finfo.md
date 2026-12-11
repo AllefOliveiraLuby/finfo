@@ -119,6 +119,8 @@ Estratégia geral: **strangler fig** — o monolito continua servindo tudo; cada
 **Risco:** baixo. **Custo novo:** ~US$0–10/mês (staging pode ser a VPS que já existe).
 **Critério de saída:** restore de backup testado + staging no ar + CI verde.
 
+> **Status da Fase 0 — CONCLUÍDA 2026-12-11 (código pronto; instalação pendente).** Backup automático com endpoint `GET /admin/backup` (token dedicado `FINFO_ADMIN_BACKUP_TOKEN`) + scripts `scripts/backup-fetch.sh` / `scripts/restore-test.sh`; restore realmente testado com bateria completa 1585/0 contra o banco restaurado (Bun 1.4.4 não tem `db.backup()` — snapshot via `Database.serialize()` + `integrity_check`). Contrato congelado em `docs/finfo-actions.md` (223 actions, 709 campos, checagem 11/11). CI em `.github/workflows/ci.yml` (typecheck + build + bateria, simulação local 1585/0). Observabilidade com `GET /metrics` (público, só contadores) + log JSON por action. Detalhes em `docs/fase0-backup-observabilidade.md` e `docs/staging.md`. **Pendentes de instalação:** cron de backup na VPS (precisa do Allef no terminal web da Hostinger) + `FINFO_ADMIN_BACKUP_TOKEN` na RTCloud; criar o staging `finfo-staging` no painel (passo 0: confirmar se o plano Carbon permite 2ª app e o custo); primeira execução real do CI no GitHub. Custo novo confirmado: US$ 0/mês (backup na VPS existente; CI grátis em repo público); staging ~US$ 0–10/mês pendente de confirmação no painel.
+
 ### Fase 1 — Banco: SQLite → Postgres gerenciado (3–5 semanas, 1 dev) — TRAVA TODO O RESTO
 
 **Objetivo:** sair do arquivo único. Sem isso, não existe microsserviço (dois serviços não podem escrever no mesmo SQLite com segurança) nem escala.
