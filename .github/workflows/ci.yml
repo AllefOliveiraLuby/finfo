@@ -1,0 +1,119 @@
+# CI mínimo do FinFo (Fase 0, item 4 do plano em
+# docs/arquitetura-discord-vs-finfo.md §4).
+#
+# O que faz, a cada push e pull_request na main:
+#   1. instala as dependências (bun install)
+#   2. typecheck do servidor + cliente (bun run typecheck)
+#   3. build do cliente React (bun run build)
+#   4. sobe o servidor fresco, com banco SQLite limpo, numa porta de teste
+#   5. aguarda o /health e roda a bateria de API (./test-api.sh, 1585 testes)
+#   6. derruba o servidor no fim (sempre, mesmo se a bateria falhar)
+#
+# O que NÃO faz: não publica nada, não toca em produção, não precisa de
+# secrets próprios — usa só o GITHUB_TOKEN automático (que nem é usado
+# aqui; o workflow só lê o repo e roda testes). Não há `if:` com
+# `secrets.*` em lugar nenhum: o GitHub rejeita o arquivo inteiro quando
+# um `if:` menciona `secrets` (incidente da v1.0.5, 2026-12-07).
+#
+# Variáveis de ambiente do teste (só no processo do servidor, nunca no
+# test-api.sh — exportar FINFO_ADMIN_USER_ID dentro dele causa falhas
+# falsas, porque a bateria espera o grant dos 100 primeiros sem admin):
+#   - LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET: valores DUMMY.
+#     A bateria só assina tokens JWT localmente (§15); nenhum pacote sai
+#     para um SFU de verdade. Sem eles, o teste cairia no ramo "sem
+#     config = 503" e o caminho do token LiveKit não seria testado.
+#   - FINFO_ADMIN_USER_ID=admin: casa com o username "admin" (não existe
+#     conta com esse nome no banco limpo, então ninguém vira admin de
+#     fato); serve só para o servidor ligar o caminho de admin.
+#   - PORT / DB_PATH: porta de teste (3123) e banco limpo em runner.temp
+#     (apagado junto com o runner; nunca commite .db nem .env).
+#
+# Como rodar os mesmos passos localmente (a partir da raiz do repo):
+#   bun install
+#   bun run typecheck
+#   bun run build
+#   rm -f /tmp/finfo-ci.db
+#   PORT=3123 DB_PATH=/tmp/finfo-ci.db \
+#     LIVEKIT_URL=wss://127.0.0.1:7880 LIVEKIT_API_KEY=ci-dummy-key \
+#     LIVEKIT_API_SECRET=ci-dummy-secret FINFO_ADMIN_USER_ID=admin \
+#     bun ./server/src/server.ts > /tmp/finfo-ci-server.log 2>&1 &
+#   # aguardar o /health responder, depois:
+#   ./test-api.sh http://127.0.0.1:3123 /tmp/finfo-ci.db
+#   kill %1   # derrubar o servidor
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CI_PORT: "3123"
+  CI_BASE_URL: http://127.0.0.1:3123
+  CI_DB: ${{ runner.temp }}/finfo-ci.db
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Instalar dependências
+        run: bun install
+
+      - name: Typecheck (servidor + cliente)
+        run: bun run typecheck
+
+      - name: Build do cliente
+        run: bun run build
+
+      - name: Subir o servidor de teste (banco limpo)
+        env:
+          PORT: ${{ env.CI_PORT }}
+          DB_PATH: ${{ env.CI_DB }}
+          # LiveKit dummy: só para a bateria testar o caminho de token
+          # JWT (§15); nenhum pacote sai para um SFU de verdade.
+          LIVEKIT_URL: wss://127.0.0.1:7880
+          LIVEKIT_API_KEY: ci-dummy-key
+          LIVEKIT_API_SECRET: ci-dummy-secret
+          # Só no ambiente do servidor (nunca dentro do test-api.sh).
+          FINFO_ADMIN_USER_ID: admin
+        run: |
+          set -e
+          rm -f "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"
+          nohup bun ./server/src/server.ts > "$RUNNER_TEMP/finfo-ci-server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/finfo-ci-server.pid"
+          # Aguarda o /health (até 60 s); sem ele, a bateria não começa.
+          for i in $(seq 1 60); do
+            if curl -fsS "$CI_BASE_URL/health" > /dev/null 2>&1; then
+              echo "servidor no ar: $CI_BASE_URL/health"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::servidor não respondeu ao /health em 60 s"
+          cat "$RUNNER_TEMP/finfo-ci-server.log"
+          exit 1
+
+      - name: Bateria de API (test-api.sh)
+        timeout-minutes: 20
+        run: ./test-api.sh "$CI_BASE_URL" "$CI_DB"
+
+      - name: Derrubar o servidor de teste
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/finfo-ci-server.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/finfo-ci-server.pid")" 2>/dev/null || true
+          fi
+          echo "--- log do servidor (últimas 50 linhas) ---"
+          tail -n 50 "$RUNNER_TEMP/finfo-ci-server.log" 2>/dev/null || true
