@@ -1505,6 +1505,90 @@ export type PeerConnState = {
   viaRelay: boolean | null;
 };
 
+// Ping da voz (medidor estilo Discord no painel "Voz conectada"): RTT
+// do PIOR peer conectado — é o delay que o usuário sente. null =
+// nenhum peer conectado (sozinho na sala ou ainda conectando): a UI
+// mostra o estado neutro, nunca um número inventado.
+export type VoicePing = {
+  ms: number;
+  // O pior peer veio via relay (TURN) ou direto; null = desconhecido.
+  viaRelay: boolean | null;
+  // Buffer de jitter médio do áudio recebido desse peer (ms), quando
+  // as stats trazem — parte do delay ouvido, além do ping.
+  jitterMs: number | null;
+  // Quantos peers conectados entraram na medição.
+  peers: number;
+};
+
+// Baixa latência na voz (ajuste conservador): parâmetros do Opus na
+// seção de áudio da VOZ da descrição local — pacotes de 10 ms (menos
+// espera acumulando quadro), sem DTX (sem corte no início da fala),
+// mono e teto de bitrate de voz. NUNCA toca a seção do áudio da tela
+// (stereo/bitrate dele são do compartilhamento). Se não der para
+// identificar a seção da voz com certeza, devolve o SDP intacto.
+function tuneVoiceOpusSdp(sdp: string, voiceMid: string | null): string {
+  if (!sdp) return sdp;
+  const lines = sdp.split(/\r\n|\n/);
+  const sectionStarts: number[] = [];
+  lines.forEach((l, i) => {
+    if (l.startsWith("m=")) sectionStarts.push(i);
+  });
+  const audioSections = sectionStarts.filter((i) => lines[i]?.startsWith("m=audio"));
+  let target: number | null = null;
+  for (const start of audioSections) {
+    const end = sectionStarts.find((s) => s > start) ?? lines.length;
+    const midLine = lines.slice(start, end).find((l) => l.startsWith("a=mid:"));
+    if (voiceMid !== null && midLine === `a=mid:${voiceMid}`) {
+      target = start;
+      break;
+    }
+  }
+  if (target === null) {
+    // Sem mid identificado (plateia sem microfone): só mexe se houver
+    // UMA seção de áudio — com duas, uma é a da tela e não dá para
+    // saber qual é qual.
+    if (audioSections.length !== 1) return sdp;
+    target = audioSections[0] ?? null;
+  }
+  if (target === null) return sdp;
+  const end = sectionStarts.find((s) => s > target) ?? lines.length;
+  const section = lines.slice(target, end);
+  let opusPt: string | null = null;
+  for (const l of section) {
+    const m = l.match(/^a=rtpmap:(\d+) opus\/48000/i);
+    if (m) {
+      opusPt = m[1] ?? null;
+      break;
+    }
+  }
+  if (!opusPt) return sdp;
+  const tuned = section.filter((l) => !l.startsWith("a=ptime:") && !l.startsWith("a=maxptime:"));
+  const fmtpIdx = tuned.findIndex((l) => l.startsWith(`a=fmtp:${opusPt} `) || l === `a=fmtp:${opusPt}`);
+  const params = new Map<string, string>();
+  if (fmtpIdx >= 0) {
+    const raw = tuned[fmtpIdx]?.slice(`a=fmtp:${opusPt}`.length).trim() ?? "";
+    for (const part of raw.split(";")) {
+      const [k, v] = part.split("=").map((s) => s.trim());
+      if (k) params.set(k, v ?? "");
+    }
+  }
+  params.set("minptime", "10");
+  params.set("usedtx", "0");
+  params.set("stereo", "0");
+  params.set("sprop-stereo", "0");
+  params.set("maxaveragebitrate", "40000");
+  if (!params.has("useinbandfec")) params.set("useinbandfec", "1");
+  const fmtpLine = `a=fmtp:${opusPt} ${[...params.entries()].map(([k, v]) => (v === "" ? k : `${k}=${v}`)).join(";")}`;
+  if (fmtpIdx >= 0) {
+    tuned[fmtpIdx] = fmtpLine;
+  } else {
+    const rtpmapIdx = tuned.findIndex((l) => l.startsWith(`a=rtpmap:${opusPt} `));
+    tuned.splice(rtpmapIdx >= 0 ? rtpmapIdx + 1 : tuned.length, 0, fmtpLine);
+  }
+  tuned.splice(1, 0, "a=ptime:10", "a=maxptime:10");
+  return [...lines.slice(0, target), ...tuned, ...lines.slice(end)].join("\r\n");
+}
+
 type VoiceApi = {
   peerId: string;
   voiceRoomId: string | null;
@@ -1519,6 +1603,9 @@ type VoiceApi = {
   // Estado da conexão P2P por peerId (1.0.14): "connected"/"failed"/…,
   // estado ICE e se o áudio vem via relay (TURN) ou direto.
   peerConnStates: Record<string, PeerConnState>;
+  // Ping da voz para o medidor do painel "Voz conectada": RTT do pior
+  // peer conectado, medido a cada 2 s via getStats. null sem peers.
+  voicePing: VoicePing | null;
   localScreenStream: MediaStream | null;
   remoteScreen: { peerId: string; stream: MediaStream } | null;
   // Telas remotas ATIVAS (1.0.7): antes só cabia UMA (remoteScreen) — com
@@ -2118,6 +2205,75 @@ function useVoice(
       return { ...prev, [remoteId]: next };
     });
   }, []);
+  // Ping da voz (medidor estilo Discord): a cada 2 s lê as stats de
+  // cada peer de voz conectado e guarda o RTT do PIOR — é o delay que
+  // o usuário sente. Só cliente (getStats local), sem polling novo no
+  // servidor e sem mudar o contrato de actions. Sozinho na sala (sem
+  // peer conectado), volta para null e o medidor mostra o neutro.
+  const [voicePing, setVoicePing] = useState<VoicePing | null>(null);
+  useEffect(() => {
+    if (!voiceRoomId) {
+      setVoicePing(null);
+      return;
+    }
+    let cancelled = false;
+    const measure = async () => {
+      let worst: VoicePing | null = null;
+      let peers = 0;
+      for (const entry of pcsRef.current.values()) {
+        // Espectador de tela não é voz: fora da medição.
+        if (entry.spectator || entry.pc.connectionState !== "connected") continue;
+        try {
+          const stats = await entry.pc.getStats();
+          let rttMs: number | null = null;
+          let viaRelay: boolean | null = null;
+          let jitterMs: number | null = null;
+          stats.forEach((r) => {
+            const rep = r as unknown as Record<string, unknown>;
+            if (rep.type === "candidate-pair" && rep.state === "succeeded" && rep.nominated === true) {
+              if (typeof rep.currentRoundTripTime === "number") rttMs = rep.currentRoundTripTime * 1000;
+              const local = typeof rep.localCandidateId === "string"
+                ? (stats.get(rep.localCandidateId) as unknown as { candidateType?: string } | undefined)
+                : undefined;
+              if (local?.candidateType) viaRelay = local.candidateType === "relay";
+            }
+            if (rep.type === "inbound-rtp" && rep.kind === "audio") {
+              const delay = rep.jitterBufferDelay;
+              const emitted = rep.jitterBufferEmittedCount;
+              if (typeof delay === "number" && typeof emitted === "number" && emitted > 0) {
+                jitterMs = (delay / emitted) * 1000;
+              }
+            }
+          });
+          if (rttMs === null) continue;
+          peers += 1;
+          const ms = Math.max(1, Math.round(rttMs));
+          if (!worst || ms > worst.ms) {
+            worst = { ms, viaRelay, jitterMs: jitterMs !== null ? Math.round(jitterMs) : null, peers: 0 };
+          }
+        } catch {
+          /* stats indisponíveis neste peer */
+        }
+      }
+      if (cancelled) return;
+      const next = worst ? { ...worst, peers } : null;
+      setVoicePing((prev) => {
+        if (prev === null && next === null) return prev;
+        if (
+          prev && next &&
+          prev.ms === next.ms && prev.viaRelay === next.viaRelay &&
+          prev.jitterMs === next.jitterMs && prev.peers === next.peers
+        ) return prev;
+        return next;
+      });
+    };
+    void measure();
+    const iv = window.setInterval(() => void measure(), 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(iv);
+    };
+  }, [voiceRoomId]);
   // Última tentativa de reconexão imediata por peer (1.0.14): sem o
   // guarda, um peer que falha em loop recriaria a conexão sem parar.
   const failRetryAtRef = useRef<Map<string, number>>(new Map());
@@ -2923,6 +3079,33 @@ function useVoice(
 
   // Descobre se o par conectado usa o relay TURN (1.0.14): lê o par de
   // candidatos nomeado nas stats da conexão. null = ainda sem par.
+  // Aplica a descrição local (oferta ou resposta) com os parâmetros de
+  // baixa latência do Opus na seção da voz (tuneVoiceOpusSdp).
+  // Substitui o setLocalDescription() implícito nos caminhos de voz:
+  // cria a descrição, ajusta o SDP e aplica. Uma colisão de oferta
+  // nesse meio cai no catch de quem chamou e o watchdog re-oferece,
+  // como já acontecia com a forma implícita.
+  const applyLocalDescription = useCallback(async (entry: PeerConn, opts?: { iceRestart?: boolean }) => {
+    const pc = entry.pc;
+    const desc = pc.signalingState === "have-remote-offer"
+      ? await pc.createAnswer()
+      : await pc.createOffer(opts?.iceRestart ? { iceRestart: true } : undefined);
+    // Mid da seção da voz = transceiver que envia o microfone. Sem
+    // microfone (plateia de palco), null — e o ajuste só entra se
+    // houver uma única seção de áudio (ver tuneVoiceOpusSdp).
+    const micTrack = localStreamRef.current?.getAudioTracks()[0] ?? null;
+    let voiceMid: string | null = null;
+    if (micTrack) {
+      for (const t of pc.getTransceivers()) {
+        if (t.sender.track?.id === micTrack.id) {
+          voiceMid = t.mid;
+          break;
+        }
+      }
+    }
+    await pc.setLocalDescription({ type: desc.type, sdp: tuneVoiceOpusSdp(desc.sdp ?? "", voiceMid) });
+  }, []);
+
   const refreshViaRelay = useCallback(async (remoteId: string) => {
     const entry = pcsRef.current.get(remoteId);
     if (!entry || entry.pc.connectionState !== "connected") return;
@@ -3055,14 +3238,25 @@ function useVoice(
       };
       pc.ontrack = (ev) => {
         const track = ev.track;
-        // Low latency on the receiving side: don't buffer for smoothness.
-        try {
-          const receiver = ev.receiver as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number };
-          receiver.playoutDelayHint = 0;
-          receiver.jitterBufferTarget = 0;
-        } catch {
-          /* hint unsupported */
-        }
+        // Baixa latência no lado que recebe. Voz: buffer de jitter alvo
+        // de ~20 ms — pequeno o bastante para não pesar no delay, sem
+        // forçar 0 (buffer zero picota em conexão instável). Tela
+        // (vídeo e áudio do sistema): como antes, sem buffer extra.
+        // Feature-detect com fallback silencioso onde a API não existe.
+        const tuneReceiver = (voice: boolean) => {
+          try {
+            const receiver = ev.receiver as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number };
+            if (voice) {
+              if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 20;
+              receiver.playoutDelayHint = 0.02;
+            } else {
+              receiver.playoutDelayHint = 0;
+              receiver.jitterBufferTarget = 0;
+            }
+          } catch {
+            /* hint unsupported */
+          }
+        };
         // Áudio do microfone e áudio da tela chegam na mesma conexão:
         // quem transmite agrupa o áudio da tela no mesmo stream do
         // vídeo (addTrack com o stream da tela); o microfone vem no
@@ -3083,11 +3277,16 @@ function useVoice(
             (ev.streams[0]?.getVideoTracks().length ?? 0) > 0 ||
             (entry.screenStreamId !== null && originStreamId === entry.screenStreamId);
           if (isScreenAudio) {
+            tuneReceiver(false);
             entry.screenStream.addTrack(track);
             track.onended = () => {
               try { entry.screenStream.removeTrack(track); } catch { /* ignore */ }
             };
           } else {
+            // Áudio de voz (o da tela que chega antes do vídeo também
+            // cai aqui e ganha 20 ms — inofensivo, e ajuda a sincronia
+            // quando ele é reclassificado para a tela).
+            tuneReceiver(true);
             entry.remoteStream.addTrack(track);
             entry.remoteAudioOrigins.set(track.id, originStreamId);
             audioEl.srcObject = entry.remoteStream;
@@ -3101,6 +3300,7 @@ function useVoice(
             if (entry.peerName) applyPeerVolume(entry, entry.peerName);
           }
         } else if (track.kind === "video") {
+          tuneReceiver(false);
           const videoStreamId = ev.streams[0]?.id ?? "";
           entry.screenStreamId = videoStreamId;
           // Reclassifica o áudio da tela que chegou antes do vídeo:
@@ -3133,7 +3333,7 @@ function useVoice(
         if (pc.signalingState !== "stable") return;
         try {
           entry.makingOffer = true;
-          await pc.setLocalDescription();
+          await applyLocalDescription(entry);
           if (pc.localDescription) {
             entry.lastOfferAt = Date.now();
             await api.signalSend({
@@ -3153,7 +3353,7 @@ function useVoice(
       };
       return entry;
     },
-    [addRemoteScreen, applyOutputSink, applyPeerVolume, attachAnalyser, closePeer, peerId, playRemote, refreshPeerConnState, refreshViaRelay, removeRemoteScreen],
+    [addRemoteScreen, applyLocalDescription, applyOutputSink, applyPeerVolume, attachAnalyser, closePeer, peerId, playRemote, refreshPeerConnState, refreshViaRelay, removeRemoteScreen],
   );
 
   // 1.0.7.1 — anexa microfone/tela a uma conexão EXISTENTE, só para peers
@@ -3323,7 +3523,7 @@ function useVoice(
             for (const c of entry.pendingIce.splice(0)) {
               try { await pc.addIceCandidate(c); } catch { /* stale */ }
             }
-            await pc.setLocalDescription();
+            await applyLocalDescription(entry);
             if (pc.localDescription) {
               await api.signalSend({ roomId, fromPeer: peerId, toPeer: fromPeer, kind: "answer", payload: JSON.stringify(pc.localDescription), token: tokenRef.current ?? "" });
             }
@@ -3352,7 +3552,7 @@ function useVoice(
         /* stale signal; presence polling keeps the call consistent */
       }
     },
-    [attachMedia, createPeer, peerId],
+    [applyLocalDescription, attachMedia, createPeer, peerId],
   );
 
   // Fila por peer (1.0.7): enfileira os sinais de cada peer em ordem de
@@ -3426,11 +3626,10 @@ function useVoice(
         // nova coleta de candidatos (inclui o relay TURN) em vez de
         // reutilizar os candidatos que falharam.
         if (entry.hadFailure) {
-          const offer = await pc.createOffer({ iceRestart: true });
-          await pc.setLocalDescription(offer);
+          await applyLocalDescription(entry, { iceRestart: true });
           entry.hadFailure = false;
         } else {
-          await pc.setLocalDescription();
+          await applyLocalDescription(entry);
         }
         if (pc.localDescription) {
           await api.signalSend({
@@ -3448,7 +3647,7 @@ function useVoice(
         entry.makingOffer = false;
       }
     },
-    [peerId],
+    [applyLocalDescription, peerId],
   );
 
   // Reenvia a oferta local que nunca foi respondida (1.0.7): quando os
@@ -4973,6 +5172,7 @@ function useVoice(
     sharing,
     speaking,
     peerConnStates,
+    voicePing,
     localScreenStream,
     remoteScreen,
     remoteScreens,
@@ -5946,6 +6146,45 @@ function peerConnDotClass(st: PeerConnState): string {
   if (st.connection === "connected") return "bg-emerald-400";
   if (st.connection === "failed" || st.connection === "disconnected") return "bg-rose-400";
   return "bg-amber-400";
+}
+
+// Medidor de ping da voz (estilo Discord): barrinhas de sinal + ms no
+// painel "Voz conectada". Verde abaixo de 100 ms, amarelo 100–200,
+// vermelho acima; sem peer conectado, cinza com "— ms" — nunca um
+// número inventado. O tooltip detalha o pior peer, direto vs relay
+// (TURN) e o buffer de jitter médio.
+function VoicePingMeter({ ping }: { ping: VoicePing | null }) {
+  const ms = ping?.ms ?? null;
+  const band = ms === null ? "none" : ms < 100 ? "good" : ms <= 200 ? "ok" : "bad";
+  const color = band === "good" ? "#23A55A" : band === "ok" ? "#F0B232" : band === "bad" ? "#F23F43" : "#80848E";
+  const filled = ms === null ? 0 : ms < 60 ? 4 : ms < 100 ? 3 : ms <= 200 ? 2 : 1;
+  const title = ping
+    ? `Ping da voz: ${ping.ms} ms${ping.peers > 1 ? ` (pior de ${ping.peers} peers)` : ""} · ${ping.viaRelay === true ? "via relay (TURN)" : ping.viaRelay === false ? "direto (P2P)" : "caminho desconhecido"}${ping.jitterMs !== null ? ` · buffer de jitter ~${ping.jitterMs} ms` : ""}`
+    : "Ping da voz: sem peers conectados para medir";
+  return (
+    <div
+      className="shrink-0 flex flex-col items-center gap-0.5 w-11"
+      title={title}
+      aria-label={ping ? `Ping da voz: ${ping.ms} milissegundos` : "Ping da voz: sem peers conectados"}
+      data-voice-ping=""
+      data-ping-state={ping ? "ok" : "none"}
+      data-ping-ms={ping ? String(ping.ms) : ""}
+      data-ping-band={band}
+    >
+      <span className="flex items-end gap-[2px] h-[14px]" aria-hidden="true">
+        {[5, 8, 11, 14].map((h, i) => (
+          <span
+            key={h}
+            className="w-[3px] rounded-[1px]"
+            style={{ height: h, background: i < filled ? color : "rgba(255,255,255,0.18)" }}
+          />
+        ))}
+      </span>
+      <span className="text-[10px] font-bold leading-none" style={{ color }}>
+        {ping ? `${ping.ms} ms` : "— ms"}
+      </span>
+    </div>
+  );
 }
 
 export function App() {
@@ -11983,7 +12222,7 @@ export function App() {
             {voice.voiceRoomId && voicePanelRoom && (
               <div className={`border-t border-[var(--border)] bg-[#14161A] px-3 ${view === "voice" ? "pt-1.5 pb-1.5 space-y-1.5" : "pt-2.5 pb-2 space-y-2"}`} aria-label="Voz conectada">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[var(--accent)] shrink-0" aria-hidden="true">📶</span>
+                  <VoicePingMeter ping={voice.voicePing} />
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-bold leading-tight">Voz conectada</p>
                     <p className="text-[11px] text-[var(--dim)] leading-tight truncate" title={`${voicePanelRoom.roomName} / ${voicePanelRoom.groupName}`}>
