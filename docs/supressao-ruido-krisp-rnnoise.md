@@ -1,9 +1,54 @@
 # FinFo — Supressão de ruído real (equivalente ao Krisp do Discord, com RNNoise)
 
-Data: 2026-12-11. **DESENHO APENAS — nenhum código foi editado.**
-Escopo aprovado da 1.1.0 já inclui "supressão de ruído real": este documento
-É esse item, desenhado. Origem: FAQ do Krisp do Discord (art. 360040843952,
-lido na íntegra) + o estado atual do FinFo.
+Data do desenho: 2026-12-11. **IMPLEMENTADO em 2026-12-14** (aprovado
+pelo Allef no mesmo dia, com as recomendações do §8) — **NÃO PUBLICADO**:
+sem deploy, sem upload, sem bump de versão; entrada completa no topo do
+`TEST-REPORT.md`. O que foi construído, seguindo §3/§4/§6/§9:
+
+- **WASM vendado**: `rnnoise.wasm` + `rnnoise_simd.wasm` do pacote
+  `@sapphi-red/web-noise-suppressor@0.4.2` (MIT; build shiguredo
+  Apache-2.0; RNNoise Xiph BSD-3-Clause) em `client/src/audio/vendor/`
+  com `THIRD-PARTY.md` + licença — servidos pelo próprio FinFo, sem CDN.
+  Sem Emscripten na máquina de build; compilar o Xiph freestanding
+  arriscaria a qualidade do modelo.
+- **Processador AudioWorklet próprio** (`client/src/audio/rnnoise.worklet.js`,
+  ~6 KB): chama o WASM direto (só 3 imports de `env`, stubados), acumula
+  128→480 amostras, escala ×32767 (sem escala o modelo vira passthrough
+  com VAD 0 — provado), e **mede a CPU por frame** para o auto-off do §6
+  (o processor do pacote não expõe essa medição; `performance.now` não
+  existe no AudioWorklet, então a média é somada com `Date.now()` ao
+  longo de 100 frames/1 s). Auto-off: média > 7 ms/frame numa janela de
+  5 relatórios, após carência de 5 s, com toast + banner dispensável.
+- **Cadeia** (`client/src/audio/noise-chain.ts`): AudioContext dedicado a
+  48 kHz mono; com RNNoise ativo o `getUserMedia` usa
+  `echoCancellation: true`, `autoGainControl: true`,
+  `noiseSuppression: false`. Só o microfone local passa; áudio de tela
+  (`client/src/livekit.ts`) não foi tocado.
+- **UX (§3)**: botão rápido "🎧 Ruído: RNNoise/Padrão/Desligado" no painel
+  "Voz conectada" (alterna desligado ↔ último modo ligado) + seletor de
+  3 modos em Configurações → Voz e Vídeo, com aviso de ambiente
+  silencioso, linha de CPU e banner de auto-off. Padrão continua
+  "Padrão do navegador" até o teste de audição do Allef; migração da
+  chave antiga `tracfe_noise_reduction` → `finfo_noise_suppression`
+  conforme §3c. Falha de WASM/worklet cai para Padrão com toast, sem
+  quebrar a chamada. Teste de microfone grava pelo mesmo pipeline.
+- **Stub `.node` mantido** (§5), sem uso.
+- **Provas (2026-12-14)**: typecheck limpo; build OK com wasm+processor
+  em `client/dist/assets/` por URL absoluta; prova de áudio real
+  (Electron headless, OfflineAudioContext 48 kHz, processor+WASM do
+  build, voz harmônica sintética + ruído branco/ventilador): ruído
+  inicial RMS 0,0894 → 0,0056 (**−24 dB**), voz+ruído 0,1286 → 0,0522
+  (voz preservada), ruído final 0,0890 → 0,0019 (**−33 dB**); smoke de
+  fluxos 25/25 (migração, 3 modos sem sair da voz, fallback com WASM
+  bloqueado, troca de microfone, mudo/desmudo, sair da voz); bateria de
+  API canônica PASS=1585 FAIL=0. **Não provado**: qualidade com voz
+  humana real e microfone real, auto-off disparando em CPU de verdade
+  (limiar implementado, disparo não forçado headless), latência exata do
+  primeiro frame enquanto o WASM inicializa — tudo isso é o reteste no
+  PC do Allef (§10), depois de publicar.
+
+Origem do desenho: FAQ do Krisp do Discord (art. 360040843952, lido na
+íntegra) + o estado do FinFo em 2026-12-11.
 
 ## 0. Limite honesto (ler primeiro)
 
