@@ -16,6 +16,9 @@ import {
   type RoomMenuInfo,
 } from "./context-menus";
 import { ScreenShareSession, type LiveKitHealth, type ScreenMeta, type ScreenShareQuality, type StreamFps, type StreamResolution } from "./livekit";
+// Supressão de ruído RNNoise (estilo Krisp): cadeia WASM/AudioWorklet do
+// microfone local. Desenho em docs/supressao-ruido-krisp-rnnoise.md.
+import { createRnnoiseChain, type NoiseCpuStats, type NoiseMode, type RnnoiseChain } from "./audio/noise-chain";
 // Ponte do app de desktop (Electron): detecção, fontes de captura de tela
 // e áudio nativo. No web, window.finfo não existe e tudo degrada sem
 // mudar o comportamento do navegador.
@@ -1692,8 +1695,19 @@ type VoiceApi = {
   stopWatching: () => void;
   toggleMute: () => void;
   toggleDeafen: () => void;
-  noiseReduction: boolean;
+  // Supressão de ruído do microfone em 3 modos (estilo Krisp):
+  // "off" | "webrtc" (padrão do navegador) | "rnnoise" (rede neural).
+  noiseMode: NoiseMode;
+  setNoiseMode: (mode: NoiseMode) => void;
+  // Botão rápido do painel "Voz conectada": alterna entre o modo atual
+  // e "off", lembrando o último modo ligado.
   toggleNoiseReduction: () => void;
+  // true quando o RNNoise foi desligado sozinho por CPU alta (§6 do
+  // desenho) — a aba Voz e Vídeo mostra o aviso até dispensar/religar.
+  noiseAutoOff: boolean;
+  dismissNoiseAutoOff: () => void;
+  // Última estatística de CPU do RNNoise (null fora do RNNoise).
+  noiseCpuStats: NoiseCpuStats | null;
   toggleShare: (roomId?: string) => Promise<void>;
   // Começa a transmitir (só o "ligar" do toggleShare): usado pelo
   // aceite de um pedido de transmissão (1.0.6). Com roomId, transmite
@@ -1857,17 +1871,32 @@ function useVoice(
   const [voiceStartedAt, setVoiceStartedAt] = useState<number | null>(null);
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
-  // Redução de ruído do microfone (noiseSuppression do navegador): ligada
-  // por padrão e lembrada entre sessões. Desligar ajuda quando a voz fica
-  // cortada ou robótica em microfones fracos.
-  const [noiseReduction, setNoiseReduction] = useState(() => {
+  // Supressão de ruído do microfone em 3 modos (estilo Krisp, desenho
+  // em docs/supressao-ruido-krisp-rnnoise.md): "off", "webrtc" (o
+  // noiseSuppression do Chromium, comportamento antigo) e "rnnoise"
+  // (rede neural WASM no AudioWorklet). Padrão continua "webrtc" até o
+  // teste de audição do Allef aprovar o RNNoise como padrão.
+  // Migração: a chave antiga tracfe_noise_reduction ("0" = desligado)
+  // vira "off"; "1"/ausente vira o padrão "webrtc". A chave antiga é
+  // apagada depois de migrar.
+  const [noiseMode, setNoiseModeState] = useState<NoiseMode>(() => {
     try {
-      return localStorage.getItem("tracfe_noise_reduction") !== "0";
+      const stored = localStorage.getItem("finfo_noise_suppression");
+      if (stored === "off" || stored === "webrtc" || stored === "rnnoise") return stored;
+      const legacy = localStorage.getItem("tracfe_noise_reduction");
+      const migrated: NoiseMode = legacy === "0" ? "off" : "webrtc";
+      localStorage.setItem("finfo_noise_suppression", migrated);
+      localStorage.removeItem("tracfe_noise_reduction");
+      return migrated;
     } catch {
-      return true;
+      return "webrtc";
     }
   });
-  const noiseReductionRef = useRef(noiseReduction);
+  const noiseModeRef = useRef(noiseMode);
+  // Último modo ligado (para o botão rápido alternar off <-> ligado).
+  const lastNoiseModeRef = useRef<NoiseMode>(noiseMode === "off" ? "webrtc" : noiseMode);
+  const [noiseAutoOff, setNoiseAutoOff] = useState(false);
+  const [noiseCpuStats, setNoiseCpuStats] = useState<NoiseCpuStats | null>(null);
   const [sharing, setSharing] = useState(false);
   const [speaking, setSpeaking] = useState<Set<string>>(new Set());
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
@@ -2150,7 +2179,16 @@ function useVoice(
   const prevParticipantsRef = useRef<Participant[] | null>(null);
 
   const roomRef = useRef<string | null>(null);
+  // Stream PUBLICADO do microfone: no modo RNNoise é a saída processada
+  // da cadeia; nos outros modos é o próprio stream cru (rawMicStreamRef
+  // === localStreamRef). Quem para o microfone usa stopLocalMic().
   const localStreamRef = useRef<MediaStream | null>(null);
+  const rawMicStreamRef = useRef<MediaStream | null>(null);
+  const noiseChainRef = useRef<RnnoiseChain | null>(null);
+  // Janela de estatísticas de CPU do RNNoise (auto-off §6) + instante em
+  // que a cadeia atual subiu (carência inicial sem auto-off).
+  const noiseCpuWindowRef = useRef<number[]>([]);
+  const noiseChainStartedAtRef = useRef(0);
   const screenStreamRef = useRef<MediaStream | null>(null);
   // Faixa do canvas de hold (último quadro segurado): quando ativa, é
   // ela que está publicada (SFU/P2P) — peers que entram no meio da
@@ -2787,6 +2825,38 @@ function useVoice(
       analysersRef.current.set(key, { source: src, analyser });
     } catch {
       /* analyser is cosmetic */
+    }
+  }, []);
+
+  // Para o microfone por completo: desmonta a cadeia RNNoise (se
+  // houver), para a faixa crua e a publicada (quando são streams
+  // diferentes) e limpa os refs. Todo caminho que encerra o mic
+  // (sair da voz, plateia, join que falhou) passa por aqui — parar só
+  // o localStreamRef vazaria a cadeia e o microfone cru continuaria
+  // aberto (indicador do navegador aceso sem estar na voz).
+  const stopLocalMic = useCallback(() => {
+    if (noiseChainRef.current) {
+      noiseChainRef.current.dispose();
+      noiseChainRef.current = null;
+    }
+    const raw = rawMicStreamRef.current;
+    const published = localStreamRef.current;
+    raw?.getTracks().forEach((t) => t.stop());
+    if (published && published !== raw) published.getTracks().forEach((t) => t.stop());
+    rawMicStreamRef.current = null;
+    localStreamRef.current = null;
+    noiseCpuWindowRef.current = [];
+    setNoiseCpuStats(null);
+  }, []);
+
+  // Mudo/ensurdecer valem para a faixa publicada E para a crua: sem
+  // isso o worklet do RNNoise continuaria processando (CPU) e o
+  // indicador de "falando" leria a faixa processada viva.
+  const applyMicEnabled = useCallback(() => {
+    const enabled = !mutedRef.current && !deafenedRef.current;
+    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = enabled));
+    if (rawMicStreamRef.current && rawMicStreamRef.current !== localStreamRef.current) {
+      rawMicStreamRef.current.getAudioTracks().forEach((t) => (t.enabled = enabled));
     }
   }, []);
 
@@ -3799,8 +3869,7 @@ function useVoice(
         // cursor sobrevive ao teardown.
       }
       if (stopMic && localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((t) => t.stop());
-        localStreamRef.current = null;
+        stopLocalMic();
         // 1.0.7.1b: desconecta todos os pares source/analyser antes de
         // limpar (ver attachAnalyser).
         analysersRef.current.forEach((pair) => {
@@ -3820,7 +3889,7 @@ function useVoice(
         }
       }
     },
-    [clearRemoteScreens, closePeer, peerId, stopShareInternal],
+    [clearRemoteScreens, closePeer, peerId, stopLocalMic, stopShareInternal],
   );
 
   const leave = useCallback(async () => {
@@ -4026,10 +4095,15 @@ function useVoice(
     } catch {
       /* permissions API unavailable; error copy falls back to generic */
     }
+    // Supressão por modo: só o "webrtc" liga o noiseSuppression do
+    // Chromium. No "rnnoise" ele fica FALSE de propósito — quem
+    // suprime é a rede neural na cadeia, e empilhar os dois corta a
+    // voz. Eco e ganho continuam no WebRTC nos três modos.
     const processed: MediaTrackConstraints = {
       echoCancellation: true,
-      noiseSuppression: noiseReductionRef.current,
+      noiseSuppression: noiseModeRef.current === "webrtc",
       autoGainControl: true,
+      channelCount: 1,
     };
     const attempts: MediaStreamConstraints[] = [];
     const selected = selectedMicRef.current;
@@ -4051,6 +4125,15 @@ function useVoice(
         if (stream.getAudioTracks().length === 0) {
           stream.getTracks().forEach((t) => t.stop());
           throw new DOMException("Nenhuma faixa de áudio foi entregue.", "NotFoundError");
+        }
+        // O caminho de fallback (audio: true / só deviceId) pode ter
+        // aberto com o noiseSuppression padrão do navegador ligado —
+        // reaplica o modo escolhido na faixa que realmente abriu.
+        const openedTrack = stream.getAudioTracks()[0];
+        if (openedTrack) {
+          void openedTrack
+            .applyConstraints({ noiseSuppression: noiseModeRef.current === "webrtc" })
+            .catch(() => undefined);
         }
         setMicError(null);
         setMicDetail(null);
@@ -4086,6 +4169,110 @@ function useVoice(
     return null;
   }, [notify, refreshMicDevices]);
 
+  // setNoiseMode é definido mais abaixo (perto do toggle antigo); a
+  // medição de CPU e o fallback do WASM falam com ele por esta ref.
+  const setNoiseModeRef = useRef<((mode: NoiseMode, opts?: { auto?: boolean }) => void) | null>(null);
+
+  // Estatísticas de CPU da cadeia RNNoise (§6 do desenho): o
+  // processador mede o tempo dentro do RNNoise por frame de 10 ms e
+  // reporta a média a cada 1 s. Auto-off quando a média da janela de
+  // 5 relatórios (~5 s) passa de 7 ms/frame — máquina sobrecarregada,
+  // a voz importa mais que a supressão. Carência de 5 s após a cadeia
+  // subir (carga do WASM/worklet não conta como CPU alta).
+  const handleNoiseCpuStats = useCallback(
+    (stats: NoiseCpuStats) => {
+      setNoiseCpuStats(stats);
+      if (Date.now() - noiseChainStartedAtRef.current < 5000) return;
+      const window_ = [...noiseCpuWindowRef.current, stats.avgMsPerFrame].slice(-5);
+      noiseCpuWindowRef.current = window_;
+      const avg = window_.reduce((a, b) => a + b, 0) / window_.length;
+      if (window_.length >= 5 && avg > 7) {
+        noiseCpuWindowRef.current = [];
+        setNoiseAutoOff(true);
+        notify(
+          "A supressão de ruído RNNoise foi desligada sozinha porque a CPU estava alta — a redução padrão do navegador continua ligada. Você pode religar em Configurações → Voz e Vídeo.",
+        );
+        setNoiseModeRef.current?.("webrtc", { auto: true });
+      }
+    },
+    [notify],
+  );
+
+  // Transforma o stream cru no stream PUBLICADO conforme o modo:
+  // rnnoise monta a cadeia WASM; os outros modos publicam o cru.
+  // Falha da cadeia (WASM/worklet/contexto) cai para "webrtc" com
+  // aviso e o seletor marcando o fallback — nunca quebra a chamada.
+  const publishMicStream = useCallback(
+    async (raw: MediaStream): Promise<MediaStream> => {
+      if (noiseModeRef.current !== "rnnoise") {
+        rawMicStreamRef.current = raw;
+        noiseChainRef.current = null;
+        return raw;
+      }
+      try {
+        const chain = await createRnnoiseChain(raw, { onCpuStats: handleNoiseCpuStats });
+        rawMicStreamRef.current = raw;
+        noiseChainRef.current = chain;
+        noiseChainStartedAtRef.current = Date.now();
+        noiseCpuWindowRef.current = [];
+        return chain.stream;
+      } catch {
+        noiseModeRef.current = "webrtc";
+        lastNoiseModeRef.current = "webrtc";
+        setNoiseModeState("webrtc");
+        try {
+          localStorage.setItem("finfo_noise_suppression", "webrtc");
+        } catch {
+          /* best-effort */
+        }
+        raw.getAudioTracks().forEach((t) => {
+          void t.applyConstraints({ noiseSuppression: true }).catch(() => undefined);
+        });
+        notify("Não consegui carregar o RNNoise — usando a redução de ruído padrão do navegador.");
+        rawMicStreamRef.current = raw;
+        noiseChainRef.current = null;
+        return raw;
+      }
+    },
+    [handleNoiseCpuStats, notify],
+  );
+
+  // Adquire o microfone já publicado (cru ou processado). Em falha de
+  // captura devolve null e não toca nos refs atuais.
+  const acquirePublishedMic = useCallback(async (): Promise<MediaStream | null> => {
+    const raw = await acquireMic();
+    if (!raw) return null;
+    return publishMicStream(raw);
+  }, [acquireMic, publishMicStream]);
+
+  // Troca o microfone publicado no meio da chamada (troca de
+  // dispositivo ou de modo de supressão): adquire o novo, substitui a
+  // faixa em todas as conexões e só então desmonta o antigo. Se a
+  // aquisição falhar, a chamada segue com o microfone atual.
+  const replaceLocalMic = useCallback(async (): Promise<boolean> => {
+    const oldPublished = localStreamRef.current;
+    const oldRaw = rawMicStreamRef.current;
+    const oldChain = noiseChainRef.current;
+    const stream = await acquirePublishedMic();
+    if (!stream) return false;
+    localStreamRef.current = stream;
+    const newTrack = stream.getAudioTracks()[0];
+    if (newTrack) {
+      for (const entry of pcsRef.current.values()) {
+        const sender = entry.pc.getSenders().find((sd) => sd.track?.kind === "audio");
+        if (sender) void sender.replaceTrack(newTrack).catch(() => undefined);
+      }
+      attachAnalyser(peerId, stream);
+    }
+    applyMicEnabled();
+    if (oldChain && oldChain !== noiseChainRef.current) oldChain.dispose();
+    if (oldRaw && oldRaw !== rawMicStreamRef.current) oldRaw.getTracks().forEach((t) => t.stop());
+    if (oldPublished && oldPublished !== oldRaw && oldPublished !== stream) {
+      oldPublished.getTracks().forEach((t) => t.stop());
+    }
+    return true;
+  }, [acquirePublishedMic, applyMicEnabled, attachAnalyser, peerId]);
+
   const join = useCallback(
     async (roomId: string, opts?: { audience?: boolean }) => {
       if (roomRef.current === roomId || joinInFlightRef.current) return;
@@ -4112,10 +4299,7 @@ function useVoice(
       // com microfone; plateia fica null).
       let stream: MediaStream | null = null;
       if (asAudience) {
-        if (localStreamRef.current) {
-          localStreamRef.current.getTracks().forEach((t) => t.stop());
-          localStreamRef.current = null;
-        }
+        if (localStreamRef.current) stopLocalMic();
         ensureAudioCtx();
       } else {
       // 1) Microphone FIRST, straight from the click: the old flow awaited a
@@ -4128,12 +4312,9 @@ function useVoice(
       stream = localStreamRef.current;
       const micLive = stream?.getAudioTracks().some((t) => t.readyState === "live") ?? false;
       if (!stream || !micLive) {
-        if (stream) {
-          stream.getTracks().forEach((t) => t.stop());
-          localStreamRef.current = null;
-        }
+        if (stream) stopLocalMic();
         setJoining(true);
-        stream = await acquireMic();
+        stream = await acquirePublishedMic();
         setJoining(false);
         if (!stream) {
           joinInFlightRef.current = false;
@@ -4199,13 +4380,13 @@ function useVoice(
       } catch {
         roomRef.current = null;
         setVoiceRoomId(null);
-        stream?.getTracks().forEach((t) => t.stop());
-        if (stream && localStreamRef.current === stream) localStreamRef.current = null;
+        if (stream && localStreamRef.current === stream) stopLocalMic();
+        else stream?.getTracks().forEach((t) => t.stop());
         notify("Não foi possível entrar na voz agora. Verifique sua conexão e tente de novo.");
       }
       joinInFlightRef.current = false;
     },
-    [acquireMic, attachAnalyser, closePeer, ensureIceServers, handleParticipantChange, maybeJoinLkWatch, notify, peerId, refreshEffectiveRemoteScreen, selfName, selfPawn, stopWatching, syncPeers, teardownRoom],
+    [acquirePublishedMic, attachAnalyser, closePeer, ensureIceServers, handleParticipantChange, maybeJoinLkWatch, notify, peerId, refreshEffectiveRemoteScreen, selfName, selfPawn, stopLocalMic, stopWatching, syncPeers, teardownRoom],
   );
 
   // Sinais "move"/"disconnect" (1.0.6): o handleSignal fala com join/leave
@@ -4227,25 +4408,14 @@ function useVoice(
       const prev = selectedMicRef.current;
       selectMic(deviceId);
       if (!roomRef.current || !localStreamRef.current) return;
-      const stream = await acquireMic();
-      if (!stream) {
+      const ok = await replaceLocalMic();
+      if (!ok) {
         selectMic(prev);
         return;
       }
-      const old = localStreamRef.current;
-      const newTrack = stream.getAudioTracks()[0];
-      localStreamRef.current = stream;
-      if (newTrack) {
-        for (const entry of pcsRef.current.values()) {
-          const sender = entry.pc.getSenders().find((s) => s.track?.kind === "audio");
-          if (sender) void sender.replaceTrack(newTrack).catch(() => undefined);
-        }
-        attachAnalyser(peerId, stream);
-      }
-      old.getTracks().forEach((t) => t.stop());
       notify("🎙️ Microfone trocado.");
     },
-    [acquireMic, attachAnalyser, notify, peerId, selectMic],
+    [notify, replaceLocalMic, selectMic],
   );
 
   // Dispositivo desconectado no meio do uso: se o microfone escolhido
@@ -4429,9 +4599,9 @@ function useVoice(
     // (StrictMode may invoke them twice, which could flip the track twice).
     const next = !mutedRef.current;
     mutedRef.current = next;
-    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next && !deafenedRef.current));
+    applyMicEnabled();
     setMuted(next);
-  }, []);
+  }, [applyMicEnabled]);
 
   const toggleDeafen = useCallback(() => {
     const next = !deafenedRef.current;
@@ -4443,28 +4613,54 @@ function useVoice(
       entry.audioEl.muted = next;
       if (entry.peerName) applyPeerVolume(entry, entry.peerName);
     });
-    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next && !mutedRef.current));
+    applyMicEnabled();
     setDeafened(next);
-  }, [applyPeerVolume]);
+  }, [applyMicEnabled, applyPeerVolume]);
 
+  // Troca o modo de supressão de ruído. Fora da voz, só grava a
+  // escolha (vale na próxima entrada e no teste de microfone). Na voz,
+  // re-adquire o microfone e substitui a faixa sem sair da chamada —
+  // a cadeia RNNoise monta/desmonta nesse caminho. Se a re-aquisição
+  // falhar, volta ao modo anterior (a chamada segue como estava).
+  const setNoiseMode = useCallback(
+    (mode: NoiseMode, opts?: { auto?: boolean }) => {
+      const prev = noiseModeRef.current;
+      if (mode === prev && !opts?.auto) return;
+      noiseModeRef.current = mode;
+      setNoiseModeState(mode);
+      if (mode !== "off") lastNoiseModeRef.current = mode;
+      if (!opts?.auto && mode === "rnnoise") setNoiseAutoOff(false);
+      if (mode !== "rnnoise") setNoiseCpuStats(null);
+      try {
+        localStorage.setItem("finfo_noise_suppression", mode);
+      } catch {
+        /* best-effort */
+      }
+      if (roomRef.current && localStreamRef.current) {
+        void replaceLocalMic().then((ok) => {
+          if (!ok && noiseModeRef.current === mode) {
+            noiseModeRef.current = prev;
+            setNoiseModeState(prev);
+            try {
+              localStorage.setItem("finfo_noise_suppression", prev);
+            } catch {
+              /* best-effort */
+            }
+          }
+        });
+      }
+    },
+    [replaceLocalMic],
+  );
+  useEffect(() => {
+    setNoiseModeRef.current = setNoiseMode;
+  }, [setNoiseMode]);
+
+  // Botão rápido do painel "Voz conectada" (paridade com o toggle do
+  // Krisp no canal): alterna entre desligado e o último modo ligado.
   const toggleNoiseReduction = useCallback(() => {
-    const next = !noiseReductionRef.current;
-    noiseReductionRef.current = next;
-    setNoiseReduction(next);
-    try {
-      localStorage.setItem("tracfe_noise_reduction", next ? "1" : "0");
-    } catch {
-      /* best-effort */
-    }
-    // Aplica na captura que já está no ar, sem precisar sair e entrar
-    // na voz de novo. Alguns navegadores não aceitam trocar em tempo
-    // real — nesse caso vale na próxima entrada na voz.
-    localStreamRef.current?.getAudioTracks().forEach((t) => {
-      void t.applyConstraints({ noiseSuppression: next }).catch(() => {
-        /* navegador não aceitou a troca ao vivo */
-      });
-    });
-  }, []);
+    setNoiseMode(noiseModeRef.current === "off" ? lastNoiseModeRef.current : "off");
+  }, [setNoiseMode]);
 
   // Encerra a sessão de compartilhamento sem voz (1.0.12): só o dono
   // pode encerrá-la (o servidor revalida) e o heartbeat morre junto.
@@ -5225,8 +5421,12 @@ function useVoice(
     stopWatching,
     toggleMute,
     toggleDeafen,
-    noiseReduction,
+    noiseMode,
+    setNoiseMode,
     toggleNoiseReduction,
+    noiseAutoOff,
+    dismissNoiseAutoOff: () => setNoiseAutoOff(false),
+    noiseCpuStats,
     toggleShare,
     startShare,
     videoOn,
@@ -12260,6 +12460,25 @@ export function App() {
                     className={`px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-xs font-medium border ${voice.sharing ? "bg-[#E5484D] hover:bg-[#D13438] text-white border-[#E5484D]" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
                   >
                     🖥️ Ao vivo
+                  </button>
+                  {/* Supressão de ruído (estilo Krisp): botão rápido no
+                      canal de voz — alterna desligado <-> último modo
+                      ligado; o modo em si se escolhe em Voz e Vídeo. */}
+                  <button
+                    type="button"
+                    onClick={voice.toggleNoiseReduction}
+                    title={
+                      voice.noiseMode === "rnnoise"
+                        ? "Supressão de ruído RNNoise ligada (rede neural) — clique para desligar. Em lugar silencioso com microfone bom, pode deixar a voz artificial."
+                        : voice.noiseMode === "webrtc"
+                          ? "Redução de ruído padrão do navegador ligada — clique para desligar. O modo RNNoise fica em Configurações → Voz e Vídeo."
+                          : "Supressão de ruído desligada — clique para ligar."
+                    }
+                    aria-label={voice.noiseMode === "off" ? "Ligar supressão de ruído" : "Desligar supressão de ruído"}
+                    aria-pressed={voice.noiseMode !== "off"}
+                    className={`col-span-2 px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-xs font-medium border ${voice.noiseMode !== "off" ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
+                  >
+                    {voice.noiseMode === "rnnoise" ? "🎧 Ruído: RNNoise" : voice.noiseMode === "webrtc" ? "🎧 Ruído: Padrão" : "🎧 Ruído: Desligado"}
                   </button>
                 </div>
               </div>
@@ -26266,6 +26485,7 @@ function SystemSettings({
   const [micTestUrl, setMicTestUrl] = useState<string | null>(null);
   const [micTestError, setMicTestError] = useState<string | null>(null);
   const micTestStreamRef = useRef<MediaStream | null>(null);
+  const micTestChainRef = useRef<RnnoiseChain | null>(null);
   const micTestRecorderRef = useRef<MediaRecorder | null>(null);
   const micTestChunksRef = useRef<Blob[]>([]);
   const micTestRafRef = useRef<number | null>(null);
@@ -26285,7 +26505,11 @@ function SystemSettings({
         audio: {
           deviceId: voice.selectedMicId ? { exact: voice.selectedMicId } : undefined,
           echoCancellation: true,
-          noiseSuppression: voice.noiseReduction,
+          // Mesmo contrato da voz: só o modo "webrtc" liga o supressor
+          // do navegador; no RNNoise quem suprime é a cadeia abaixo.
+          noiseSuppression: voice.noiseMode === "webrtc",
+          autoGainControl: true,
+          channelCount: 1,
         },
       });
     } catch {
@@ -26294,11 +26518,26 @@ function SystemSettings({
     }
     micTestStreamRef.current = stream;
     micTestChunksRef.current = [];
+    // O teste grava o microfone PROCESSADO (o que os outros ouvem):
+    // no modo RNNoise, a gravação passa pela mesma cadeia da voz.
+    let recordStream = stream;
+    if (voice.noiseMode === "rnnoise") {
+      try {
+        const chain = await createRnnoiseChain(stream);
+        micTestChainRef.current = chain;
+        recordStream = chain.stream;
+      } catch {
+        setMicTestError("Não consegui carregar o RNNoise para o teste — gravando com a redução padrão do navegador.");
+        stream.getAudioTracks().forEach((t) => {
+          void t.applyConstraints({ noiseSuppression: true }).catch(() => undefined);
+        });
+      }
+    }
     // Medidor de nível em tempo real (AnalyserNode, RMS).
     try {
       const ctx = new AudioContext();
       micTestAudioCtxRef.current = ctx;
-      const src = ctx.createMediaStreamSource(stream);
+      const src = ctx.createMediaStreamSource(recordStream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       src.connect(analyser);
@@ -26319,8 +26558,10 @@ function SystemSettings({
     }
     let recorder: MediaRecorder;
     try {
-      recorder = new MediaRecorder(stream);
+      recorder = new MediaRecorder(recordStream);
     } catch {
+      micTestChainRef.current?.dispose();
+      micTestChainRef.current = null;
       stream.getTracks().forEach((t) => t.stop());
       setMicTestError("Este navegador não suporta gravação de áudio para o teste.");
       return;
@@ -26334,6 +26575,8 @@ function SystemSettings({
         cancelAnimationFrame(micTestRafRef.current);
         micTestRafRef.current = null;
       }
+      micTestChainRef.current?.dispose();
+      micTestChainRef.current = null;
       stream.getTracks().forEach((t) => t.stop());
       micTestStreamRef.current = null;
       void micTestAudioCtxRef.current?.close().catch(() => undefined);
@@ -26356,7 +26599,7 @@ function SystemSettings({
         micTestRecorderRef.current.stop();
       }
     }, 5000);
-  }, [voice.selectedMicId, voice.noiseReduction]);
+  }, [voice.selectedMicId, voice.noiseMode]);
   const stopMicTest = useCallback(() => {
     if (micTestTimerRef.current) {
       window.clearTimeout(micTestTimerRef.current);
@@ -26384,6 +26627,8 @@ function SystemSettings({
           // ignore
         }
       }
+      micTestChainRef.current?.dispose();
+      micTestChainRef.current = null;
       micTestStreamRef.current?.getTracks().forEach((t) => t.stop());
       if (micTestUrlRef.current) URL.revokeObjectURL(micTestUrlRef.current);
       void micTestAudioCtxRef.current?.close().catch(() => undefined);
@@ -26636,22 +26881,62 @@ function SystemSettings({
 
               <section className="space-y-3">
                 <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Microfone</h5>
-                <button
-                  type="button"
-                  onClick={voice.toggleNoiseReduction}
-                  aria-pressed={voice.noiseReduction}
-                  className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border text-left ${
-                    voice.noiseReduction ? "bg-[var(--accent)]/10 border-[var(--accent)]/30" : "bg-black/30 border-[var(--border)]"
-                  }`}
-                >
-                  <span>
-                    <span className="block text-sm font-semibold">🎧 Redução de ruído</span>
-                    <span className="block text-[11px] text-[var(--dim)] mt-0.5">Corta barulho de fundo (ventilador, teclado, rua). Desligue se a sua voz ficar cortada ou robótica.</span>
+                <div className="px-3 py-2.5 rounded-xl border border-[var(--border)] bg-black/30">
+                  <span className="block text-sm font-semibold">🎧 Supressão de ruído</span>
+                  <span className="block text-[11px] text-[var(--dim)] mt-0.5">
+                    Corta barulho de fundo (ventilador, teclado, rua) do seu microfone — só filtra você, não os outros. Em lugar silencioso e com microfone bom, o RNNoise pode deixar a voz artificial; nesse caso use “Padrão do navegador” ou “Desligada”.
                   </span>
-                  <span className={`text-xs font-bold shrink-0 ${voice.noiseReduction ? "text-[#BFE97A]" : "text-[var(--dim)]"}`}>
-                    {voice.noiseReduction ? "Ligada" : "Desligada"}
-                  </span>
-                </button>
+                  <div className="grid grid-cols-3 gap-1.5 mt-2" role="radiogroup" aria-label="Supressão de ruído">
+                    {(
+                      [
+                        { id: "off", label: "Desligada" },
+                        { id: "webrtc", label: "Padrão do navegador" },
+                        { id: "rnnoise", label: "RNNoise" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={voice.noiseMode === opt.id}
+                        onClick={() => voice.setNoiseMode(opt.id)}
+                        className={`px-2 py-1.5 rounded-lg text-xs font-bold border ${
+                          voice.noiseMode === opt.id
+                            ? "bg-[var(--accent)]/15 text-[#BFE97A] border-[var(--accent)]/40"
+                            : "bg-white/5 hover:bg-white/10 border-[var(--border)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-[var(--dim)] mt-2">
+                    {voice.noiseMode === "rnnoise"
+                      ? "RNNoise: rede neural rodando no seu aparelho, sem enviar nada para fora — o equivalente ao Krisp do Discord."
+                      : voice.noiseMode === "webrtc"
+                        ? "Padrão do navegador: o filtro básico do Chromium — leve, mas fraco para teclado e ventilador."
+                        : "Desligada: seu microfone vai como está, sem filtro nenhum."}
+                  </p>
+                  {voice.noiseMode === "rnnoise" && voice.noiseCpuStats && (
+                    <p className="text-[11px] text-[var(--dim)] mt-1">
+                      RNNoise ativo · CPU: {voice.noiseCpuStats.avgMsPerFrame.toFixed(2)} ms por frame de 10 ms no último segundo.
+                    </p>
+                  )}
+                  {voice.noiseAutoOff && (
+                    <div className="mt-2 flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30">
+                      <p className="text-[11px] text-amber-200">
+                        A supressão RNNoise foi desligada sozinha porque a CPU estava alta — a redução padrão do navegador continua ligada. Volte a ligar quando quiser.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={voice.dismissNoiseAutoOff}
+                        className="text-[11px] font-bold text-amber-200 shrink-0 hover:underline"
+                      >
+                        Dispensar
+                      </button>
+                    </div>
+                  )}
+                </div>
                 {/* Go Live — teste de microfone (guia do Discord): grava
                     ~5 s e reproduz para ouvir como os outros ouvem você. */}
                 <div className="px-3 py-2.5 rounded-xl border border-[var(--border)] bg-black/30">

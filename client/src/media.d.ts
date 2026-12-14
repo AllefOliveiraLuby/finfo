@@ -21,3 +21,14 @@ declare module "*.gif" {
   const url: string;
   export default url;
 }
+// Supressão de ruído RNNoise (client/src/audio/): o WASM vendado e os
+// processors de AudioWorklet viram assets do build e são carregados
+// por URL absoluta do próprio FinFo — nada de CDN em runtime.
+declare module "*.wasm" {
+  const url: string;
+  export default url;
+}
+declare module "*.worklet.js" {
+  const url: string;
+  export default url;
+}
