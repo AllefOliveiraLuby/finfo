@@ -1,8 +1,36 @@
 // Peças da tela da chamada: a grade que ocupa todo o espaço com blocos 16:9
 // e o vídeo ligado a um MediaStream.
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 
 const GAP = 8;
+
+/** Quem está falando agora, por peerId. */
+export class SpeakingStore {
+  private talking = new Set<string>();
+  private listeners = new Set<() => void>();
+
+  has(id: string): boolean {
+    return this.talking.has(id);
+  }
+
+  set(next: Set<string>): void {
+    const same = next.size === this.talking.size && [...next].every((id) => this.talking.has(id));
+    if (same) return;
+    this.talking = next;
+    this.listeners.forEach((notify) => notify());
+  }
+
+  subscribe = (notify: () => void): (() => void) => {
+    this.listeners.add(notify);
+    return () => this.listeners.delete(notify);
+  };
+}
+
+/** Redesenha só este trecho quando a pessoa começa ou para de falar. */
+export function WhileSpeaking({ store, id, children }: { store: SpeakingStore; id: string | null; children: (speaking: boolean) => ReactNode }) {
+  const read = useCallback(() => id !== null && store.has(id), [store, id]);
+  return children(useSyncExternalStore(store.subscribe, read));
+}
 
 /** Maior bloco 16:9 que cabe `count` vezes na área, testando cada número de colunas. */
 export function fitTiles(width: number, height: number, count: number): { cols: number; tile: number } {

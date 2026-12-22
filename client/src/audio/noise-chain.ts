@@ -82,6 +82,13 @@ function loadRnnoiseWasm(): Promise<ArrayBuffer> {
   return wasmBinaryPromise;
 }
 
+/** Baixa o RNNoise antes da hora, para a primeira entrada na voz não
+ * esperar por ele. */
+export function preloadRnnoise(): void {
+  void loadRnnoiseWasm().catch(() => undefined);
+  void fetch(rnnoiseProcessorUrl).catch(() => undefined);
+}
+
 /**
  * Monta a cadeia RNNoise sobre a faixa crua do microfone.
  * Lança erro se qualquer peça falhar (sem AudioWorklet, contexto fora

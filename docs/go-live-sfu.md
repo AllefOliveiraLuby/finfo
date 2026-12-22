@@ -135,6 +135,23 @@ a tela vai pelo SFU.
 | Qualidade até 4K/60fps (Nitro) | Até a resolução da fonte a 60 fps para todos; o padrão é 720p30 |
 | TURN global do Discord | TURN embutido no LiveKit (porta 3478) ou TURN externo configurado no `livekit.yaml` |
 
+## Latência
+
+- **Conexão pronta antes de transmitir.** Quem entra na voz já conecta no SFU
+  com direito de publicar. Uma pessoa em voz conta como participante da sala
+  no LiveKit mesmo sem transmitir (importa se for LiveKit Cloud, que cobra
+  por minuto de participante).
+- **Banda inicial.** O Chrome começa em 300 kbps. O valor que o SDK põe na
+  oferta não volta na resposta do SFU, e o Chrome só olha a resposta;
+  `seedBitrate` o recoloca ali (até 2,5 Mbps). Usa um campo interno do SDK:
+  conferir ao atualizar o `livekit-client`.
+- **Quadro-chave na hora.** Quem começa a assistir avisa pelo data channel e
+  quem transmite manda um quadro completo, sem esperar o limite de 1 s do SFU.
+- **Sinalização da voz.** `signalPoll` com `waitMs` segura a resposta até ter
+  novidade (`server/src/voice-bus.ts`). Os avisos ficam na memória do
+  processo: com mais de uma instância do servidor, seria preciso um canal
+  entre elas.
+
 ## Variáveis de ambiente
 
 ```env

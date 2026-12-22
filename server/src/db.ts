@@ -20,6 +20,10 @@ mkdirSync(dirname(dbPath), { recursive: true });
 const sqlite = new Database(dbPath);
 sqlite.exec("PRAGMA journal_mode = WAL;");
 sqlite.exec("PRAGMA foreign_keys = ON;");
+// Com WAL, NORMAL não corrompe o banco e evita um fsync por gravação (cada
+// sinal da voz é uma). Numa queda de energia podem se perder as últimas
+// gravações, nunca a consistência.
+sqlite.exec("PRAGMA synchronous = NORMAL;");
 
 // Fase 0 (backup + observabilidade): o caminho resolvido e o handle cru
 // do bun:sqlite. O handle cru existe para o snapshot consistente via

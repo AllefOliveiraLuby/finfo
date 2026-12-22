@@ -25,6 +25,7 @@
 //   quando ninguém precisa dela.
 // - Sem LiveKit configurado no servidor, nada disso roda: o cliente usa o
 //   caminho P2P de antes, sem mudar nada para o usuário.
+import { startKbpsFor, withVideoStartBitrate } from "./sdp";
 import {
   AudioPresets,
   ConnectionQuality,
@@ -86,8 +87,19 @@ export type ScreenMeta = {
   audio?: boolean;
 };
 
+// A resposta não muda durante a sessão, e a primeira consulta à GPU demora:
+// feita ao entrar na sala, já está pronta quando a pessoa clica em transmitir.
+const hardwareAnswers = new Map<string, Promise<boolean>>();
+
 /** true quando a máquina codifica este formato pelo encoder da GPU. */
-async function encodesInHardware(contentType: string, w: number, h: number, fps: number, bitrate: number): Promise<boolean> {
+function encodesInHardware(contentType: string, w: number, h: number, fps: number, bitrate: number): Promise<boolean> {
+  const key = [contentType, w, h, fps, bitrate].join();
+  const answer = hardwareAnswers.get(key) ?? askHardware(contentType, w, h, fps, bitrate);
+  hardwareAnswers.set(key, answer);
+  return answer;
+}
+
+async function askHardware(contentType: string, w: number, h: number, fps: number, bitrate: number): Promise<boolean> {
   try {
     const info = await navigator.mediaCapabilities.encodingInfo({
       type: "webrtc",
@@ -209,6 +221,62 @@ export class ScreenShareSession {
   /** Se a sessão atual foi aberta com direito de publicar tela. */
   publish = false;
 
+  // Banda com que o envio de vídeo já começou, por conexão.
+  private seeded = new WeakMap<RTCPeerConnection, number>();
+  private keyFrameAt = new Map<string, number>();
+
+  /** Faz o próximo envio de vídeo começar perto do alvo, e não em 300 kbps.
+   * O SDK põe esse valor na oferta, mas o servidor não o repete na resposta
+   * e o Chrome só olha a resposta. Usa um campo interno do SDK: se ele mudar
+   * de lugar, nada acontece e o vídeo só demora mais a ficar nítido. */
+  private seedBitrate(bitrate: number): void {
+    const engine = (this.room as unknown as { engine?: { pcManager?: { publisher?: { pc?: RTCPeerConnection } } } } | null)?.engine;
+    const pc = engine?.pcManager?.publisher?.pc;
+    if (!pc) return;
+    const kbps = startKbpsFor(bitrate);
+    // Só para cima: com a banda já medida, repetir recomeçaria a medição.
+    if (kbps <= (this.seeded.get(pc) ?? 0)) return;
+    this.seeded.set(pc, kbps);
+    const original = RTCPeerConnection.prototype.setRemoteDescription as (this: RTCPeerConnection, d: RTCSessionDescriptionInit) => Promise<void>;
+    pc.setRemoteDescription = (async (desc: RTCSessionDescriptionInit) => {
+      const sdp = desc.sdp ?? "";
+      const seededSdp = desc.type === "answer" ? withVideoStartBitrate(sdp, kbps) : sdp;
+      // O áudio da tela é negociado antes: espera a resposta que tem o vídeo.
+      if (seededSdp === sdp) return original.call(pc, desc);
+      try {
+        await original.call(pc, { type: desc.type, sdp: seededSdp });
+      } catch {
+        await original.call(pc, desc);
+      }
+      Reflect.deleteProperty(pc, "setRemoteDescription");
+    }) as RTCPeerConnection["setRemoteDescription"];
+  }
+
+  /** Manda um quadro completo agora, para quem acabou de começar a assistir.
+   * O pedido pelo SFU espera até 1 s entre um e outro, e até lá a pessoa
+   * fica com a tela preta. */
+  private sendKeyFrame(trackSid: string): void {
+    const pub = [this.screenPublication, this.cameraPublication, ...(this.room?.localParticipant.trackPublications.values() ?? [])].find(
+      (p) => p?.trackSid === trackSid,
+    );
+    const sender = pub?.track?.sender;
+    if (!sender || pub?.kind !== Track.Kind.Video) return;
+    // Várias pessoas entrando juntas dividem o mesmo quadro.
+    const wait = (this.keyFrameAt.get(trackSid) ?? 0) + 250 - Date.now();
+    if (wait > 250) return;
+    this.keyFrameAt.set(trackSid, Date.now() + Math.max(0, wait));
+    window.setTimeout(() => {
+      try {
+        const params = sender.getParameters();
+        const options = { encodingOptions: params.encodings.map(() => ({ keyFrame: true })) };
+        const set = sender.setParameters.bind(sender) as (p: RTCRtpSendParameters, o: unknown) => Promise<void>;
+        void set(params, options).catch(() => undefined);
+      } catch {
+        /* navegador sem a opção: vale o pedido do SFU */
+      }
+    }, Math.max(0, wait));
+  }
+
   /** Entra na sala de tela (só assistir, por enquanto). */
   async join(voiceRoomId: string, sessionToken: string, peerId: string, publish = false): Promise<void> {
     if (this.room) return;
@@ -238,6 +306,7 @@ export class ScreenShareSession {
         stream.addTrack(track.mediaStreamTrack);
         this.remoteCameras.set(participant.identity, stream);
         this.events.onRemoteCamera?.(participant.identity, stream);
+        void this.publishDataPacket({ type: "need-keyframe", trackSid: pub.trackSid });
         return;
       }
       // Vídeo da tela: cria (ou reaproveita) o stream do participante e
@@ -307,11 +376,18 @@ export class ScreenShareSession {
         const msg = JSON.parse(new TextDecoder().decode(payload)) as
           | ScreenMeta
           | { type: "screen-watch"; trackSid: string }
+          | { type: "need-keyframe"; trackSid: string }
           | { type: "screen-unwatch"; trackSid: string };
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "screen-meta") {
           this.events.onScreenMeta?.(participant.identity, msg);
           return;
+        }
+        if (msg.type === "screen-watch" || msg.type === "need-keyframe") {
+          // O SFU começa pela camada leve e sobe em seguida; a subida também
+          // precisa de um quadro completo.
+          this.sendKeyFrame(msg.trackSid);
+          window.setTimeout(() => this.sendKeyFrame(msg.trackSid), 400);
         }
         if (msg.type === "screen-watch" || msg.type === "screen-unwatch") {
           const set = this.screenWatchers.get(msg.trackSid) ?? new Set<string>();
@@ -359,6 +435,13 @@ export class ScreenShareSession {
     this.room = lk;
     this.roomName = room;
     this.publish = publish;
+    if (publish) {
+      // Deixa pronto o que a primeira transmissão precisaria esperar: a
+      // conexão de envio (abre com o primeiro dado) e a consulta à GPU.
+      void this.publishDataPacket({ type: "warm-up" });
+      const { width, height, bitrate30 } = STREAM_QUALITY_PRESETS["720p"];
+      void pickScreenCodec({ width, height, fps: 30, bitrate: bitrate30 });
+    }
   }
 
   /**
@@ -392,6 +475,7 @@ export class ScreenShareSession {
       channelCount: 2,
       restrictOwnAudio: true,
     };
+    this.seedBitrate(maxBitrate);
     const pub = await this.room.localParticipant.setScreenShareEnabled(
       true,
       {
@@ -430,6 +514,8 @@ export class ScreenShareSession {
       },
     );
     this.screenPublication = pub ?? null;
+    // Quem começou a assistir antes desta linha já foi contado.
+    if (this.getScreenViewers() > 0) this.events.onScreenViewers?.(this.getScreenViewers());
     const track = pub?.track;
     if (!track) throw new Error("Não foi possível publicar a tela no SFU.");
     await this.applyShareLimits(q);
@@ -544,6 +630,7 @@ export class ScreenShareSession {
       { width: 1280, height: 720, fps: 30, bitrate: 1_700_000 },
       { hardware: opts?.hardware, allowAv1: false },
     );
+    this.seedBitrate(1_100_000);
     const pub = await this.room.localParticipant.setCameraEnabled(
       true,
       { resolution: VideoPresets.h720 },

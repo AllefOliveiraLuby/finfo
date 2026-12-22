@@ -18,7 +18,8 @@ import {
 import { ScreenShareSession, type LiveKitHealth, type ScreenMeta, type ScreenShareQuality, type StreamFocus, type StreamFps, type StreamResolution } from "./livekit";
 // Supressão de ruído RNNoise (estilo Krisp): cadeia WASM/AudioWorklet do
 // microfone local. Desenho em docs/supressao-ruido-krisp-rnnoise.md.
-import { createRnnoiseChain, type NoiseCpuStats, type NoiseMode, type RnnoiseChain } from "./audio/noise-chain";
+import { createSignalOutbox, listenSignals, listenVoiceActivity, type VoicePresence } from "./voice-signal";
+import { createRnnoiseChain, preloadRnnoise, type NoiseCpuStats, type NoiseMode, type RnnoiseChain } from "./audio/noise-chain";
 // Ponte do app de desktop (Electron): detecção, fontes de captura de tela
 // e áudio nativo. No web, window.finfo não existe e tudo degrada sem
 // mudar o comportamento do navegador.
@@ -69,7 +70,8 @@ import {
   IconNoiseOff, IconPencil, IconPin, IconPlus, IconPlusCircle, IconPopout, IconReply, IconScreen, IconScreenStop, IconSearch, IconSend, IconShield,
   IconSmile, IconSpeaker, IconSpeakerOff, IconStage, IconSticker, IconSwap, IconTag, IconThread, IconTrash, IconUserPlus, IconVideo, IconVideoOff,
 } from "./icons";
-import { CallGrid, StreamVideo } from "./call-view";
+import { startKbpsFor, withVideoStartBitrate } from "./sdp";
+import { CallGrid, SpeakingStore, StreamVideo, WhileSpeaking } from "./call-view";
 
 // Sons de entrada/saída da voz que o usuário pode escolher em
 // Configurações do sistema → Voz e Vídeo. "none" = sem som.
@@ -85,6 +87,15 @@ const VOICE_CUE_SOUNDS: { id: string; label: string; url: string | null }[] = [
 // voz ou transmite tela: ele é carregado sob demanda, e o bundle inicial do
 // FinFo continua leve. O import() vira um chunk separado no build.
 let lkModulePromise: Promise<typeof import("./livekit")> | null = null;
+/** true só com a permissão do microfone já dada (sem perguntar nada). */
+async function micPermissionGranted(): Promise<boolean> {
+  try {
+    return (await navigator.permissions.query({ name: "microphone" as PermissionName })).state === "granted";
+  } catch {
+    return false;
+  }
+}
+
 function loadLiveKit() {
   if (!lkModulePromise) lkModulePromise = import("./livekit");
   return lkModulePromise;
@@ -1493,6 +1504,9 @@ type PeerConn = {
   // Remetente do MICROFONE desta conexão. A troca de microfone usa só
   // ele: o primeiro remetente de áudio pode ser o som da tela.
   micSender: RTCRtpSender | null;
+  // Entrada da pessoa a que esta conexão pertence. Se ela sair e voltar, o
+  // valor muda e a conexão antiga é descartada na hora.
+  joinedAt: number | null;
   // Canal de estado (mudo, ensurdecido, tela, câmera) com o outro peer.
   stateChannel: RTCDataChannel | null;
   // Já mandou o estado atual por este canal?
@@ -1655,7 +1669,9 @@ type VoiceApi = {
   muted: boolean;
   deafened: boolean;
   sharing: boolean;
-  speaking: Set<string>;
+  // Quem está falando. Fica fora do estado do React: muda várias vezes por
+  // segundo e redesenhava o app inteiro a cada sílaba.
+  speaking: SpeakingStore;
   // Estado da conexão P2P por peerId (1.0.14): "connected"/"failed"/…,
   // estado ICE e se o áudio vem via relay (TURN) ou direto.
   peerConnStates: Record<string, PeerConnState>;
@@ -1952,7 +1968,7 @@ function useVoice(
   const [noiseAutoOff, setNoiseAutoOff] = useState(false);
   const [noiseCpuStats, setNoiseCpuStats] = useState<NoiseCpuStats | null>(null);
   const [sharing, setSharing] = useState(false);
-  const [speaking, setSpeaking] = useState<Set<string>>(new Set());
+  const [speaking] = useState(() => new SpeakingStore());
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   // Câmera/vídeo (1.0.12) + sessão de compartilhamento sem voz.
   const [videoOn, setVideoOn] = useState(false);
@@ -2297,6 +2313,7 @@ function useVoice(
   const audioHostRef = useRef<HTMLDivElement | null>(null);
   const selectedMicRef = useRef(selectedMicId);
   const joinInFlightRef = useRef(false);
+  const nextJoinRef = useRef<{ roomId: string; opts?: { audience?: boolean } } | null>(null);
   // Estado da conexão P2P por peer (1.0.14, diagnóstico visível): a UI
   // mostra por usuário se a conexão está conectando/conectada/falhou e
   // se o áudio vem via relay (TURN) ou direto — um par mudo por ICE
@@ -2395,7 +2412,9 @@ function useVoice(
       const servers = (res.iceServers ?? []) as unknown as RTCIceServer[];
       if (servers.length > 0) {
         iceServersRef.current = servers;
-        iceExpiresAtRef.current = res.expiresAt ?? 0;
+        // Só STUN não expira: guarda por 1 h, senão cada entrada na voz
+        // esperava esta consulta de novo.
+        iceExpiresAtRef.current = res.expiresAt ?? nowS + 3600;
       }
     } catch {
       /* sem TURN: segue só com STUN, como antes */
@@ -2405,6 +2424,19 @@ function useVoice(
   // createPeer não pode depender do syncPeers (dependência circular) —
   // a reconexão imediata passa por este ref.
   const beatNowRef = useRef<(() => void) | null>(null);
+  // Sinalização: caixa de saída agrupada, versão da presença conhecida e
+  // sala em que a entrada já terminou (só então a escuta começa).
+  const [sendSignal] = useState(() => createSignalOutbox(peerId, () => tokenRef.current ?? ""));
+  const presenceSeqRef = useRef(0);
+  const [voiceReadyRoomId, setVoiceReadyRoomId] = useState<string | null>(null);
+  // Quem apareceu depois de mim: quem chega é que faz a oferta. Se os dois
+  // ofertassem juntos, uma das ofertas teria de ser desfeita.
+  const arrivedAtRef = useRef<Map<string, number>>(new Map());
+  // Saída ainda a caminho do servidor: entrar de novo na mesma sala espera
+  // por ela, senão a saída atrasada apagaria a entrada nova.
+  const leavingRef = useRef<{ roomId: string; done: Promise<unknown> } | null>(null);
+  const audienceRef = useRef(false);
+  const lkRetryAtRef = useRef(0);
   const syncPeersRef = useRef<((list: Participant[]) => void) | null>(null);
 
   // Busca os servidores ICE (com TURN) ao logar, para a primeira entrada
@@ -2412,6 +2444,10 @@ function useVoice(
   useEffect(() => {
     if (!sessionToken) return;
     void ensureIceServers();
+    // Renova antes de vencer, para a entrada na voz nunca esperar por isto.
+    if (noiseModeRef.current === "rnnoise") preloadRnnoise();
+    const iv = window.setInterval(() => void ensureIceServers(), 5 * 60_000);
+    return () => window.clearInterval(iv);
   }, [sessionToken, ensureIceServers]);
 
   const ensureAudioCtx = () => {
@@ -3189,10 +3225,22 @@ function useVoice(
     (list: Participant[]) => {
       if (!lkConfigRef.current.configured) return;
       if (lkRef.current?.connected || lkJoiningRef.current) return;
+      const room = roomRef.current;
+      if (!room) return;
       // Câmera conta igual à tela: só com `sharing`, quem ligava a câmera
       // sem transmitir a tela não aparecia para ninguém.
-      if (!list.some((pt) => pt.peerId !== peerId && (pt.sharing || pt.video))) return;
-      void ensureLkRoom();
+      const needed = list.some((pt) => pt.peerId !== peerId && (pt.sharing || pt.video));
+      // Sem ninguém transmitindo, a conexão com o SFU já fica pronta: abrir
+      // só na hora da transmissão custava várias idas e voltas para quem
+      // transmite e para quem assiste. Se falhar, tenta de novo em 30 s.
+      // Chamada 1:1 não tem sala no SFU.
+      if (!needed && (room.startsWith("call-") || Date.now() < lkRetryAtRef.current)) return;
+      lkRetryAtRef.current = Date.now() + 30_000;
+      void (async () => {
+        // Já com direito de publicar, para transmitir sem reconectar.
+        if (!audienceRef.current && (await ensureLkRoom(room, true))) return;
+        if (needed && roomRef.current === room) await ensureLkRoom(room);
+      })();
     },
     [ensureLkRoom, peerId],
   );
@@ -3334,6 +3382,7 @@ function useVoice(
         makingOffer: false,
         polite: peerId > remoteId,
         micSender: null,
+        joinedAt: participantsRef.current.find((p) => p.peerId === remoteId)?.joinedAt ?? null,
         stateChannel: null,
         stateSent: false,
         videoSender: null,
@@ -3441,14 +3490,7 @@ function useVoice(
       pc.onicecandidate = (ev) => {
         const sig = sigRoom();
         if (ev.candidate && sig) {
-          void api.signalSend({
-            roomId: sig,
-            fromPeer: peerId,
-            toPeer: remoteId,
-            kind: "ice",
-            payload: JSON.stringify(ev.candidate.toJSON()),
-            token: tokenRef.current ?? "",
-          });
+          void sendSignal(sig, { toPeer: remoteId, kind: "ice", payload: JSON.stringify(ev.candidate.toJSON()) }).catch(() => undefined);
         }
       };
       pc.ontrack = (ev) => {
@@ -3551,14 +3593,7 @@ function useVoice(
           await applyLocalDescription(entry);
           if (pc.localDescription) {
             entry.lastOfferAt = Date.now();
-            await api.signalSend({
-              roomId: sig,
-              fromPeer: peerId,
-              toPeer: remoteId,
-              kind: "offer",
-              payload: JSON.stringify(pc.localDescription),
-              token: tokenRef.current ?? "",
-            });
+            await sendSignal(sig, { toPeer: remoteId, kind: "offer", payload: JSON.stringify(pc.localDescription) });
           }
         } catch {
           /* retried on next negotiation */
@@ -3740,11 +3775,13 @@ function useVoice(
             }
             await applyLocalDescription(entry);
             if (pc.localDescription) {
-              await api.signalSend({ roomId, fromPeer: peerId, toPeer: fromPeer, kind: "answer", payload: JSON.stringify(pc.localDescription), token: tokenRef.current ?? "" });
+              await sendSignal(roomId, { toPeer: fromPeer, kind: "answer", payload: JSON.stringify(pc.localDescription) });
             }
           } else {
             if (pc.signalingState === "have-local-offer") {
-              await pc.setRemoteDescription(desc);
+              const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
+              const sdp = entry.videoSender ? withVideoStartBitrate(desc.sdp ?? "", startKbpsFor(tier.bitrate)) : desc.sdp;
+              await pc.setRemoteDescription({ type: desc.type, sdp });
               // Drena os ICEs que chegaram antes da resposta.
               for (const c of entry.pendingIce.splice(0)) {
                 try { await pc.addIceCandidate(c); } catch { /* stale */ }
@@ -3795,10 +3832,15 @@ function useVoice(
   );
 
   const syncPeers = useCallback(
-    (list: Participant[]) => {
+    (list: Participant[], opts?: { create?: boolean }) => {
       const others = list.filter((p) => p.peerId !== peerId);
       for (const p of others) {
+        // Quem acabou de chegar é que oferta. Só crio a conexão daqui se a
+        // oferta dele não vier.
+        const waitOffer = opts?.create === false || Date.now() - (arrivedAtRef.current.get(p.peerId) ?? 0) < 2500;
+        if (waitOffer && !pcsRef.current.has(p.peerId)) continue;
         const entry = createPeer(p.peerId);
+        entry.joinedAt ??= p.joinedAt ?? null;
         // 1.0.7.1: a mídia vai para quem está na presença da voz — aqui
         // o peer é conhecido (está na lista), então anexa na hora.
         // Transmitindo pelo SFU, a tela NÃO vai também pela malha: eram
@@ -3819,6 +3861,36 @@ function useVoice(
       }
     },
     [applyPeerVolume, attachMedia, closePeer, createPeer, peerId, sendLiveStateTo],
+  );
+
+  // Aplica uma lista de presença vinda do servidor (entrada, heartbeat ou
+  // aviso na hora). Devolve false se ela é mais velha que a já aplicada:
+  // uma resposta atrasada fecharia a conexão de quem acabou de entrar.
+  const applyPresence = useCallback(
+    (res: Omit<VoicePresence, "present">, source: "join" | "beat" | "push") => {
+      if (res.presenceSeq !== undefined) {
+        if (res.presenceSeq < presenceSeqRef.current) return false;
+        presenceSeqRef.current = res.presenceSeq;
+      }
+      const known = prevParticipantsRef.current;
+      if (source === "join" || !known) arrivedAtRef.current.clear();
+      for (const p of res.participants) {
+        const entry = pcsRef.current.get(p.peerId);
+        const cameBack = Boolean(entry?.joinedAt && p.joinedAt && entry.joinedAt !== p.joinedAt);
+        // Saiu e voltou: a conexão antiga morreu do outro lado, e a oferta
+        // nova não pode cair nela.
+        if (cameBack) closePeer(p.peerId);
+        if (source !== "join" && known && (cameBack || !known.some((k) => k.peerId === p.peerId))) {
+          arrivedAtRef.current.set(p.peerId, Date.now());
+        }
+      }
+      handleParticipantChange(res.participants);
+      setVoiceStartedAt(res.startedAt);
+      syncPeers(res.participants, { create: source !== "push" });
+      maybeJoinLkWatch(res.participants);
+      return true;
+    },
+    [closePeer, handleParticipantChange, maybeJoinLkWatch, syncPeers],
   );
 
   // Espelho do syncPeers (ver createPeer): a reconexão imediata após
@@ -3852,14 +3924,7 @@ function useVoice(
           await applyLocalDescription(entry);
         }
         if (pc.localDescription) {
-          await api.signalSend({
-            roomId: sig,
-            fromPeer: peerId,
-            toPeer: remoteId,
-            kind: "offer",
-            payload: JSON.stringify(pc.localDescription),
-            token: tokenRef.current ?? "",
-          });
+          await sendSignal(sig, { toPeer: remoteId, kind: "offer", payload: JSON.stringify(pc.localDescription) });
         }
       } catch {
         /* próximo ciclo tenta de novo */
@@ -3884,14 +3949,7 @@ function useVoice(
       if (!sig) return;
       entry.lastOfferAt = Date.now();
       try {
-        await api.signalSend({
-          roomId: sig,
-          fromPeer: peerId,
-          toPeer: remoteId,
-          kind: "offer",
-          payload: JSON.stringify(entry.pc.localDescription),
-          token: tokenRef.current ?? "",
-        });
+        await sendSignal(sig, { toPeer: remoteId, kind: "offer", payload: JSON.stringify(entry.pc.localDescription) });
       } catch {
         /* próximo ciclo tenta de novo */
       }
@@ -3966,14 +4024,16 @@ function useVoice(
       const roomId = roomRef.current;
       roomRef.current = null;
       setVoiceRoomId(null);
+      setVoiceReadyRoomId(null);
       // Plateia de palco (1.0.16 — Pacote 9, P1-3): sair da voz limpa
       // o modo plateia (o próximo join decide de novo).
       setAudience(false);
+      audienceRef.current = false;
       prevParticipantsRef.current = null;
       participantsRef.current = [];
       setParticipants([]);
       setVoiceStartedAt(null);
-      setSpeaking(new Set());
+      speaking.set(new Set());
       if (keepScreen) {
         // Para a NOSSA tela (se estávamos transmitindo), mas mantém a
         // tela remota, a conexão P2P com quem transmite e a sala SFU.
@@ -4037,17 +4097,17 @@ function useVoice(
       // no heartbeat), não há leave para avisar — e chamar o voiceLeave
       // apagaria sinais pendentes (ex. o move que chegou junto).
       if (roomId && leaveServer) {
-        try {
-          await api.voiceLeave({ roomId, peerId, token: tokenRef.current ?? "" });
-        } catch {
-          /* presence expires on its own */
-        }
+        // Se a rede falhar, a presença expira sozinha.
+        const done = api.voiceLeave({ roomId, peerId, token: tokenRef.current ?? "" }).catch(() => undefined);
+        leavingRef.current = { roomId, done };
+        await done;
       }
     },
     [clearRemoteScreens, closePeer, peerId, stopLocalMic, stopShareInternal],
   );
 
   const leave = useCallback(async () => {
+    nextJoinRef.current = null;
     // Sair da voz com uma tela remota no ar: vira espectador em vez de
     // matar a transmissão — o microfone e a presença acabam, a tela fica.
     // 1.0.7.1b: a lista crua (remoteScreensRef), não a tela efetiva —
@@ -4162,14 +4222,7 @@ function useVoice(
           const offer = await entry.pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: false });
           await entry.pc.setLocalDescription(offer);
           if (entry.pc.localDescription) {
-            await api.signalSend({
-              roomId,
-              fromPeer: peerId,
-              toPeer: sharerPeerId,
-              kind: "offer",
-              payload: JSON.stringify(entry.pc.localDescription),
-              token: tokenRef.current ?? "",
-            });
+            await sendSignal(roomId, { toPeer: sharerPeerId, kind: "offer", payload: JSON.stringify(entry.pc.localDescription) });
           }
         } finally {
           entry.makingOffer = false;
@@ -4268,13 +4321,20 @@ function useVoice(
     }
     attempts.push({ audio: processed });
     attempts.push({ audio: true });
-    const devices = await refreshMicDevices();
-    for (const d of devices) {
-      if (!d.deviceId || d.deviceId === "default" || d.deviceId === selected) continue;
-      attempts.push({ audio: { deviceId: { exact: d.deviceId } } });
-    }
     let lastError: unknown = null;
-    for (const constraints of attempts) {
+    let swept = false;
+    for (let i = 0; ; i += 1) {
+      // Só lista os outros microfones se os primeiros não abrirem: listar
+      // antes atrasava toda entrada na voz.
+      if (i >= attempts.length && !swept) {
+        swept = true;
+        for (const d of await refreshMicDevices()) {
+          if (!d.deviceId || d.deviceId === "default" || d.deviceId === selected) continue;
+          attempts.push({ audio: { deviceId: { exact: d.deviceId } } });
+        }
+      }
+      const constraints = attempts[i];
+      if (!constraints) break;
       try {
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
         if (stream.getAudioTracks().length === 0) {
@@ -4427,10 +4487,8 @@ function useVoice(
     return true;
   }, [acquirePublishedMic, applyMicEnabled, attachAnalyser, peerId]);
 
-  const join = useCallback(
+  const enterVoice = useCallback(
     async (roomId: string, opts?: { audience?: boolean }) => {
-      if (roomRef.current === roomId || joinInFlightRef.current) return;
-      joinInFlightRef.current = true;
       setMicError(null);
       setMicDetail(null);
       // Assistindo à tela desta mesma sala? A tela continua: a conexão
@@ -4448,6 +4506,12 @@ function useVoice(
       const icePromise = ensureIceServers();
       const asAudience = opts?.audience === true;
       setAudience(asAudience);
+      audienceRef.current = asAudience;
+      const enterRoom = async () => {
+        if (leavingRef.current?.roomId === roomId) await leavingRef.current.done;
+        return api.voiceJoin({ roomId, peerId, displayName: selfName, pawn: selfPawn, token: tokenRef.current ?? "" });
+      };
+      let entering: ReturnType<typeof enterRoom> | null = null;
       // O stream do microfone vive fora do if/else — o catch do join
       // para o stream quando a entrada falha (só existe no caminho
       // com microfone; plateia fica null).
@@ -4468,10 +4532,17 @@ function useVoice(
       if (!stream || !micLive) {
         if (stream) stopLocalMic();
         setJoining(true);
+        // Com o microfone já liberado, avisa o servidor enquanto ele abre
+        // (abrir leva algumas centenas de ms). Sem a permissão, espera: a
+        // pessoa apareceria na sala com a pergunta ainda na tela.
+        if (await micPermissionGranted()) {
+          entering = enterRoom();
+          entering.catch(() => undefined);
+        }
         stream = await acquirePublishedMic();
         setJoining(false);
         if (!stream) {
-          joinInFlightRef.current = false;
+          void entering?.then(() => api.voiceLeave({ roomId, peerId, token: tokenRef.current ?? "" })).catch(() => undefined);
           return;
         }
         localStreamRef.current = stream;
@@ -4502,25 +4573,24 @@ function useVoice(
       roomRef.current = roomId;
       setVoiceRoomId(roomId);
       try {
-        const res = await api.voiceJoin({ roomId, peerId, displayName: selfName, pawn: selfPawn, token: tokenRef.current ?? "" });
+        const res = await (entering ?? enterRoom());
+        // 1.0.14: os peers são criados com os ICE servers (STUN + TURN)
+        // — aguarda a busca antes do syncPeers.
+        await icePromise;
+        // Saiu (ou foi para outra sala) enquanto a entrada ia e voltava.
+        if (roomRef.current !== roomId) {
+          return;
+        }
         // 1.0.7.1b: nova geração da sala + avanço do cursor de sinais —
         // descarta sinais antigos endereçados a este peerId (o peerId
         // persiste em sessionStorage): sem isto o primeiro poll do
         // rejoin/reload reprocessava ofertas/ICE obsoletos.
         roomGenerationRef.current += 1;
-        try {
-          const primed = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current, token: tokenRef.current ?? "" });
-          for (const s of primed.signals) lastSignalRef.current = Math.max(lastSignalRef.current, s.id);
-        } catch {
-          /* o poll normal do heartbeat cobre */
-        }
-        handleParticipantChange(res.participants);
-        setVoiceStartedAt(res.startedAt ?? null);
-        // 1.0.14: os peers são criados com os ICE servers (STUN + TURN)
-        // — aguarda a busca antes do syncPeers.
-        await icePromise;
-        syncPeers(res.participants);
-        maybeJoinLkWatch(res.participants);
+        lastSignalRef.current = Math.max(lastSignalRef.current, res.signalCursor ?? 0);
+        presenceSeqRef.current = 0;
+        lkRetryAtRef.current = 0;
+        applyPresence(res, "join");
+        setVoiceReadyRoomId(roomId);
         refreshEffectiveRemoteScreen();
         if (watchingSameRoom) {
           // A tela que assistíamos agora vem pela chamada: sai do modo
@@ -4538,9 +4608,30 @@ function useVoice(
         else stream?.getTracks().forEach((t) => t.stop());
         notify("Não foi possível entrar na voz agora. Verifique sua conexão e tente de novo.");
       }
-      joinInFlightRef.current = false;
     },
     [acquirePublishedMic, attachAnalyser, closePeer, ensureIceServers, handleParticipantChange, maybeJoinLkWatch, notify, peerId, refreshEffectiveRemoteScreen, selfName, selfPawn, stopLocalMic, stopWatching, syncPeers, teardownRoom],
+  );
+
+  // Uma entrada por vez. Clique em outro canal no meio de uma entrada não se
+  // perde: vale o último canal pedido.
+  const join = useCallback(
+    async (roomId: string, opts?: { audience?: boolean }) => {
+      if (joinInFlightRef.current) {
+        nextJoinRef.current = { roomId, opts };
+        return;
+      }
+      if (roomRef.current === roomId) return;
+      joinInFlightRef.current = true;
+      try {
+        await enterVoice(roomId, opts);
+      } finally {
+        joinInFlightRef.current = false;
+        const next = nextJoinRef.current;
+        nextJoinRef.current = null;
+        if (next && next.roomId !== roomRef.current) void joinRef.current?.(next.roomId, next.opts);
+      }
+    },
+    [enterVoice],
   );
 
   // Sinais "move"/"disconnect" (1.0.6): o handleSignal fala com join/leave
@@ -4635,10 +4726,7 @@ function useVoice(
             void teardownRoom(true, false, false);
             return;
           }
-          handleParticipantChange(res.participants);
-          setVoiceStartedAt(res.startedAt ?? null);
-          syncPeers(res.participants);
-          maybeJoinLkWatch(res.participants);
+          applyPresence(res, "beat");
           // Watchdog de negociação travada (1.0.7, Bug 2): peer na sala
           // cuja conexão nunca saiu de "new" (oferta perdida no rejoin)
           // ou cuja oferta local espera resposta há mais de 8 s — sem
@@ -4662,27 +4750,13 @@ function useVoice(
           }
         }
       } catch {
-        /* next heartbeat retries */
+        // O servidor pode ter reiniciado: a próxima lista vale, seja qual
+        // for a versão dela. O próximo heartbeat tenta de novo.
+        presenceSeqRef.current = 0;
       }
     };
     beatNowRef.current = () => void beat();
     const hb = window.setInterval(beat, 4000);
-    const sp = window.setInterval(async () => {
-      if (roomRef.current !== roomId) return;
-      try {
-        // 1.0.14: poll de 600 ms (era 1200 ms) — a troca de oferta/
-        // resposta/ICE passa por aqui nos dois sentidos, então cada
-        // 600 ms a menos por perna corta ~1,2 s da entrada na voz e da
-        // troca de sala. O poll é um POST pequeno; o custo é aceitável.
-        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current, token: tokenRef.current ?? "" });
-        for (const sig of res.signals) {
-          lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
-          void handleSignal(roomId, sig.fromPeer, sig.kind, sig.payload);
-        }
-      } catch {
-        /* next poll retries */
-      }
-    }, 600);
     // Anel verde de quem fala: lê a cada 100 ms e segura 250 ms depois do
     // último som, para não piscar entre sílabas.
     const heardAt = new Map<string, number>();
@@ -4696,18 +4770,49 @@ function useVoice(
         if (avg > 18) heardAt.set(key, now);
         if (now - (heardAt.get(key) ?? -Infinity) < 250) next.add(key);
       });
-      setSpeaking((prev) => {
-        if (prev.size === next.size && Array.from(next).every((k) => prev.has(k))) return prev;
-        return next;
-      });
+      speaking.set(next);
     }, 100);
     return () => {
       beatNowRef.current = null;
       window.clearInterval(hb);
-      window.clearInterval(sp);
       window.clearInterval(speak);
     };
   }, [voiceRoomId, peerId, closePeer, handleParticipantChange, handleSignal, maybeJoinLkWatch, notify, renegotiatePeer, resendOffer, syncPeers, teardownRoom]);
+
+  // Escuta da sala: ofertas, respostas, candidatos e mudanças de presença
+  // chegam assim que o servidor as tem.
+  const applyPresenceRef = useRef(applyPresence);
+  applyPresenceRef.current = applyPresence;
+  const handleSignalRef = useRef(handleSignal);
+  handleSignalRef.current = handleSignal;
+  useEffect(() => {
+    if (!voiceReadyRoomId) return;
+    const roomId = voiceReadyRoomId;
+    return listenSignals({
+      roomId,
+      peerId,
+      token: () => tokenRef.current ?? "",
+      cursor: lastSignalRef,
+      presenceSeq: presenceSeqRef,
+      onPresence: (presence) => {
+        if (roomRef.current !== roomId) return;
+        // Saí da presença no servidor (expulso, movido, chamada encerrada):
+        // o heartbeat confirma e fecha a chamada.
+        if (presence.present) {
+          applyPresenceRef.current(presence, "push");
+          return;
+        }
+        // Anota a versão: sem isso a consulta voltaria na hora, em laço, até
+        // o heartbeat responder.
+        presenceSeqRef.current = Math.max(presenceSeqRef.current, presence.presenceSeq ?? 0);
+        beatNowRef.current?.();
+      },
+      onSignal: (sig) => handleSignalRef.current(roomId, sig.fromPeer, sig.kind, sig.payload),
+      onError: () => {
+        presenceSeqRef.current = 0;
+      },
+    });
+  }, [voiceReadyRoomId, peerId]);
 
   // Mudo, ensurdecer, tela ou câmera mudou: avisa os peers pelo canal
   // direto e o servidor por um heartbeat extra (quem está fora da chamada
@@ -4730,20 +4835,16 @@ function useVoice(
     if (!spectating || voiceRoomId) return;
     const roomId = spectateRoomId;
     if (!roomId) return;
-    const iv = window.setInterval(async () => {
-      if (spectateRoomRef.current !== roomId) return;
-      try {
-        const res = await api.signalPoll({ roomId, peerId, sinceId: lastSignalRef.current, token: tokenRef.current ?? "" });
-        for (const sig of res.signals) {
-          lastSignalRef.current = Math.max(lastSignalRef.current, sig.id);
-          void handleSignal(roomId, sig.fromPeer, sig.kind, sig.payload);
-        }
-      } catch {
-        /* próximo poll tenta de novo */
-      }
-    }, 1200);
-    return () => window.clearInterval(iv);
-  }, [spectating, spectateRoomId, voiceRoomId, peerId, handleSignal]);
+    return listenSignals({
+      roomId,
+      peerId,
+      token: () => tokenRef.current ?? "",
+      cursor: lastSignalRef,
+      onSignal: (sig) => {
+        if (spectateRoomRef.current === roomId) handleSignalRef.current(roomId, sig.fromPeer, sig.kind, sig.payload);
+      },
+    });
+  }, [spectating, spectateRoomId, voiceRoomId, peerId]);
 
   // Espectador: descobre quem COMEÇOU a transmitir depois que entramos
   // (1.0.7) — antes o espectador só conectava em quem já transmitia na
@@ -7914,6 +8015,16 @@ export function App() {
   // quem está na voz, quem transmite nem o palco: a presença, os
   // transmissores e a live fechada "só para mim" seguem a sala DA VOZ.
   const voiceContextRoomId = shareRoomId;
+  // Alguém entrou, saiu ou começou a transmitir em qualquer canal do grupo:
+  // atualiza a lista de canais na hora, sem esperar o ciclo de 8 s.
+  const watchedGroupId = group?.unlocked ? group.id : null;
+  useEffect(() => {
+    if (!sessionToken || !watchedGroupId) return;
+    return listenVoiceActivity(watchedGroupId, sessionToken, () => {
+      void queryClient.invalidateQueries({ queryKey: ["state"] });
+      void queryClient.invalidateQueries({ queryKey: ["voice-participants"] });
+    });
+  }, [sessionToken, watchedGroupId, queryClient]);
   const stageMinimized = view !== "voice" || (openVoiceRoomId !== null && openVoiceRoomId !== voiceContextRoomId);
   const presenceQuery = useQuery({
     queryKey: ["voice-participants", voiceContextRoomId],
@@ -10908,14 +11019,13 @@ export function App() {
               const isMe = isCurrentVoice && p.peerId === voice.peerId;
               const muted = isMe ? voice.muted : p.muted;
               const deafened = isMe ? voice.deafened : Boolean(p.deafened);
-              const speakingNow = isCurrentVoice && voice.speaking.has(p.peerId) && !muted;
               const member = memberForParticipant(p);
               const name = member ? displayNameOf(member) : p.displayName;
               const src = voiceAvatarSrc(isMe ? profile.avatarUrl : (member?.avatarUrl ?? null), member?.userId ?? p.userId ?? p.peerId, p.pawn);
               const conn = isCurrentVoice && !isMe ? voice.peerConnStates[p.peerId] : undefined;
               return (
+                <WhileSpeaking key={p.peerId} store={voice.speaking} id={isCurrentVoice && !muted ? p.peerId : null}>{(speakingNow) => (
                 <div
-                  key={p.peerId}
                   role="listitem"
                   data-voice-user={name}
                   data-speaking={speakingNow ? "1" : "0"}
@@ -10939,6 +11049,7 @@ export function App() {
                   {deafened && <span title="Áudio desativado"><IconHeadphonesOff className="w-4 h-4" /></span>}
                   {p.sharing && <span className="px-1.5 h-4 rounded-full bg-[var(--danger)] text-white text-[10px] font-bold leading-4 shrink-0">AO VIVO</span>}
                 </div>
+                )}</WhileSpeaking>
               );
             })}
           </div>
@@ -11073,7 +11184,9 @@ export function App() {
         <button type="button" onClick={openOwnProfile} title="Seu perfil e status" aria-label="Ver seu perfil" className="min-w-0 flex-1 h-10 min-h-0 px-0.5 rounded flex items-center gap-2 text-left hover:bg-[var(--hover)]">
           <span className="relative shrink-0">
             {src ? (
-              <img src={src} alt="" className={`w-8 h-8 rounded-full object-cover ${voice.voiceRoomId && voice.speaking.has(voice.peerId) && !voice.muted ? "speaking-ring-sm" : ""}`} />
+              <WhileSpeaking store={voice.speaking} id={voice.voiceRoomId && !voice.muted ? voice.peerId : null}>
+                {(on) => <img src={src} alt="" className={`w-8 h-8 rounded-full object-cover ${on ? "speaking-ring-sm" : ""}`} />}
+              </WhileSpeaking>
             ) : (
               <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-white flex items-center justify-center text-sm font-semibold">{account.displayName.charAt(0).toUpperCase()}</span>
             )}
@@ -11167,7 +11280,6 @@ export function App() {
     const live = voiceViewLive && Boolean(voice.voiceRoomId);
     const muted = isMe ? voice.muted : pp.muted;
     const deafened = isMe ? voice.deafened : Boolean(pp.deafened);
-    const speakingNow = live && voice.speaking.has(pp.peerId) && !muted;
     const cam = isMe ? (voice.videoOn ? voice.localVideoStream : null) : (voice.remoteCameras.find((c) => c.peerId === pp.peerId)?.stream ?? null);
     const pm = memberForParticipant(pp);
     const pName = isMe ? account.displayName : pm ? displayNameOf(pm) : pp.displayName;
@@ -11175,8 +11287,8 @@ export function App() {
     const conn = isMe || !live ? undefined : voice.peerConnStates[pp.peerId];
     const hiddenScreen = pp.sharing && !isMe && !screenTiles.some((s) => s.peerId === pp.peerId);
     return (
+      <WhileSpeaking key={`person-${pp.peerId}`} store={voice.speaking} id={live && !muted ? pp.peerId : null}>{(speakingNow) => (
       <div
-        key={`person-${pp.peerId}`}
         data-call-tile="person"
         data-speaking={speakingNow ? "1" : "0"}
         className={`relative aspect-video rounded-lg overflow-hidden flex items-center justify-center ${size}`}
@@ -11230,6 +11342,7 @@ export function App() {
           <span className="truncate">{pName}</span>
         </span>
       </div>
+      )}</WhileSpeaking>
     );
   };
 
