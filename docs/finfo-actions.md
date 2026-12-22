@@ -1337,13 +1337,31 @@ Stores one WebRTC signaling message (offer, answer or ICE candidate) for another
 
 **Resposta:** Esquema `okResponse` (definido em `server/src/actions.ts`).
 
+### `signalSendBatch`
+
+Stores several WebRTC signaling messages at once (offers, answers and ICE candidates), possibly for different peers in the same voice room. Same rules as signalSend.
+
+**Args:** `roomId`: string (min 1) — obrigatório; `fromPeer`: string (min 1, max 80) — obrigatório; `signals`: array (1 a 100) de `{ toPeer, kind: "offer" | "answer" | "ice", payload }` — obrigatório; `token`: string (min 1, max 200) — obrigatório.
+
+**Resposta:** Esquema `okResponse` (definido em `server/src/actions.ts`).
+
 ### `signalPoll`
 
-Returns WebRTC signaling messages addressed to this peer in a voice room since the given signal id. Only group members.
+Returns WebRTC signaling messages addressed to this peer in a voice room since the given signal id. With `waitMs`, holds the request until a signal arrives or the room's presence changes. Only group members.
 
-**Args:** `roomId`: string (min 1) — obrigatório; `peerId`: string (min 1, max 80) — obrigatório; `sinceId`: number (int, min 0) — obrigatório; `token`: string (min 1, max 200) — obrigatório.
+**Args:** `roomId`: string (min 1) — obrigatório; `peerId`: string (min 1, max 80) — obrigatório; `sinceId`: number (int, min 0) — obrigatório; `token`: string (min 1, max 200) — obrigatório; `waitMs`: number (0 a 8000) — opcional; `presenceSeq`: number — opcional.
 
-**Resposta:** Objeto com: `signals`.
+Sem `waitMs`, responde na hora e apaga o que entregou. Com `waitMs`, o sinal só é apagado quando a consulta seguinte o confirma pelo `sinceId`.
+
+**Resposta:** Objeto com: `signals`; `presence` (esquema `participantsResponse`), só quando a presença mudou desde `presenceSeq`.
+
+### `voiceActivity`
+
+Holds the request until someone joins, leaves or changes state in any voice room of the group, so the channel list updates right away. Only group members.
+
+**Args:** `groupId`: string (min 1) — obrigatório; `seq`: number — opcional; `waitMs`: number (0 a 8000) — obrigatório; `token`: string (min 1, max 200) — obrigatório.
+
+**Resposta:** Objeto com: `seq`.
 
 ### `getIceServers`
 

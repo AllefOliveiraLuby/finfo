@@ -5,7 +5,7 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "./space-sdk-shim";
 import { createHash } from "node:crypto";
 import { db } from "./db";
-import { and, asc, desc, eq, gt, inArray, isNull, like, lt, max, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, like, lt, lte, max, ne, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import {
   BOT_TOKEN_TTL_MS,
@@ -48,6 +48,18 @@ import {
 } from "./lgpd";
 
 import { getIceServers } from "./livekit";
+import {
+  addWaited,
+  bumpPresence,
+  clearJoined,
+  joinedAtOf,
+  markJoined,
+  notifySignal,
+  openPeerWaiter,
+  openRoomsWaiter,
+  presenceSeq,
+  VOICE_WAIT_MAX_MS,
+} from "./voice-bus";
 
 const VOICE_STALE_MS = 25_000;
 
@@ -1779,6 +1791,7 @@ async function deleteGroupCascade(groupId: string): Promise<void> {
   if (roomIds.length > 0) {
     await db.delete(schema.messages).where(inArray(schema.messages.roomId, roomIds));
     await db.delete(schema.voiceParticipants).where(inArray(schema.voiceParticipants.roomId, roomIds));
+    roomIds.forEach(bumpPresence);
     await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.roomId, roomIds));
     await db.delete(schema.typingIndicators).where(inArray(schema.typingIndicators.roomId, roomIds));
     await db.delete(schema.userRoomSettings).where(inArray(schema.userRoomSettings.roomId, roomIds));
@@ -3356,7 +3369,11 @@ async function removeMemberFromGroup(userId: string, groupId: string): Promise<v
   if (!member) return;
   const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, groupId))).map((r) => r.id);
   if (roomIds.length > 0) {
-    await db.delete(schema.voiceParticipants).where(and(inArray(schema.voiceParticipants.roomId, roomIds), eq(schema.voiceParticipants.userId, userId)));
+    const gone = await db
+      .delete(schema.voiceParticipants)
+      .where(and(inArray(schema.voiceParticipants.roomId, roomIds), eq(schema.voiceParticipants.userId, userId)))
+      .returning({ roomId: schema.voiceParticipants.roomId });
+    gone.forEach((row) => bumpPresence(row.roomId));
     await db
       .delete(schema.userRoomSettings)
       .where(and(eq(schema.userRoomSettings.userId, userId), inArray(schema.userRoomSettings.roomId, roomIds)));
@@ -4157,6 +4174,7 @@ async function freshParticipants(ctx: Ctx, roomId: string) {
       sharing: r.sharing === 1,
       video: r.video === 1,
       userId: r.userId ?? null,
+      ...(joinedAtOf(roomId, r.peerId) !== null ? { joinedAt: joinedAtOf(roomId, r.peerId) ?? undefined } : {}),
     }));
 }
 
@@ -4193,6 +4211,9 @@ const participantShape = z.object({
   sharing: z.boolean(),
   video: z.boolean(),
   userId: z.string().nullable(),
+  // Instante da entrada atual: muda quando a pessoa sai e volta. Ausente
+  // sem registro (servidor reiniciou no meio da chamada).
+  joinedAt: z.number().optional(),
 });
 const participantsResponse = z.object({
   participants: z.array(participantShape),
@@ -4200,6 +4221,9 @@ const participantsResponse = z.object({
   // Início da sessão de voz da sala (1.0.16 — Pacote 5): epoch ms do
   // primeiro join; null sem chamada ativa ou sem registro real.
   startedAt: z.number().nullable(),
+  // Versão desta lista: o cliente descarta uma resposta mais velha que a
+  // que já tem.
+  presenceSeq: z.number().optional(),
 });
 
 // 1.0.7.1 — vínculo peer ↔ conta: um peerId só pode ser usado por quem
@@ -9577,7 +9601,10 @@ export const Actions = {
       displayName: z.string().min(1).max(80),
       token: z.string().min(1).max(200),
     }),
-    response: participantsResponse,
+    // signalCursor: maior sinal que já existia para este peer antes de ele
+    // entrar. O cliente começa a ouvir depois dele, sem uma ida extra ao
+    // servidor só para descartar o que era da sessão anterior.
+    response: participantsResponse.extend({ signalCursor: z.number().optional() }),
     async handler(ctx, args) {
             const user = await requireUser(ctx, args.token);
       const { groupId } = await requireVoiceAccess(user.id, args.roomId);
@@ -9636,6 +9663,10 @@ export const Actions = {
             inArray(schema.voiceSignals.kind, ["offer", "answer", "ice"]),
           ),
         );
+      const lastSignal = await db
+        .select({ id: max(schema.voiceSignals.id) })
+        .from(schema.voiceSignals)
+        .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId)));
       await db
         .insert(schema.voiceParticipants)
         .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, muted: 0, sharing: 0, video: 0, lastSeen: now, userId: user.id })
@@ -9659,7 +9690,16 @@ export const Actions = {
         const othersFresh = freshBefore.some((r) => r.peerId !== args.peerId && r.lastSeen >= now - VOICE_STALE_MS);
         if (!othersFresh) voiceSessionStartedAt.set(args.roomId, now);
       }
-      return { participants: await freshParticipants(ctx, args.roomId), present: true, startedAt: voiceSessionStartedAt.get(args.roomId) ?? null };
+      markJoined(args.roomId, args.peerId);
+      bumpPresence(args.roomId);
+      const seq = presenceSeq(args.roomId);
+      return {
+        participants: await freshParticipants(ctx, args.roomId),
+        present: true,
+        startedAt: voiceSessionStartedAt.get(args.roomId) ?? null,
+        presenceSeq: seq,
+        signalCursor: lastSignal[0]?.id ?? 0,
+      };
     },
   }),
 
@@ -9690,11 +9730,22 @@ export const Actions = {
           .update(schema.voiceParticipants)
           .set({ lastSeen: Date.now(), muted: args.muted ? 1 : 0, sharing: args.sharing ? 1 : 0, video: args.video ? 1 : 0, userId: user.id })
           .where(and(eq(schema.voiceParticipants.roomId, args.roomId), eq(schema.voiceParticipants.peerId, args.peerId)));
+        const flags = [args.muted, args.sharing, args.video === true].map(Number);
+        const changed = [row.muted, row.sharing, row.video].some((v, i) => v !== flags[i]);
+        // Voltou depois de sumir da lista por falta de heartbeat.
+        const returned = row.lastSeen < Date.now() - VOICE_STALE_MS;
+        if (changed || returned) bumpPresence(args.roomId);
         // 1.0.16 (P1-10): estar na voz é atividade — alimenta o prune.
         const room = (await db.select().from(schema.rooms).where(eq(schema.rooms.id, args.roomId)))[0];
         if (room) await touchMemberSeen(user.id, room.groupId);
       }
-      return { participants: await freshParticipants(ctx, args.roomId), present: row !== null, startedAt: await freshVoiceSessionStart(args.roomId) };
+      const seq = presenceSeq(args.roomId);
+      return {
+        participants: await freshParticipants(ctx, args.roomId),
+        present: row !== null,
+        startedAt: await freshVoiceSessionStart(args.roomId),
+        presenceSeq: seq,
+      };
     },
   }),
 
@@ -9718,6 +9769,8 @@ export const Actions = {
       await db
         .delete(schema.voiceSignals)
         .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId)));
+      clearJoined(args.roomId, args.peerId);
+      bumpPresence(args.roomId);
       // Início da sessão de voz (1.0.16 — Pacote 5): se a sala
       // esvaziou, a sessão acabou — o próximo join abre outra.
       await freshVoiceSessionStart(args.roomId);
@@ -9885,50 +9938,170 @@ export const Actions = {
         payload: args.payload,
         createdAt: Date.now(),
       });
+      notifySignal(args.roomId, args.toPeer);
       return { ok: true as const };
     },
   }),
 
   signalPoll: defineAction({
-    description: "Returns WebRTC signaling messages addressed to this peer in a voice room since the given signal id. Only group members.",
-    request: z.object({ roomId: z.string().min(1), peerId: z.string().min(1).max(80), sinceId: z.number().int().min(0), token: z.string().min(1).max(200) }),
+    description: "Returns WebRTC signaling messages addressed to this peer in a voice room since the given signal id. With waitMs, holds the request until a signal arrives or the room's presence changes. Only group members.",
+    request: z.object({
+      roomId: z.string().min(1),
+      peerId: z.string().min(1).max(80),
+      sinceId: z.number().int().min(0),
+      token: z.string().min(1).max(200),
+      // Segura a resposta até haver novidade. Sem ele, responde na hora.
+      waitMs: z.number().int().min(0).max(VOICE_WAIT_MAX_MS).optional(),
+      // Versão da presença que o cliente já tem: se mudou, a lista nova
+      // volta junto em "presence".
+      presenceSeq: z.number().optional(),
+    }),
     response: z.object({
       signals: z.array(
         z.object({ id: z.number(), fromPeer: z.string(), kind: z.string(), payload: z.string() }),
       ),
+      presence: participantsResponse.optional(),
     }),
     async handler(ctx, args) {
-            const user = await requireUser(ctx, args.token);
-      const { groupId } = await requireVoiceAccess(user.id, args.roomId);
-      // 1.0.16 (P0-1): ler os sinais exige Ver canal. Chamadas 1:1 não
-      // têm canal.
-      if (groupId !== null) {
-        await requireChannelPermission(user.id, args.roomId, "viewChannel", "ver quem está na voz desta sala");
+      const signalsForMe = and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId));
+      // Refeita depois de cada espera: quem perdeu o acesso enquanto
+      // esperava não recebe mais nada da sala.
+      const authorize = async () => {
+        const user = await requireUser(ctx, args.token);
+        const { groupId } = await requireVoiceAccess(user.id, args.roomId);
+        // 1.0.16 (P0-1): ler os sinais exige Ver canal. Chamadas 1:1 não
+        // têm canal.
+        if (groupId !== null) {
+          await requireChannelPermission(user.id, args.roomId, "viewChannel", "ver quem está na voz desta sala");
+        }
+        // 1.0.7.1: só o dono do peer lê os sinais dele (o SDP carrega
+        // ice-ufrag/ice-pwd). Espectador não tem linha de presença — passa
+        // quando não há linha para o peerId.
+        const row = await ownVoicePeerRow(args.roomId, args.peerId);
+        assertOwnPeer(row, user.id);
+        return row;
+      };
+      const read = () =>
+        db
+          .select()
+          .from(schema.voiceSignals)
+          .where(and(signalsForMe, gt(schema.voiceSignals.id, args.sinceId)))
+          .orderBy(asc(schema.voiceSignals.id))
+          .limit(100);
+      const shape = (rows: Awaited<ReturnType<typeof read>>) =>
+        rows.map((r) => ({ id: r.id, fromPeer: r.fromPeer, kind: r.kind, payload: r.payload }));
+
+      let row = await authorize();
+      if (args.waitMs === undefined) {
+        const rows = await read();
+        // 1.0.7.1: o sinal entregue é apagado — a tabela não cresce sem
+        // fim e o poll não varre lixo antigo. O cursor do cliente
+        // (sinceId) já avançou para o maior id visto.
+        if (rows.length > 0) {
+          await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.id, rows.map((r) => r.id)));
+        }
+        return { signals: shape(rows) };
       }
-      // 1.0.7.1: só o dono do peer lê os sinais dele (o SDP carrega
-      // ice-ufrag/ice-pwd). Espectador não tem linha de presença — passa
-      // quando não há linha para o peerId.
-      const row = await ownVoicePeerRow(args.roomId, args.peerId);
-      assertOwnPeer(row, user.id);
-      const rows = await db
-        .select()
-        .from(schema.voiceSignals)
-        .where(
-          and(
-            eq(schema.voiceSignals.roomId, args.roomId),
-            eq(schema.voiceSignals.toPeer, args.peerId),
-            gt(schema.voiceSignals.id, args.sinceId),
-          ),
+
+      // Com espera, o sinal só é apagado quando o cliente confirma, pelo
+      // cursor da consulta seguinte: se a conexão cair com a resposta no
+      // caminho, ele vem de novo.
+      await db.delete(schema.voiceSignals).where(and(signalsForMe, lte(schema.voiceSignals.id, args.sinceId)));
+      const waiter = openPeerWaiter(args.roomId, args.peerId);
+      const deadline = Date.now() + args.waitMs;
+      try {
+        for (;;) {
+          const seq = presenceSeq(args.roomId);
+          const presenceChanged = args.presenceSeq !== undefined && args.presenceSeq !== seq;
+          const rows = await read();
+          if (rows.length > 0 || presenceChanged) {
+            if (!presenceChanged) return { signals: shape(rows) };
+            return {
+              signals: shape(rows),
+              presence: {
+                participants: await freshParticipants(ctx, args.roomId),
+                present: row !== null,
+                startedAt: await freshVoiceSessionStart(args.roomId),
+                presenceSeq: seq,
+              },
+            };
+          }
+          const from = Date.now();
+          const why = await waiter.wait(deadline - from);
+          addWaited(args, Date.now() - from);
+          if (why !== "news") return { signals: [] };
+          row = await authorize();
+        }
+      } finally {
+        waiter.close();
+      }
+    },
+  }),
+
+  signalSendBatch: defineAction({
+    description: "Stores several WebRTC signaling messages at once (offers, answers and ICE candidates), possibly for different peers in the same voice room. Same rules as signalSend.",
+    request: z.object({
+      roomId: z.string().min(1),
+      fromPeer: z.string().min(1).max(80),
+      signals: z
+        .array(
+          z.object({
+            toPeer: z.string().min(1).max(80),
+            kind: z.enum(["offer", "answer", "ice"]),
+            payload: z.string().min(1).max(60000),
+          }),
         )
-        .orderBy(asc(schema.voiceSignals.id))
-        .limit(100);
-      // 1.0.7.1: o sinal entregue é apagado — a tabela não cresce sem
-      // fim e o poll não varre lixo antigo. O cursor do cliente
-      // (sinceId) já avançou para o maior id visto.
-      if (rows.length > 0) {
-        await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.id, rows.map((r) => r.id)));
+        .min(1)
+        .max(100),
+      token: z.string().min(1).max(200),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
+      const user = await requireUser(ctx, args.token);
+      const { groupId } = await requireVoiceAccess(user.id, args.roomId);
+      if (groupId !== null) {
+        await requireChannelPermission(user.id, args.roomId, "connect", "entrar na voz desta sala");
+        await requireNotTimedOut(user.id, groupId);
       }
-      return { signals: rows.map((r) => ({ id: r.id, fromPeer: r.fromPeer, kind: r.kind, payload: r.payload })) };
+      assertOwnPeer(await ownVoicePeerRow(args.roomId, args.fromPeer), user.id);
+      const createdAt = Date.now();
+      await db.insert(schema.voiceSignals).values(
+        args.signals.map((s) => ({ roomId: args.roomId, fromPeer: args.fromPeer, toPeer: s.toPeer, kind: s.kind, payload: s.payload, createdAt })),
+      );
+      for (const to of new Set(args.signals.map((s) => s.toPeer))) notifySignal(args.roomId, to);
+      return { ok: true as const };
+    },
+  }),
+
+  voiceActivity: defineAction({
+    description: "Holds the request until someone joins, leaves or changes state in any voice room of the group, so the channel list updates right away. Only group members.",
+    request: z.object({
+      groupId: z.string().min(1),
+      seq: z.number().optional(),
+      waitMs: z.number().int().min(0).max(VOICE_WAIT_MAX_MS),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ seq: z.number() }),
+    async handler(ctx, args) {
+      const user = await requireUser(ctx, args.token);
+      await requireGroupMember(user.id, args.groupId);
+      const roomIds = (
+        await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId))
+      ).map((r) => r.id);
+      const waiter = openRoomsWaiter(roomIds);
+      const deadline = Date.now() + args.waitMs;
+      const latest = () => roomIds.reduce((acc, id) => Math.max(acc, presenceSeq(id)), 0);
+      try {
+        while (args.seq === latest()) {
+          const from = Date.now();
+          const why = await waiter.wait(deadline - from);
+          addWaited(args, Date.now() - from);
+          if (why !== "news") break;
+        }
+        return { seq: latest() };
+      } finally {
+        waiter.close();
+      }
     },
   }),
 
@@ -12796,7 +12969,9 @@ export const Actions = {
           payload: "{}",
           createdAt: Date.now(),
         });
+        notifySignal(roomId, otherPeer.peerId);
       }
+      bumpPresence(roomId);
       return { ok: true as const };
     },
   }),
@@ -12864,6 +13039,10 @@ export const Actions = {
         // expulso do grupo, igual ao voiceLeave.
         await expelTemporaryMember(args.targetUserId, args.groupId);
       }
+      clearJoined(current.roomId, current.peerId);
+      notifySignal(current.roomId, current.peerId);
+      bumpPresence(current.roomId);
+      if (args.toRoomId !== null) bumpPresence(args.toRoomId);
       // 1.0.16 (P0-2): mover/desconectar na voz vai para o registro.
       await logAudit(args.groupId, me.id, "member_voice_move", args.targetUserId, null, {
         fromRoomId: current.roomId,

@@ -1339,6 +1339,48 @@ expect_eq "voiceJoin apagou o sinal velho de E" "['data']['signals'].__len__()" 
 act x signalSend "{\"roomId\":\"$RID_Z\",\"fromPeer\":\"peer-y-test\",\"toPeer\":\"peer-z-test\",\"kind\":\"offer\",\"payload\":\"{\\\"type\\\":\\\"offer\\\",\\\"sdp\\\":\\\"v=0 nova\\\"}\",\"token\":\"$TOKEN_Y\"}"
 act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"token\":\"$TOKEN_Z\"}"
 expect_eq "sinal novo após o join continua chegando" "['data']['signals'].__len__()" "1"
+# Consulta que espera (waitMs): responde assim que o sinal chega, só apaga o
+# que o cliente confirmou pelo cursor, e avisa quando a presença muda.
+now_ms() { python3 -c "import time; print(int(time.time()*1000))"; }
+WAITED=$(mktemp)
+T0=$(now_ms)
+( curl -s -X POST "$BASE/actions" -H 'content-type: application/json' \
+    -d "{\"action\":\"signalPoll\",\"args\":{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"waitMs\":6000,\"token\":\"$TOKEN_Z\"}}" > "$WAITED"; now_ms >> "$WAITED" ) &
+WAIT_PID=$!
+sleep 0.6
+act x signalSendBatch "{\"roomId\":\"$RID_Z\",\"fromPeer\":\"peer-y-test\",\"signals\":[{\"toPeer\":\"peer-z-test\",\"kind\":\"offer\",\"payload\":\"lote-1\"},{\"toPeer\":\"peer-z-test\",\"kind\":\"ice\",\"payload\":\"lote-2\"}],\"token\":\"$TOKEN_Y\"}"
+expect_eq "signalSendBatch guarda o lote" "['data']['ok']" "True"
+wait "$WAIT_PID"
+python3 - "$WAITED" "$T0" <<'PY' && ok "signalPoll com espera responde na chegada do lote, em ordem" || bad "signalPoll com espera" "$(cat "$WAITED")"
+import json,sys
+raw=open(sys.argv[1]).read(); body,end=raw[:raw.rindex('}')+1],raw[raw.rindex('}')+1:]
+ss=json.loads(body)['data']['signals']; took=int(end)-int(sys.argv[2])
+assert [s['payload'] for s in ss]==['lote-1','lote-2'], ss
+assert 500 <= took < 3000, took
+PY
+LOTE_FIM=$(python3 -c "import json,sys; raw=open('$WAITED').read(); print(json.loads(raw[:raw.rindex('}')+1])['data']['signals'][-1]['id'])")
+rm -f "$WAITED"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"waitMs\":100,\"token\":\"$TOKEN_Z\"}"
+expect_eq "sinal não confirmado vem de novo" "['data']['signals'].__len__()" "2"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":$LOTE_FIM,\"waitMs\":100,\"token\":\"$TOKEN_Z\"}"
+expect_eq "cursor confirma o lote e a espera termina vazia" "['data']['signals'].__len__()" "0"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"waitMs\":100,\"token\":\"$TOKEN_Z\"}"
+expect_eq "sinal confirmado foi apagado" "['data']['signals'].__len__()" "0"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":$LOTE_FIM,\"waitMs\":100,\"presenceSeq\":1,\"token\":\"$TOKEN_Z\"}"
+expect_eq "presença mudou: a lista volta na consulta" "['data']['presence']['present']" "True"
+act x signalPoll "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"sinceId\":0,\"waitMs\":100,\"token\":\"$TOKEN_Y\"}"
+expect_err "Y não escuta os sinais de Z" "outro usuário"
+act x signalSendBatch "{\"roomId\":\"$RID_Z\",\"fromPeer\":\"peer-z-test\",\"signals\":[{\"toPeer\":\"peer-z-test\",\"kind\":\"offer\",\"payload\":\"x\"}],\"token\":\"$TOKEN_Y\"}"
+expect_err "Y não envia lote em nome de Z" "outro usuário"
+act x signalSendBatch "{\"roomId\":\"$RID_Z\",\"fromPeer\":\"peer-y-test\",\"signals\":[{\"toPeer\":\"peer-z-test\",\"kind\":\"disconnect\",\"payload\":\"{}\"}],\"token\":\"$TOKEN_Y\"}"
+expect_err "lote não aceita sinal de controle" "signals"
+act x voiceActivity "{\"groupId\":\"$GID_Z\",\"waitMs\":0,\"token\":\"$TOKEN_Y\"}"
+SEQ_Z=$(has "['data']['seq']")
+act x voiceActivity "{\"groupId\":\"$GID_Z\",\"seq\":$SEQ_Z,\"waitMs\":100,\"token\":\"$TOKEN_Y\"}"
+expect_eq "sem novidade na voz, a versão não muda" "['data']['seq']" "$SEQ_Z"
+act x voiceHeartbeat "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"muted\":true,\"sharing\":false,\"token\":\"$TOKEN_Z\"}"
+act x voiceActivity "{\"groupId\":\"$GID_Z\",\"seq\":$SEQ_Z,\"waitMs\":3000,\"token\":\"$TOKEN_Y\"}"
+[ "$(has "['data']['seq']")" -gt "$SEQ_Z" ] && ok "mudo de Z avisa o grupo" || bad "mudo de Z avisa o grupo" "$OUT"
 act x voiceLeave "{\"roomId\":\"$RID_Z\",\"peerId\":\"peer-z-test\",\"token\":\"$TOKEN_Z\"}"
 expect_eq "Z sai da voz (limpeza)" "['data']['ok']" "True"
 

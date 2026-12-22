@@ -13,7 +13,7 @@
 | SFU | **LiveKit** (binário único em Go, open-source, `livekit-server`) |
 | Por que LiveKit e não mediasoup? | O mediasoup é uma biblioteca: exige montar servidor de sinalização, gerenciar routers/transports e escrever muito código próprio. O LiveKit já é um SFU completo — sinalização, salas, tokens JWT, simulcast/SVC, dynacast, TURN embutido — e o `livekit-client` já resolve publicação/assinatura no navegador. Menos código nosso, menos lugar para quebrar. |
 | Versões usadas | `livekit-client` 2.26.2 (navegador/app) e `livekit-server-sdk` 2.20.1 (emissão de tokens no servidor FinFo) |
-| Papel do servidor FinFo | **Só assinar tokens JWT** (`POST /livekit/token`, 6h, sala `finfo-tela-<roomId>`, publicar+assistir, sem `canPublishData`). A mídia nunca passa pelo servidor FinFo: vai do navegador/app direto para o SFU. |
+| Papel do servidor FinFo | **Só assinar tokens JWT** (`POST /livekit/token`, 6h, sala `finfo-tela-<roomId>`, publicar+assistir, com `canPublishData` para a contagem de espectadores e os dados da transmissão). A mídia nunca passa pelo servidor FinFo: vai do navegador/app direto para o SFU. |
 | Papel do SFU | Receber a captura de quem transmite e **encaminhar** para cada espectador, **sem re-codificar** (só repassa os pacotes). É isso que escala: com 10 espectadores, quem transmite envia 1 vez, não 10 — no P2P direto, cada espectador novo custa um novo envio. O SFU também **esconde o IP** dos participantes (ninguém vê o IP de ninguém, só o do SFU). |
 
 ## Onde o SFU roda (importante)
@@ -133,6 +133,23 @@ a tela vai pelo SFU.
 | Voz e tela no mesmo SFU | **Voz continua P2P** (sinalização no servidor FinFo, STUN público); só a tela vai pelo SFU. Unificar a voz no LiveKit é um passo seguinte possível |
 | Qualidade até 4K/60fps (Nitro) | Teto de 1080p30 / 2,5 Mbps por enquanto — a escada leve é prioridade do projeto |
 | TURN global do Discord | TURN embutido no LiveKit (porta 3478) ou TURN externo configurado no `livekit.yaml` |
+
+## Latência
+
+- **Conexão pronta antes de transmitir.** Quem entra na voz já conecta no SFU
+  com direito de publicar. Uma pessoa em voz conta como participante da sala
+  no LiveKit mesmo sem transmitir (importa se for LiveKit Cloud, que cobra
+  por minuto de participante).
+- **Banda inicial.** O Chrome começa em 300 kbps. O valor que o SDK põe na
+  oferta não volta na resposta do SFU, e o Chrome só olha a resposta;
+  `seedBitrate` o recoloca ali (até 2,5 Mbps). Usa um campo interno do SDK:
+  conferir ao atualizar o `livekit-client`.
+- **Quadro-chave na hora.** Quem começa a assistir avisa pelo data channel e
+  quem transmite manda um quadro completo, sem esperar o limite de 1 s do SFU.
+- **Sinalização da voz.** `signalPoll` com `waitMs` segura a resposta até ter
+  novidade (`server/src/voice-bus.ts`). Os avisos ficam na memória do
+  processo: com mais de uma instância do servidor, seria preciso um canal
+  entre elas.
 
 ## Variáveis de ambiente
 

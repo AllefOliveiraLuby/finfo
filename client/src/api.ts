@@ -14,11 +14,12 @@ type Actions = typeof ServerActions.Actions;
 type Req<K extends keyof Actions> = z.infer<Actions[K]["request"]>;
 type Res<K extends keyof Actions> = z.infer<Actions[K]["response"]>;
 
-async function callAction(name: string, args: unknown): Promise<unknown> {
+async function callAction(name: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
   const res = await fetch("/actions", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ action: name, args: args ?? {} }),
+    signal,
   });
   const body: unknown = await res.json().catch(() => ({}));
   const err =
@@ -29,6 +30,11 @@ async function callAction(name: string, args: unknown): Promise<unknown> {
     throw new Error(typeof err === "string" && err ? err : `Falha na ação ${name} (HTTP ${res.status}).`);
   }
   return (body as { data: unknown }).data;
+}
+
+/** Uma action que pode ser cancelada no meio (consultas que esperam). */
+export function callWithAbort<K extends keyof Actions & string>(name: K, args: Req<K>, signal: AbortSignal): Promise<Res<K>> {
+  return callAction(name, args, signal) as Promise<Res<K>>;
 }
 
 export const api = new Proxy(

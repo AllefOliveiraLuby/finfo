@@ -10,6 +10,7 @@
 // - Voz continua WebRTC peer-to-peer com STUN público; o servidor só faz
 //   presença + sinalização, como antes. A TELA (Go Live) usa o SFU LiveKit
 //   quando configurado (POST /livekit/token) e cai para P2P quando não.
+import { takeWaited } from "./voice-bus";
 import { join } from "node:path";
 import { Actions, canPublishInStage, channelPermissionsFor, sweepTemporaryMembers } from "./actions";
 import { db } from "./db";
@@ -75,6 +76,7 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
+  ".wasm": "application/wasm",
   ".woff2": "font/woff2",
   ".woff": "font/woff",
   ".ttf": "font/ttf",
@@ -100,11 +102,12 @@ async function handleAction(req: Request): Promise<Response> {
   // args, token ou segredo (ver server/src/observability.ts).
   const started = performance.now();
   const done = (action: string, ok: boolean, res: Response): Response => {
-    const ms = performance.now() - started;
+    const ms = Math.max(0, performance.now() - started - takeWaited(handledArgs));
     recordAction(action, ms, ok);
     logAction(action, ms, ok);
     return res;
   };
+  let handledArgs: unknown = null;
   let body: unknown;
   try {
     body = await req.json();
@@ -121,6 +124,7 @@ async function handleAction(req: Request): Promise<Response> {
   };
   try {
     const parsedArgs = def.request.parse(args ?? {});
+    handledArgs = parsedArgs;
     const data = await def.handler(ctx, parsedArgs as never);
     return done(action, true, json({ data }));
   } catch (err) {
@@ -129,7 +133,13 @@ async function handleAction(req: Request): Promise<Response> {
   }
 }
 
-async function serveStatic(pathname: string): Promise<Response> {
+// Texto e WASM do cliente comprimidos, guardados depois do primeiro pedido.
+// A chave leva a data do arquivo: um build novo com o servidor no ar não
+// serve o conteúdo velho.
+const GZIP_EXT = new Set([".js", ".css", ".html", ".svg", ".wasm"]);
+const gzipCache = new Map<string, Uint8Array>();
+
+async function serveStatic(pathname: string, acceptEncoding = ""): Promise<Response> {
   // Links de convite (/invite/FNF-...) são rotas do app (SPA): servem o
   // index.html para o cliente resolver o convite na tela de entrada.
   // Outras rotas desconhecidas continuam 404.
@@ -141,9 +151,19 @@ async function serveStatic(pathname: string): Promise<Response> {
   const file = Bun.file(join(CLIENT_DIST, rel));
   if (await file.exists()) {
     const ext = rel.slice(rel.lastIndexOf("."));
-    return new Response(file, {
-      headers: { "content-type": MIME[ext] ?? "application/octet-stream" },
-    });
+    const headers: Record<string, string> = {
+      "content-type": MIME[ext] ?? "application/octet-stream",
+      // Tudo em /assets leva o hash do conteúdo no nome: nunca muda. O
+      // index.html é conferido sempre, para o app novo chegar na hora.
+      "cache-control": rel.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-cache",
+    };
+    if (!GZIP_EXT.has(ext)) return new Response(file, { headers });
+    headers.vary = "accept-encoding";
+    if (!/\bgzip\b/.test(acceptEncoding)) return new Response(file, { headers });
+    const key = `${rel}:${file.lastModified}`;
+    const packed = gzipCache.get(key) ?? Bun.gzipSync(await file.bytes());
+    gzipCache.set(key, packed);
+    return new Response(packed, { headers: { ...headers, "content-encoding": "gzip" } });
   }
   return new Response("Not found", { status: 404 });
 }
@@ -590,7 +610,7 @@ const server = Bun.serve<{ connId: string }>({
     }
 
     if (req.method === "GET") {
-      return serveStatic(url.pathname);
+      return serveStatic(url.pathname, req.headers.get("accept-encoding") ?? "");
     }
 
     return new Response("Not found", { status: 404 });
