@@ -24,7 +24,7 @@ Legenda de base legal: **C** = consentimento (art. 7º, I) · **S** = execução
 |---|---|---|---|---|
 | `users`: `id`, `username` (único), `email` (único, pode ser NULL), `displayName`, `provider` (`password`/`google`), `passwordHash` (hash com sal; NULL no Google), `createdAt`, `powersFree` (0/1 — 100 primeiras contas) | Identificar a conta, autenticar, exibir nome, aplicar o grant dos 100 primeiros | S (conta); C (login Google, escopo `openid email profile`) | Enquanto a conta existir; apagada na exclusão da conta (função a implementar — ver §6.3) | Google (só no login Google: nome + e-mail verificado; exige `email_verified`) |
 | `sessions`: `token` (opaco, 32 bytes hex), `userId`, `createdAt`, `expiresAt` | Manter o login | S | 30 dias desde o **último uso**, renovação deslizante quando faltam < 15 dias; token expirado é apagado ao ser usado; apagado no logout (`logout` apaga a linha) | — |
-| `profile`: `id` (= 1, linha única), `coins`, `lifetimeActive`, `equippedMagic`, `theme`, `nickCode`, `statusText`, `pawnFx`, `avatarUrl` | Personalização, Coins, avatar, nick | S | Enquanto a conta existir (na prática, enquanto o banco existir — ver §6.1) | Avatar pode ser **link externo**: o navegador/app busca a imagem no host do link ao exibir; avatar em data URL (foto/GIF ≤ 350 KB) fica no banco |
+| `profile`: `id` (= 1, linha única), `coins`, `lifetimeActive`, `equippedMagic`, `theme`, `nickCode`, `statusText`, `pawnFx`, `avatarUrl` | Personalização, Coins, avatar, nick | S | Enquanto a conta existir (na prática, enquanto o banco existir — ver §6.1) | Avatar pode ser **link externo**: o navegador/app busca a imagem no host do link ao exibir; avatar em data URL (foto/GIF ≤ 10 MB) fica no banco |
 
 ### 2.2 Grupos, salas e membros
 
@@ -32,10 +32,10 @@ Legenda de base legal: **C** = consentimento (art. 7º, I) · **S** = execução
 |---|---|---|---|---|
 | `groups`: `id`, `name`, `icon`, `unlocked`, `inviteCode` (ex.: `FNF-...`), `isSupreme`, `sort`, `createdAt` | Comunidades privadas por convite | S | Até a exclusão do grupo pelo admin (`deleteGroup`, em cascata) | — |
 | `rooms`: `id`, `groupId`, `name`, `restricted`, `sort` | Salas de texto/voz do grupo | S | Com o grupo | — |
-| `roomTags`: `roomId`, `tagId` | Restrição de sala por cargo | S | Com o grupo | — |
-| `members`: `groupId`, `id`, `name` (com sufixo de cargo), `pawn`, `magic`, `isSelf`, `sort`, `canEditTags`, `userId` (NULL em linhas legadas) | Quem é membro de cada grupo; permissão de editar tags | S | Com o grupo ou com a conta; linhas legadas sem `userId` são reivindicadas no primeiro login | — |
-| `tags`: `id`, `groupId`, `name`, `color` | Cargos do grupo | S | Com o grupo | — |
-| `memberTags`: `groupId`, `memberId`, `tagId` | Cargo atribuído a cada membro | S | Com o grupo | — |
+| `roomOverrides`: `roomId`, `targetType`, `targetId`, `allow`, `deny` | Permissões por canal (cargo/membro/@everyone) | S | Com o grupo | — |
+| `members`: `groupId`, `id`, `name` (com sufixo de cargo), `pawn`, `magic`, `isSelf`, `sort`, `userId` (NULL em linhas legadas) | Quem é membro de cada grupo | S | Com o grupo ou com a conta; linhas legadas sem `userId` são reivindicadas no primeiro login | — |
+| `roles`: `id`, `groupId`, `name`, `color`, `position`, `permissions` | Cargos do grupo | S | Com o grupo | — |
+| `memberRoles`: `groupId`, `memberId`, `tagId` | Cargo atribuído a cada membro | S | Com o grupo | — |
 
 ### 2.3 Mensagens e interação
 
@@ -123,11 +123,11 @@ Não há: analytics de terceiros, pixels, publicidade, processador de pagamento 
 ### 6.3 "Exportar meus dados" e "Excluir minha conta" ainda não existem no código
 
 - Não há action de exportação nem de exclusão de conta em `actions.ts` (busca por `deleteAccount`/`exportData` não retornou nada), nem aba **Configurações → Privacidade** no cliente — as abas reais são Geral (só desktop), Minha Conta, Voz e Vídeo, Aparência e Atualizações. A exclusão de grupo (`deleteGroup`, só admin, em cascata) existe e foi usada como referência de escopo.
-- A Política descreve o caminho **Configurações → Privacidade** com os rótulos exatos pedidos, e traz o e-mail do DPO como alternativa "se o botão ainda não estiver visível". **Os botões precisam ser implementados antes de a promessa da Política ser integralmente verdadeira.** O escopo mínimo da exclusão de conta, a confirmar: apagar `users`, `sessions`, `members`/`memberTags` do usuário, `messages`/`pvMessages` com `authorId` do usuário, `messageReactions`, `friendships`, `trades`, `voiceParticipants`/`voiceSignals`, `devApps`/`oauthTokens` do usuário — e decidir o destino de `profile`/`ownedMagics` (§6.1).
+- A Política descreve o caminho **Configurações → Privacidade** com os rótulos exatos pedidos, e traz o e-mail do DPO como alternativa "se o botão ainda não estiver visível". **Os botões precisam ser implementados antes de a promessa da Política ser integralmente verdadeira.** O escopo mínimo da exclusão de conta, a confirmar: apagar `users`, `sessions`, `members`/`memberRoles` do usuário, `messages`/`pvMessages` com `authorId` do usuário, `messageReactions`, `friendships`, `trades`, `voiceParticipants`/`voiceSignals`, `devApps`/`oauthTokens` do usuário — e decidir o destino de `profile`/`ownedMagics` (§6.1).
 
 ### 6.4 Tabelas que não estavam no inventário dado (incluídas aqui)
 
-- `voiceSignals` (sinalização WebRTC), `roomTags`, `devApps`, `oauthCodes`, `oauthTokens`, `botMemberships`, `devAppCommands`, `devInteractions`, `devAppActivities` (Plataforma de Desenvolvedores). A Plataforma de Desenvolvedores amplia o compartilhamento: apps/bots de terceiros podem acessar dados de grupos com consentimento — incluído na Política, seção 4.
+- `voiceSignals` (sinalização WebRTC), `roomOverrides`, `devApps`, `oauthCodes`, `oauthTokens`, `botMemberships`, `devAppCommands`, `devInteractions`, `devAppActivities` (Plataforma de Desenvolvedores). A Plataforma de Desenvolvedores amplia o compartilhamento: apps/bots de terceiros podem acessar dados de grupos com consentimento — incluído na Política, seção 4.
 - `messages.ephemeralTo` (respostas de bot efêmeras, visíveis só para quem invocou) e `messages.image` / `pvMessages.image` (imagem em data URL no banco).
 - `users.email` é **anulável** (pode ser NULL) e `users.passwordHash` é NULL para contas Google — o inventário dado não dizia isso.
 - O hash de senha é **SHA-256 com sal** (`sal$sha256(sal:senha)`), não bcrypt/argon2 — registrado na Política como "hash e sal (SHA-256)", sem prometer algoritmo de senha com custo adaptativo.

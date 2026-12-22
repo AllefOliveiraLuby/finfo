@@ -1,21 +1,21 @@
 # Termos de Uso — FinFo
 
-**Versão:** 1.0 — primeira versão
-**Vigência:** 7 de dezembro de 2026
+**Versão:** 1.1
+**Vigência:** 15 de dezembro de 2026
 **Operador do serviço:** Allef Oliveira (responsável pelo FinFo)
 **Contato:** allef.oliveira.silva@gmail.com
 
-> Estes Termos valem para o aplicativo de desktop (Electron) e para a versão web do FinFo, em https://finfo.rtsystems.app. Ao criar uma conta ou usar o FinFo, você concorda com estes Termos e com a Política de Privacidade (v1.0). Se não concordar, não use o serviço.
+> Estes Termos valem para o aplicativo de desktop (Electron) e para a versão web do FinFo, em https://finfo.rtsystems.app. Ao criar uma conta ou usar o FinFo, você concorda com estes Termos e com a Política de Privacidade (v1.1). Se não concordar, não use o serviço.
 
 ## 1. O que é o FinFo
 
-O FinFo é um aplicativo de comunidades privadas, estilo Discord: grupos por convite, salas de texto e de voz, transmissão de tela (Go Live), chat privado, lista de amigos e uma Loja de Powers (efeitos de nick e de chat estilo xat) com a moeda virtual Coins. O FinFo é um serviço de comunicação e diversão entre pessoas maiores de 18 anos — não é uma rede social pública: ninguém vê os seus grupos sem ser membro deles.
+O FinFo é um aplicativo de comunidades privadas, estilo Discord: grupos por convite com canais de texto e de voz, cargos, transmissão de tela (Go Live), chat privado (DM), lista de amigos e personalização gratuita de perfil (banner e nameglow). O FinFo não tem moeda virtual nem loja: nada dentro do app é vendido. O FinFo é um serviço de comunicação e diversão entre pessoas maiores de 18 anos — não é uma rede social pública: ninguém vê os seus grupos sem ser membro deles.
 
 ## 2. Cadastro e conta
 
 1. **Idade mínima: 18 anos.** Só pode criar conta quem tem 18 anos ou mais. Ao se cadastrar, você declara que tem 18 anos ou mais e que os dados informados são verdadeiros.
 2. **Dados verdadeiros.** Use nome de usuário, nome de exibição e e-mail verdadeiros e seus. É proibido criar conta se passando por outra pessoa, usar nome ofensivo ou que induza outros ao erro, ou usar o e-mail de outra pessoa.
-3. **Uma conta por pessoa.** Cada pessoa deve ter uma única conta. Criar várias contas para burlar limites, punições ou a regra dos 100 primeiros powers é proibido.
+3. **Uma conta por pessoa.** Cada pessoa deve ter uma única conta. Criar várias contas para burlar limites ou punições é proibido.
 4. **Login.** Você pode entrar com usuário e senha ou com a conta do Google ("Continuar com o Google"). Contas criadas com o Google não têm senha no FinFo. O login com o Google exige e-mail verificado.
 5. **Sua senha é sua responsabilidade.** Guarde-a, não a compartilhe com ninguém e não use a mesma senha de outros serviços. O FinFo nunca pede a sua senha por mensagem, e-mail ou chat. Se achar que a conta foi invadida, troque a senha em Configurações → Minha Conta e avise o Encarregado (allef.oliveira.silva@gmail.com).
 6. **Sessão.** A sessão dura 30 dias contados do último uso e é renovada enquanto você usa o app. Você só sai da conta quando clicar em Sair ou quando a sessão expirar por 30 dias sem uso.
@@ -25,7 +25,7 @@ O FinFo é um aplicativo de comunidades privadas, estilo Discord: grupos por con
 
 - Criar grupos privados e convidar pessoas por link de convite (prefixo `FNF-`).
 - Participar de salas de texto e de voz, transmitir a tela (só a tela inteira ou só a janela do jogo, quando o app oferecer a opção) e conversar por chat privado com amigos.
-- Comprar e equipar Powers na Loja, personalizar o nick, o avatar (foto ou GIF) e o status.
+- Personalizar o perfil de graça: avatar (foto ou GIF), banner, nameglow (brilho colorido no nome), nome de exibição e status.
 
 ## 4. Uso aceitável — o que é proibido
 
@@ -44,20 +44,18 @@ Quem violar estas regras pode ter mensagens apagadas, ser removido de grupos, te
 
 ## 5. Grupos e moderação
 
-1. **O grupo é do admin.** Quem cria o grupo é o admin (fundador). O admin pode criar e apagar salas e tags (cargos), conceder permissão de editar tags, remover membros e **excluir o grupo** — a exclusão apaga o grupo, as salas, as mensagens e os membros, e não pode ser desfeita.
+1. **O grupo é do admin.** Quem cria o grupo é o admin (fundador). O admin pode criar e apagar canais e categorias, criar e editar cargos e suas permissões, remover membros e **excluir o grupo** — a exclusão apaga o grupo, as salas, as mensagens e os membros, e não pode ser desfeita.
 2. **Convites.** Entrar num grupo só é possível criando o grupo ou por convite (link `FNF-...`). Quem tem o link pode entrar; cuide com quem você compartilha o convite. O admin pode regenerar o convite.
 3. **Regras do grupo.** O admin pode definir regras próprias para o grupo, desde que não contrariem estes Termos nem a lei. Dentro do grupo, vale a moderação do admin.
 4. **Sem moderação central de conteúdo.** O FinFo não lê as mensagens dos grupos para moderar. A responsabilidade pelo que acontece dentro de um grupo privado é, em primeiro lugar, do admin e dos membros. Conteúdo ilegal pode ser removido e a conta encerrada quando o operador tomar conhecimento, por denúncia ou por ordem judicial.
 5. **Bots e aplicativos de terceiros.** Aplicativos e bots entram no grupo só com autorização, pela Plataforma de Desenvolvedores, e o admin pode removê-los. O que um bot faz dentro do grupo é responsabilidade de quem o instalou e do desenvolvedor do aplicativo, dentro dos escopos autorizados.
 
-## 6. Powers e Coins
+## 6. Personalização gratuita — sem moeda, sem loja
 
-1. **Moeda virtual, sem valor em dinheiro.** Coins são uma moeda virtual do FinFo. Não têm valor monetário, não podem ser trocadas por dinheiro real, nem sacadas, nem transferidas para fora do FinFo.
-2. **Powers.** Powers são efeitos cosméticos (nick, chat, status, avatar) comprados ou liberados na Loja. As 100 primeiras contas criadas ganham todos os powers do catálogo liberados de graça, por ordem de criação da conta.
-3. **Sem reembolso.** Como Coins e Powers não são comprados com dinheiro real, não há reembolso. Se as Coins passarem a ser vendidas no futuro, as regras de compra, preço e reembolso serão publicadas antes, em atualização destes Termos.
-4. **Coins pausadas.** No momento, a compra e o gasto de Coins estão pausados: nenhum gasto com Coins pode acontecer (loja e Grupo Supremo). O botão de compra fica desabilitado até o lançamento oficial das Coins.
-5. **Perda.** Ao excluir a conta, os Coins e os Powers da conta são perdidos junto com ela. O FinFo pode remover Powers obtidos por fraude, abuso ou erro, sem compensação.
-6. **Grupo Supremo.** O selo Supremo é um recurso do grupo, com custo em Coins quando as Coins estiverem ativas, conforme as regras exibidas no app no momento da ativação.
+1. **Tudo grátis.** O FinFo não tem moeda virtual, loja nem itens pagos. Banner de perfil (catálogo do app ou imagem/GIF enviado por você, até 10 MB) e nameglow (brilho colorido no nome) são gratuitos para todas as contas, sem compra, sem posse e sem limite de uso.
+2. **Sem cobrança escondida.** Nenhuma função do app cobra dinheiro hoje. Se um dia existir algum recurso pago, as regras de compra, preço e reembolso serão publicadas antes, em atualização destes Termos — nada será cobrado sem aviso prévio.
+3. **Conteúdo do banner.** O banner que você envia é conteúdo seu e segue as regras da seção 4 (nada ilegal, ofensivo ou que viole direitos de terceiros). O FinFo pode remover banner ou nameglow que viole estes Termos.
+4. **Perda.** Ao excluir a conta, o banner e o nameglow da conta são apagados junto com ela.
 
 ## 7. Conteúdo do usuário
 
@@ -74,13 +72,13 @@ Quem violar estas regras pode ter mensagens apagadas, ser removido de grupos, te
 
 ## 9. Limitação de responsabilidade
 
-1. O FinFo não se responsabiliza por: conteúdo enviado por outros usuários; perdas causadas por uso indevido da sua conta por terceiros quando você compartilhou a senha; interrupções, perda de dados ou falhas de terceiros (hospedagem, Google, LiveKit, internet); nem por danos indiretos, lucros cessantes ou perda de Coins/Powers por violação destes Termos.
+1. O FinFo não se responsabiliza por: conteúdo enviado por outros usuários; perdas causadas por uso indevido da sua conta por terceiros quando você compartilhou a senha; interrupções, perda de dados ou falhas de terceiros (hospedagem, Google, LiveKit, internet); nem por danos indiretos ou lucros cessantes.
 2. Nada nestes Termos limita direitos que a lei brasileira garante a você como consumidor ou titular de dados, nem a responsabilidade do FinFo por dolo ou por violação da LGPD.
 3. A responsabilidade total do FinFo, quando houver, fica limitada ao que a lei determinar para o caso concreto.
 
 ## 10. Alterações destes Termos
 
-Podemos alterar estes Termos quando o FinFo mudar (novas funções, Coins pagas, mudanças na lei). Mudanças relevantes serão avisadas dentro do app antes de valer. Continuar usando o FinFo depois da mudança significa que você concorda com a nova versão. Se não concordar, exclua a sua conta em Configurações → Privacidade → "Excluir minha conta".
+Podemos alterar estes Termos quando o FinFo mudar (novas funções, eventual recurso pago, mudanças na lei). Mudanças relevantes serão avisadas dentro do app antes de valer. Continuar usando o FinFo depois da mudança significa que você concorda com a nova versão. Se não concordar, exclua a sua conta em Configurações → Privacidade → "Excluir minha conta".
 
 ## 11. Lei aplicável e foro
 
@@ -91,3 +89,4 @@ Estes Termos são regidos pelas leis do Brasil, incluindo a Lei Geral de Proteç
 | Versão | Data | O que mudou |
 |---|---|---|
 | 1.0 | 7 de dezembro de 2026 | Primeira versão dos Termos de Uso do FinFo. |
+| 1.1 | 15 de dezembro de 2026 | Loja de Powers, Coins e Grupo Supremo removidos do app: seção 6 reescrita (banner e nameglow gratuitos, sem moeda nem loja); cargos no lugar de tags. |

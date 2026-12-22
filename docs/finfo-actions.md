@@ -237,7 +237,7 @@ Changes the signed-in account's display name (1–30 chars) and reflects it ever
 
 Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + hat codes), status text, pawn effect (Purple/Pink/Blueman/Gold/AllPowers/EveryPower) and avatar photo on the user's OWN account (users.nick_code / users.status_text / users.pawn_fx — per-user since migration 0035, never the global profile row), after validating every effect against the powers the user owns. Nameglow e Namecolor são gratuitos para todos desde a 1.0.19 (como os banners na 1.0.14) — só os demais efeitos do nick exigem o power. Avatar (foto, GIF animado ou avatar padrão) é gratuito para todos.
 
-**Args:** `nickCode`: string (max 240) — obrigatório; `statusText`: string (max 110) — obrigatório; `pawnFx`: enum("none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower") — obrigatório; `avatarUrl`: string (max 450000) — obrigatório; `token`: string (max 200) — opcional.
+**Args:** `nickCode`: string (max 240) — obrigatório; `statusText`: string (max 110) — obrigatório; `pawnFx`: enum("none" | "purple" | "pink" | "blueman" | "gold" | "allpowers" | "everypower") — obrigatório; `avatarUrl`: string (max 16000000) — obrigatório; `token`: string (max 200) — opcional.
 
 **Resposta:** Objeto com: `state`.
 
@@ -245,7 +245,7 @@ Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + 
 
 Troca só a foto de avatar do perfil, sem mexer no nick: foto, GIF animado ou um avatar padrão ("default:<id>"). GIF animado é gratuito para todos — não precisa do power Animate. Valor vazio limpa o avatar.
 
-**Args:** `avatarUrl`: string (max 450000) — obrigatório; `token`: string (max 200) — opcional.
+**Args:** `avatarUrl`: string (max 16000000) — obrigatório; `token`: string (max 200) — opcional.
 
 **Resposta:** Objeto com: `state`.
 
@@ -253,7 +253,7 @@ Troca só a foto de avatar do perfil, sem mexer no nick: foto, GIF animado ou um
 
 Sets MY profile banner (card background): an image (GIF included, data URL or http(s) link) or a store banner id ("banner:<id>"). A store banner can only be equipped if I own it (owned_banners). Empty clears it. Per-user since migration 0022 — the global profile row is no longer written.
 
-**Args:** `bannerUrl`: string (max 450000) — obrigatório; `token`: string (max 200) — opcional.
+**Args:** `bannerUrl`: string (max 16000000) — obrigatório; `token`: string (max 200) — opcional.
 
 **Resposta:** Objeto com: `state`.
 
@@ -285,7 +285,7 @@ Sets another member's nickname in a group (shown instead of their display name i
 
 Sets my own per-server profile (nickname and avatar) in a group. Either field may be null to clear it.
 
-**Args:** `token`: string (min 1, max 200) — obrigatório; `groupId`: string (min 1) — obrigatório; `nickname`: string | null (max 32) — obrigatório; `avatarUrl`: string | null (max 450000) — obrigatório.
+**Args:** `token`: string (min 1, max 200) — obrigatório; `groupId`: string (min 1) — obrigatório; `nickname`: string | null (max 32) — obrigatório; `avatarUrl`: string | null (max 16000000) — obrigatório.
 
 **Resposta:** Objeto com: `state`.
 
@@ -363,15 +363,15 @@ Criar/editar/apagar salas e categorias, silenciar salas e marcar leitura.
 
 ### `saveRoom`
 
-Creates or edits a room (linked text + voice) with optional tag-restricted access. Only the group admin or a member with tag-edit permission can do it.
+Creates or edits a room/channel. Private access is via permission overwrites (setRoomOverrides). Only the group admin or a member with manageChannels can do it.
 
-**Args:** `groupId`: string (min 1) — obrigatório; `roomId`: string | null — obrigatório; `name`: string (min 1, max 60) — obrigatório; `restricted`: boolean — obrigatório; `allowedTagIds`: string[] — obrigatório; `token`: string (min 1, max 200) — obrigatório; `type`: enum("text" | "announcement" | "forum" | "voice" | "stage") — opcional; `slowmodeSeconds`: number (int, min 0, max 21600) — opcional; `isSpoiler`: boolean — opcional; `topic`: string (max 1024) — opcional; `isAgeRestricted`: boolean — opcional.
+**Args:** `groupId`: string (min 1) — obrigatório; `roomId`: string | null — obrigatório; `name`: string (min 1, max 60) — obrigatório; `token`: string (min 1, max 200) — obrigatório; `type`: enum("text" | "announcement" | "forum" | "voice" | "stage") — opcional; `slowmodeSeconds`: number (int, min 0, max 21600) — opcional; `isSpoiler`: boolean — opcional; `topic`: string (max 1024) — opcional; `isAgeRestricted`: boolean — opcional.
 
 **Resposta:** Objeto com: `roomId`, `state`.
 
 ### `deleteRoom`
 
-Deletes a room and its messages; a group always keeps at least one room. Only the group admin or a member with tag-edit permission can do it.
+Deletes a room and its messages; a group always keeps at least one room. Only the group admin or a member with manageChannels can do it.
 
 **Args:** `groupId`: string (min 1) — obrigatório; `roomId`: string (min 1) — obrigatório; `token`: string (min 1, max 200) — obrigatório.
 
@@ -777,35 +777,7 @@ Pauses invites for a group for a set time (5 min to 7 days): joinByInvite is rej
 
 **Resposta:** Objeto com: `action`.
 
-## 10. Tags (API legada — compat com cargos) (3)
-
-Desde a 1.0.9 as tags SÃO cargos; estas actions existem para o cliente antigo e delegam para os cargos.
-
-### `createTag`
-
-Creates a new tag/role in a group. Only the group admin or a member with tag-edit permission can do it.
-
-**Args:** `groupId`: string (min 1) — obrigatório; `name`: string (min 1, max 30) — obrigatório; `color`: enum("emerald" | "sky" | "amber" | "rose" | "purple") — obrigatório; `token`: string (min 1, max 200) — obrigatório.
-
-**Resposta:** Objeto com: `tagId`, `state`.
-
-### `toggleMemberTag`
-
-Assigns or removes a tag on a group member. Only the group admin or a member with tag-edit permission can do it; the Admin tag itself can only be assigned or removed by an admin.
-
-**Args:** `groupId`: string (min 1) — obrigatório; `memberId`: string (min 1) — obrigatório; `tagId`: string (min 1) — obrigatório; `token`: string (min 1, max 200) — obrigatório.
-
-**Resposta:** Objeto com: `state`.
-
-### `deleteTag`
-
-Deletes a tag from a group (and its assignments to members and rooms). Only the group admin or a member with tag-edit permission can do it; the Admin tag itself can never be deleted.
-
-**Args:** `groupId`: string (min 1) — obrigatório; `tagId`: string (min 1) — obrigatório; `token`: string (min 1, max 200) — obrigatório.
-
-**Resposta:** Objeto com: `state`.
-
-## 11. Cargos (7)
+## 11. Cargos (8)
 
 Criar, editar, apagar, reordenar (hierarquia), atribuir e definir permissões de cargos.
 
@@ -851,17 +823,17 @@ Gives or removes a role on a group member (assign true/false; omitted toggles). 
 
 ### `setRolePermissions`
 
-Replaces a role's permissions (administrator, createInvite, manageRoles, manageChannels, kick, moveMembers, manageGroup, editTags). The Admin role always has all permissions. Only the group admin or a member with the manageRoles role permission can do it; only below their highest role, and only an administrator can grant administrator.
+Replaces a role's permissions (administrator, createInvite, manageRoles, manageChannels, kick, moveMembers, manageGroup). The Admin role always has all permissions. Only the group admin or a member with the manageRoles role permission can do it; only below their highest role, and only an administrator can grant administrator.
 
 **Args:** `groupId`: string (min 1) — obrigatório; `roleId`: string (min 1) — obrigatório; `permissions`: record<string, boolean> — obrigatório; `token`: string (min 1, max 200) — obrigatório.
 
 **Resposta:** Objeto com: `state`.
 
-### `setTagPermission`
+### `setEveryonePermissions`
 
-Grants or revokes a member's permission to edit tags (create/delete/assign). Only the group admin can do it.
+Replaces the @everyone base permissions of a group (Discord 'Permissões padrão'). Administrator can never be granted to everyone. Only the group admin or a member with manageRoles can do it.
 
-**Args:** `groupId`: string (min 1) — obrigatório; `memberId`: string (min 1) — obrigatório; `canEditTags`: boolean — obrigatório; `token`: string (min 1, max 200) — obrigatório.
+**Args:** `groupId`: string (min 1) — obrigatório; `permissions`: string[] (max 80) — obrigatório; `token`: string (min 1, max 200) — obrigatório.
 
 **Resposta:** Objeto com: `state`.
 
