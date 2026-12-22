@@ -6,7 +6,7 @@
 
 **FinFo is a free, open-source desktop app for private communities** — invite-only
 groups with text and voice rooms, Discord-style screen sharing (Go Live), a
-shop of animated powers and profile banners, roles, and safe private chat.
+presence/status, free profile avatar/banner, roles, and safe private chat.
 Made in Brazil. 🇧🇷
 
 - **Website (live):** https://finfo.rtsystems.app
@@ -22,10 +22,10 @@ Made in Brazil. 🇧🇷
 - **Private groups, by invite only** — nobody sees groups they were not invited to. Invite links with expiry, usage limits, temporary members and revoke.
 - **Text & voice rooms** — separate text and voice channels, per-user volume and mute, join/leave sounds, microphone and headphone selection.
 - **Go Live screen sharing** — share a screen, window or tab with system audio, powered by a [LiveKit](https://livekit.io/) SFU (falls back to P2P). Light by design: hardware-encoded video, spectator view, picture-in-picture, fullscreen.
-- **Powers shop (xat-style)** — 171 collectible powers with real layered effects in chat and nicknames (Nameglow, Angel, hands, hair, costumes…), plus a combination lab.
-- **Animated banner shop** — 85 real animated GIF profile banners (Dragon Ball, LoL, Mario, Tibia, CS2, Pokémon, MU, PoE2, Mortal Kombat, GTA 6, NFS, Monster Hunter, Valorant, Dota 2, Diablo 4, CoD…), 5,000 Coins each.
+- **Presence** — online / idle / do-not-disturb / invisible, custom status, real-time messages over the WebSocket gateway.
+- **Free profile banner** — upload your own image/GIF or paste a link; no shop, no coins.
 - **Roles (Cargos)** — Discord-style roles with colors, hierarchy, hoist and per-role permissions.
-- **Profiles** — animated banner, avatar (photo or GIF), badges, "about me", per-server roles.
+- **Profiles** — free banner, avatar (photo or GIF), badges, "about me", per-server roles. Name color comes from the highest role.
 - **Private chat** — 1:1 chat and friend requests.
 - **Desktop app** — installable Windows app (Electron) with in-app updates, start-with-Windows and native voice/screen capture.
 - **Privacy (LGPD)** — 18+ only, consent at signup, data export and account deletion. Privacy policy and terms in [`docs/`](docs/).
