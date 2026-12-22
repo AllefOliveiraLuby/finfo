@@ -71,11 +71,12 @@ em `client/src/livekit.ts`):
   atraso/perda e o emissor ajusta o bitrate continuamente). O selo
   "⚡ Adaptativo · SFU · boa" no palco mostra a qualidade da conexão com o
   SFU (`ConnectionQuality`: excelente/boa/fraca/perdida).
-- **Captura:** começa em **1080p30, teto de 2,5 Mbps**, `contentHint: "motion"`
-  (movimento suave vale mais que detalhe parado — mais barato de codificar,
-  menos latência). É a mesma escada do P2P (1080p30 → 720p30 → 720p15 →
-  480p15 → 360p10); no SFU a adaptação é feita pelo LiveKit, e a escada
-  manual continua valendo como fallback no P2P.
+- **Captura:** começa em **720p30, teto de 2,5 Mbps**, ou na última
+  qualidade que a pessoa escolheu (guardada em `finfo_stream_quality`). O
+  teto sobe com a escolha: 1080p30 usa 4,5 Mbps, 1080p60 usa 8 Mbps. O
+  padrão prioriza movimento (`contentHint: "motion"`); a opção
+  "Nitidez" prioriza detalhe. No SFU a adaptação é feita pelo LiveKit; no
+  P2P vale a escada `SHARE_TIERS` do `App.tsx`.
 - **Áudio do sistema:** capturado junto (`audio: true` no `getDisplayMedia`)
   no Chrome/Edge/WebView2 no Windows. Firefox não captura áudio do sistema.
 
@@ -102,7 +103,7 @@ igual ao Chrome.
    contentHint: "motion" }, { videoCodec, simulcast, videoEncoding })` —
    é aqui que o seletor nativo abre.
 4. A prévia local aparece no palco (`localScreenStream`); o selo mostra
-   `SFU · 1080p30 adaptativo` e depois a qualidade da conexão.
+   resolução, fps e quantas pessoas assistem.
 5. O heartbeat da voz continua marcando `sharing: true`, então os outros
    sabem que há transmissão.
 
@@ -131,7 +132,7 @@ a tela vai pelo SFU.
 | Injeção de DLL/overlay em jogos + detecção de jogo rodando | **Não há**: sem injeção de DLL, sem overlay, sem detecção de jogo. A captura é a API padrão do navegador/WebView2 (tela/janela/aba) |
 | "Go Live" com contagem de espectadores e notificações no servidor | Sem contador de espectadores no servidor (o SFU sabe quantos assistem, mas o FinFo não exibe ainda) |
 | Voz e tela no mesmo SFU | **Voz continua P2P** (sinalização no servidor FinFo, STUN público); só a tela vai pelo SFU. Unificar a voz no LiveKit é um passo seguinte possível |
-| Qualidade até 4K/60fps (Nitro) | Teto de 1080p30 / 2,5 Mbps por enquanto — a escada leve é prioridade do projeto |
+| Qualidade até 4K/60fps (Nitro) | Até a resolução da fonte a 60 fps para todos; o padrão é 720p30 |
 | TURN global do Discord | TURN embutido no LiveKit (porta 3478) ou TURN externo configurado no `livekit.yaml` |
 
 ## Variáveis de ambiente

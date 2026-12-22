@@ -595,7 +595,7 @@ export function BannerShop({
           </p>
           {bannersFree ? (
             <p className="text-sm mt-2">
-              <strong className="text-[#BFE97A]">🎉 Liberado — grátis para todos:</strong>{" "}
+              <strong className="text-[var(--accent-soft)]">🎉 Liberado — grátis para todos:</strong>{" "}
               <span className="text-[var(--dim)]">todos os {BANNER_COUNT} banners são seus, de graça. Equipe qualquer um.</span>
             </p>
           ) : coinsPaused ? (
@@ -617,7 +617,7 @@ export function BannerShop({
           </p>
           <p className="text-[11px] text-[var(--dim)]">banners seus</p>
           {equippedBannerId && (
-            <p className="text-[11px] text-[#BFE97A] font-semibold mt-1">✓ {bannerById(equippedBannerId)?.name ?? equippedBannerId}</p>
+            <p className="text-[11px] text-[var(--accent-soft)] font-semibold mt-1">✓ {bannerById(equippedBannerId)?.name ?? equippedBannerId}</p>
           )}
         </div>
       </section>
@@ -679,7 +679,7 @@ export function BannerShop({
             <section key={f.slug} id={`banner-franchise-${f.slug}`} className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3 scroll-mt-4" aria-label={`Banners de ${f.name}`}>
               <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                 <h3 className="font-bold text-base">{f.name}</h3>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent)]">{f.genre}</span>
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--link)]">{f.genre}</span>
                 <span className="text-xs text-[var(--dim)] ml-auto">
                   {items.length} de 5 · {ownedSet.size > 0 ? `${items.filter((b) => ownedSet.has(b.id)).length} seus` : "vídeo de verdade (GIF animado)"}
                 </span>
