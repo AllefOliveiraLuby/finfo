@@ -8741,7 +8741,11 @@ export function App() {
   useEffect(() => {
     const msgs = pvQuery.data?.messages ?? [];
     const last = msgs[msgs.length - 1];
-    if (pvTarget && last) markPvSeen(pvTarget.id, last.id);
+    if (!pvTarget || !last) return;
+    markPvSeen(pvTarget.id, last.id);
+    // A lista de conversas usa o id da conta; quem abre pela lista de
+    // membros traz o id do membro.
+    if (pvTarget.userId) markPvSeen(pvTarget.userId, last.id);
   }, [pvTarget, pvQuery.data, markPvSeen]);
 
   // Abre o PV com um membro do grupo ou com um amigo (conta). Para amigos,
@@ -10144,7 +10148,7 @@ export function App() {
       ? (resolveAvatarUrl(profile.avatarUrl) ?? defaultAvatarUrlForUser(account.id))
       : (resolveAvatarUrl(pvTarget?.avatarUrl ?? null) ?? defaultAvatarUrlForUser(pvTarget?.userId ?? pvTarget?.id ?? "0"))) ?? "";
   const shownDmThreads = dmThreads.filter((t) => !hiddenDmThreads.includes(t.peerId));
-  const unreadDms = dmThreads.filter((t) => t.lastId > (pvSeen[t.peerId] ?? 0) && pvTarget?.id !== t.peerId);
+  const unreadDms = dmThreads.filter((t) => t.lastId > (pvSeen[t.peerId] ?? 0) && pvTarget?.id !== t.peerId && pvTarget?.userId !== t.peerId);
   const renderDmThread = (t: (typeof dmThreads)[number]) => {
     const unread = unreadDms.includes(t);
     const info = dmThreadInfo(t);
