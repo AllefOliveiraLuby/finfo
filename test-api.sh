@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bateria de testes da API standalone do FinFo 1.1.5 (roda contra servidor local).
+# Bateria de testes da API standalone do FinFo 1.1.6 (roda contra servidor local).
 # Reescrita em 2026-12-22 a partir da bateria da época dos powers/Coins:
 # sistemas removidos na limpeza Discord (powers, Coins, loja, Turbo,
 # Grupo Supremo, tags, VIP, peão) viraram testes negativos (action
