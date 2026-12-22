@@ -6,7 +6,9 @@
 #   2. typecheck do servidor + cliente (bun run typecheck)
 #   3. build do cliente React (bun run build)
 #   4. sobe o servidor fresco, com banco SQLite limpo, numa porta de teste
-#   5. aguarda o /health e roda a bateria de API (./test-api.sh, 1585 testes)
+#   5. aguarda o /health e roda a bateria de API reescrita para a
+#      1.1.5 (./test-api.sh, 1553 testes + 3 bugs conhecidos marcados
+#      KNOWN-BUG sem derrubar) e os smokes focados (scripts/smoke-*.mjs)
 #   6. derruba o servidor no fim (sempre, mesmo se a bateria falhar)
 #
 # O que NÃO faz: não publica nada, não toca em produção, não precisa de
@@ -16,8 +18,7 @@
 # um `if:` menciona `secrets` (incidente da v1.0.5, 2026-12-07).
 #
 # Variáveis de ambiente do teste (só no processo do servidor, nunca no
-# test-api.sh — exportar FINFO_ADMIN_USER_ID dentro dele causa falhas
-# falsas, porque a bateria espera o grant dos 100 primeiros sem admin):
+# test-api.sh):
 #   - LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET: valores DUMMY.
 #     A bateria só assina tokens JWT localmente (§15); nenhum pacote sai
 #     para um SFU de verdade. Sem eles, o teste cairia no ramo "sem
@@ -117,9 +118,23 @@ jobs:
           cat "$RUNNER_TEMP/finfo-ci-server.log"
           exit 1
 
-      - name: Bateria de API (test-api.sh)
+      - name: Bateria de API 1.1.5 (test-api.sh)
         timeout-minutes: 20
         run: bash ./test-api.sh "$CI_BASE_URL" "$CI_DB"
+
+      # Smokes focados no mesmo servidor: cobrem gateway de usuário,
+      # privacidade de DM, cargos/anti-escalada, stream, fotos até
+      # 10 MB e banner/nameglow com contas próprias (sufixo único),
+      # sem depender de banco vazio. A bateria cobre a API ampla;
+      # os smokes, os fluxos ponta a ponta da 1.1.x.
+      - name: Smokes 1.1.x (scripts/smoke-*.mjs)
+        timeout-minutes: 10
+        run: |
+          set -e
+          for smoke in scripts/smoke-*.mjs; do
+            echo "== $smoke"
+            bun "$smoke" "$CI_BASE_URL"
+          done
 
       - name: Derrubar o servidor de teste
         if: always()
