@@ -11,9 +11,8 @@
 //   presença + sinalização, como antes. A TELA (Go Live) usa o SFU LiveKit
 //   quando configurado (POST /livekit/token) e cai para P2P quando não.
 import { join } from "node:path";
-import { Actions, canPublishInStage, sweepTemporaryMembers } from "./actions";
+import { Actions, canPublishInStage, channelPermissionsFor, sweepTemporaryMembers } from "./actions";
 import { db } from "./db";
-import { POWERS_CATALOG } from "./powers";
 import * as schema from "./schema";
 import {
   canonicalOrigin,
@@ -135,7 +134,7 @@ async function serveStatic(pathname: string): Promise<Response> {
   // index.html para o cliente resolver o convite na tela de entrada.
   // Outras rotas desconhecidas continuam 404.
   const rel =
-    pathname === "/" || pathname === "/invite" || pathname.startsWith("/invite/")
+    pathname === "/" || pathname === "/download" || pathname === "/conhecer" || pathname === "/invite" || pathname.startsWith("/invite/")
       ? "index.html"
       : pathname.replace(/^\/+/, "");
   if (rel.includes("..")) return new Response("Not found", { status: 404 });
@@ -292,7 +291,6 @@ const server = Bun.serve<{ connId: string }>({
         return json({
           ok: true,
           app: "FinFo",
-          powers: POWERS_CATALOG.length,
           googleConfigured: isGoogleConfigured(),
           liveKitConfigured: isLiveKitConfigured(),
           liveKitUrl: isLiveKitConfigured() ? LIVEKIT_URL : null,
@@ -437,6 +435,11 @@ const server = Bun.serve<{ connId: string }>({
           .from(schema.members)
           .where(and(eq(schema.members.groupId, voiceRoom.groupId), eq(schema.members.userId, user.id)));
         if (!memberRows[0]) return json({ error: "Você não é membro deste grupo." }, 403);
+        // Canal de voz privado: sem viewChannel não assina; publicar
+        // exige também connect (cargo revogado fecha a porta do SFU).
+        const voicePerms = await channelPermissionsFor(user.id, roomId);
+        if (!voicePerms.has("viewChannel")) return json({ error: "Você não tem acesso a este canal." }, 403);
+        if (wantsPublish && !voicePerms.has("connect")) return json({ error: "Você não tem permissão para entrar neste canal de voz." }, 403);
         if (wantsPublish) {
           // 1.0.16 (Pacote 9 — P1-3): no palco, só orador ou
           // moderador publica — a plateia recebe só assinatura, mesmo
@@ -539,8 +542,6 @@ const server = Bun.serve<{ connId: string }>({
               roomId: hook.channelId,
               senderId: `webhook-${hook.id}`,
               senderName: username,
-              pawn: "🔗",
-              magic: null,
               text,
               createdAt: Date.now(),
             })
@@ -597,7 +598,7 @@ const server = Bun.serve<{ connId: string }>({
 });
 
 console.log(`[finfo] FinFo standalone no ar: http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
-console.log(`[finfo] Powers no catálogo: ${POWERS_CATALOG.length} | Google OAuth configurado: ${isGoogleConfigured() ? "sim" : "NÃO (ver README)"} | LiveKit (Go Live SFU): ${isLiveKitConfigured() ? `sim (${LIVEKIT_URL})` : "não — tela via P2P"}`);
+console.log(`[finfo] Google OAuth configurado: ${isGoogleConfigured() ? "sim" : "NÃO (ver README)"} | LiveKit (Go Live SFU): ${isLiveKitConfigured() ? `sim (${LIVEKIT_URL})` : "não — tela via P2P"}`);
 
 // 1.0.7.1 — faxina periódica da voz (o servidor não tinha nenhum job de
 // limpeza): sinais de voz órfãos (nunca lidos) somem após 10 min e

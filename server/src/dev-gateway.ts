@@ -63,6 +63,9 @@ interface RingEntry {
   d: unknown;
   groupId?: string;
   appId?: string;
+  onlyUserId?: string;
+  /** Só estas contas (ex.: quem tem viewChannel num canal privado). */
+  onlyUserIds?: string[];
 }
 
 export const GATEWAY_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -150,6 +153,29 @@ export function getGatewayUrl(origin: string): string {
 // Ciclo de vida da conexão (chamado pelos handlers do Bun.serve)
 // ---------------------------------------------------------------------------
 
+
+/** Resolve um token de Identify/Resume: bot/OAuth (dev platform) ou
+    token de sessão do cliente web (tabela sessions, não expirado). */
+async function identityForToken(token: string): Promise<GatewayIdentity | null> {
+  const valid = await validateOAuthToken(token);
+  if (valid) {
+    if (valid.token.kind === "bot") {
+      return { kind: "bot", appId: valid.app.id, username: valid.app.name, displayName: valid.app.name, bot: true };
+    }
+    if (valid.user) {
+      return { kind: "user", userId: valid.user.id, username: valid.user.username, displayName: valid.user.displayName, bot: false };
+    }
+    return null;
+  }
+  const rows = await db.select().from(schema.sessions).where(eq(schema.sessions.token, token));
+  const session = rows[0];
+  if (!session || session.expiresAt < Date.now()) return null;
+  const users = await db.select().from(schema.users).where(eq(schema.users.id, session.userId));
+  const user = users[0];
+  if (!user) return null;
+  return { kind: "user", userId: user.id, username: user.username, displayName: user.displayName, bot: false };
+}
+
 export function handleGatewayOpen(ws: GatewaySocket): void {
   hello(ws);
 }
@@ -197,18 +223,8 @@ export async function handleGatewayMessage(ws: GatewaySocket, raw: string | Buff
     if (connections.has(ws.data.connId)) return; // já identificado
     const token = data.token;
     if (typeof token !== "string" || !token) return invalidSession(ws);
-    const valid = await validateOAuthToken(token);
-    if (!valid) return invalidSession(ws);
-    // Token de aplicação (client credentials, sem usuário) não
-    // identifica ninguém no gateway: sessão inválida.
-    if (valid.token.kind !== "bot" && !valid.user) return invalidSession(ws);
-    let identity: GatewayIdentity;
-    if (valid.token.kind === "bot") {
-      identity = { kind: "bot", appId: valid.app.id, username: valid.app.name, displayName: valid.app.name, bot: true };
-    } else {
-      if (!valid.user) return invalidSession(ws);
-      identity = { kind: "user", userId: valid.user.id, username: valid.user.username, displayName: valid.user.displayName, bot: false };
-    }
+    const identity = await identityForToken(token);
+    if (!identity) return invalidSession(ws);
     const groupIds = await groupsForIdentity(identity);
     const sessionId = `sess-${randomHex(12)}`;
     const conn: GatewayConnection = {
@@ -249,12 +265,12 @@ export async function handleGatewayMessage(ws: GatewaySocket, raw: string | Buff
     if (!stored || stored.disconnectedAt === 0 || Date.now() - stored.disconnectedAt > SESSION_TTL_MS) {
       return invalidSession(ws);
     }
-    const valid = await validateOAuthToken(token);
-    if (!valid) return invalidSession(ws);
+    const resumeIdentity = await identityForToken(token);
+    if (!resumeIdentity) return invalidSession(ws);
     const matches =
       stored.identity.kind === "bot"
-        ? valid.token.kind === "bot" && valid.app.id === stored.identity.appId
-        : valid.user?.id === stored.identity.userId;
+        ? resumeIdentity.kind === "bot" && resumeIdentity.appId === stored.identity.appId
+        : resumeIdentity.kind === "user" && resumeIdentity.userId === stored.identity.userId;
     if (!matches) return invalidSession(ws);
     // A conexão antiga (se ainda viva) é substituída por esta.
     if (stored.connId) {
@@ -285,6 +301,8 @@ export async function handleGatewayMessage(ws: GatewaySocket, raw: string | Buff
     // pelo que a identidade pode ver.
     for (const entry of ring) {
       if (entry.s <= seq) continue;
+      if (entry.onlyUserId && !(conn.identity.kind === "user" && conn.identity.userId === entry.onlyUserId)) continue;
+      if (entry.onlyUserIds && !(conn.identity.kind === "user" && entry.onlyUserIds.includes(conn.identity.userId))) continue;
       if (entry.groupId && !conn.groupIds.has(entry.groupId)) continue;
       if (entry.appId && !(conn.identity.kind === "bot" && conn.identity.appId === entry.appId)) continue;
       send(ws, { op: 0, t: entry.t, s: entry.s, d: entry.d });
@@ -307,16 +325,20 @@ interface EmitOptions {
   appId?: string;
   /** Só conexões desta conta recebem (respostas efêmeras). */
   onlyUserId?: string;
+  onlyUserIds?: string[];
 }
 
 function emit(t: string, d: unknown, opts: EmitOptions): void {
   globalSeq += 1;
   const envelope = { op: 0, t, s: globalSeq, d };
-  ring.push({ s: globalSeq, t, d, groupId: opts.groupId, appId: opts.appId });
+  ring.push({ s: globalSeq, t, d, groupId: opts.groupId, appId: opts.appId, onlyUserId: opts.onlyUserId, onlyUserIds: opts.onlyUserIds });
   if (ring.length > RING_MAX) ring.splice(0, ring.length - RING_MAX);
   for (const conn of [...connections.values()]) {
     if (opts.onlyUserId !== undefined) {
       if (conn.identity.kind !== "user" || conn.identity.userId !== opts.onlyUserId) continue;
+    } else if (opts.onlyUserIds !== undefined) {
+      if (conn.identity.kind !== "user" || !opts.onlyUserIds.includes(conn.identity.userId)) continue;
+      if (opts.groupId !== undefined && !conn.groupIds.has(opts.groupId)) continue;
     } else if (opts.groupId !== undefined) {
       if (!conn.groupIds.has(opts.groupId)) continue;
     } else if (opts.appId !== undefined) {
@@ -334,9 +356,9 @@ export function broadcastToGroup(
   groupId: string,
   eventName: string,
   data: unknown,
-  opts: { onlyUserId?: string } = {},
+  opts: { onlyUserId?: string; onlyUserIds?: string[] } = {},
 ): void {
-  emit(eventName, data, { groupId, onlyUserId: opts.onlyUserId });
+  emit(eventName, data, { groupId, onlyUserId: opts.onlyUserId, onlyUserIds: opts.onlyUserIds });
 }
 
 /** Um evento para uma aplicação: só as conexões do bot dela recebem. */
@@ -408,11 +430,23 @@ export function gatewayMessagePayload(row: GatewayMessageRow, groupId: string): 
     group_id: groupId,
     sender_id: row.senderId,
     sender_name: row.senderName,
-    pawn: row.pawn,
     text: row.text,
     image: row.image ?? null,
     author_id: row.authorId ?? null,
     edited: row.edited === 1,
     created_at: new Date(row.createdAt).toISOString(),
   };
+}
+
+/** Um evento só para as conexões de uma conta (DMs, notificações). */
+export function broadcastToUser(userId: string, eventName: string, data: unknown): void {
+  emit(eventName, data, { onlyUserId: userId });
+}
+
+/** A conta tem pelo menos uma conexão viva no gateway? (presença) */
+export function isUserConnected(userId: string): boolean {
+  for (const conn of connections.values()) {
+    if (conn.identity.kind === "user" && conn.identity.userId === userId) return true;
+  }
+  return false;
 }

@@ -30,12 +30,9 @@
 // chat do FinFo e são despachadas no gateway da Fase 3 como
 // MESSAGE_CREATE (ver dev-gateway.ts).
 // authorId é o id da conta (usuário) ou NULL (bot); senderId é a linha
-// de membro que enviou. Bots não possuem powers: os códigos no texto
-// ficam como texto puro (usedPowers vazio).
 import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { db } from "./db";
 import * as schema from "./schema";
-import { POWERS_CATALOG } from "./powers";
 import { broadcastPresence, broadcastToGroup, gatewayMessagePayload, getGatewayUrl } from "./dev-gateway";
 import { getPresence, parsePresenceInput, presencesForUserIds, setPresence } from "./dev-presence";
 import {
@@ -50,7 +47,7 @@ import {
   type DevScope,
   type ValidOAuthToken,
 } from "./dev-platform";
-import { effectiveOwnedMagics, inviteCode, resolveUsedPowers, validChatImage, validateGroupIcon } from "./actions";
+import { channelViewerUserIds, inviteCode, validChatImage, validateGroupIcon } from "./actions";
 
 type UserRow = typeof schema.users.$inferSelect;
 type GroupRow = typeof schema.groups.$inferSelect;
@@ -207,8 +204,8 @@ async function roomForIdentity(ident: Identity, roomId: string): Promise<{ room:
 // ---------------------------------------------------------------------------
 // Formas públicas
 // ---------------------------------------------------------------------------
-function publicGroup(g: GroupRow): { id: string; name: string; icon: string; isSupreme: boolean } {
-  return { id: g.id, name: g.name, icon: g.icon, isSupreme: g.isSupreme === 1 };
+function publicGroup(g: GroupRow): { id: string; name: string; icon: string } {
+  return { id: g.id, name: g.name, icon: g.icon };
 }
 
 // Nome sem o sufixo de cargo ("Nome (Fundador)" -> "Nome", 1.0.14).
@@ -224,30 +221,19 @@ function publicMessage(m: MessageRow): {
   id: number;
   senderId: string;
   senderName: string;
-  pawn: string;
   text: string;
   image: string | null;
   edited: boolean;
   createdAt: string;
-  usedPowers: string[];
 } {
-  let usedPowers: string[] = [];
-  try {
-    const parsed: unknown = JSON.parse(m.usedPowers ?? "[]");
-    if (Array.isArray(parsed)) usedPowers = parsed.filter((x): x is string => typeof x === "string");
-  } catch {
-    usedPowers = [];
-  }
   return {
     id: m.id,
     senderId: m.senderId,
     senderName: stripRoleSuffix(m.senderName),
-    pawn: m.pawn,
     text: m.text,
     image: m.image ?? null,
     edited: m.edited === 1,
     createdAt: new Date(m.createdAt).toISOString(),
-    usedPowers,
   };
 }
 
@@ -363,8 +349,8 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
     const iconErr = validateGroupIcon(body.icon);
     if (iconErr) throw new ApiError(400, iconErr);
   }
-  // Mesmo esqueleto do createGroup (tier standard): sem custo em Coins,
-  // o criador vira fundador (cargo Admin + VIP) e ganha a Sala Principal.
+  // Mesmo esqueleto do createGroup: o criador vira fundador (cargo
+  // Admin) e ganha a Sala Principal.
   const stamp = Date.now();
   const groupId = `grp-${stamp}`;
   const roomId = `room-${stamp}`;
@@ -376,14 +362,12 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
     icon,
     unlocked: 1,
     inviteCode: code,
-    isSupreme: 0,
     sort: sortRows.length,
     createdAt: stamp,
     createdBy: ident.user.id,
   });
   await db.insert(schema.roles).values([
-    { id: `tag-admin-${stamp}`, groupId, name: "Admin", color: "#f43f5e", position: 0, hoist: 1, permissions: '{"createInvite":true,"manageRoles":true,"manageChannels":true,"kick":true,"moveMembers":true,"manageGroup":true,"editTags":true}' },
-    { id: `tag-vip-${stamp}`, groupId, name: "VIP", color: "#f59e0b", position: 1, hoist: 0, permissions: "{}" },
+    { id: `tag-admin-${stamp}`, groupId, name: "Admin", color: "#f43f5e", position: 0, hoist: 1, permissions: '{"createInvite":true,"manageRoles":true,"manageChannels":true,"kick":true,"moveMembers":true,"manageGroup":true}' },
   ]);
   const founderId = `mem-${ident.user.id}`;
   // 1.0.16 (correção do print): sem o sufixo — igual ao createGroup de
@@ -393,15 +377,12 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
     groupId,
     id: founderId,
     name: founderName,
-    pawn: "👑",
-    magic: null,
     isSelf: 1,
     sort: 0,
     userId: ident.user.id,
   });
   await db.insert(schema.memberRoles).values([
     { groupId, memberId: founderId, roleId: `tag-admin-${stamp}` },
-    { groupId, memberId: founderId, roleId: `tag-vip-${stamp}` },
   ]);
   await db.insert(schema.groupInvites).values({
     id: `inv-${groupId}`,
@@ -415,17 +396,15 @@ async function handleCreateGroup(ident: Identity, req: Request): Promise<Respons
     temporary: 0,
     canCreateBy: "admin",
   });
-  await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", restricted: 0, sort: 0 });
+  await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", sort: 0 });
   await db.insert(schema.messages).values({
     roomId,
     senderId: "me",
     senderName: "Sistema FinFo",
-    pawn: "✨",
-    magic: "neon",
     text: `Grupo privado "${name}" criado! Convite exclusivo: ${code}`,
     createdAt: stamp,
   });
-  return apiJson({ id: groupId, name, icon, inviteCode: code, isSupreme: false }, 201);
+  return apiJson({ id: groupId, name, icon, inviteCode: code }, 201);
 }
 
 async function handleGetGroup(ident: Identity, groupId: string): Promise<Response> {
@@ -462,7 +441,6 @@ async function handleListMembers(ident: Identity, groupId: string): Promise<Resp
     rows.map((m) => ({
       id: m.id,
       name: m.name,
-      pawn: m.pawn,
       isBot: isBotMemberId(m.id),
       userId: m.userId ?? null,
       presence: m.userId ? (presences.get(m.userId) ?? null) : null,
@@ -478,7 +456,7 @@ async function handleListRooms(ident: Identity, groupId: string): Promise<Respon
     .from(schema.rooms)
     .where(eq(schema.rooms.groupId, group.id))
     .orderBy(asc(schema.rooms.sort));
-  return apiJson(rows.map((r) => ({ id: r.id, name: r.name, restricted: r.restricted === 1 })));
+  return apiJson(rows.map((r) => ({ id: r.id, name: r.name,  })));
 }
 
 async function handleCreateRoom(ident: Identity, groupId: string, req: Request): Promise<Response> {
@@ -493,17 +471,15 @@ async function handleCreateRoom(ident: Identity, groupId: string, req: Request):
   const name = validName(body.name, "name");
   const roomId = `room-${Date.now()}-${randomHex(4)}`;
   const existing = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, group.id));
-  await db.insert(schema.rooms).values({ id: roomId, groupId: group.id, name, restricted: 0, sort: existing.length });
+  await db.insert(schema.rooms).values({ id: roomId, groupId: group.id, name, sort: existing.length });
   await db.insert(schema.messages).values({
     roomId,
     senderId: "me",
     senderName: "Sistema FinFo",
-    pawn: "✨",
-    magic: "neon",
     text: `Sala "${name}" criada com chat de texto e voz vinculados.`,
     createdAt: Date.now(),
   });
-  return apiJson({ id: roomId, groupId: group.id, name, restricted: false }, 201);
+  return apiJson({ id: roomId, groupId: group.id, name }, 201);
 }
 
 async function handleListMessages(ident: Identity, roomId: string, url: URL): Promise<Response> {
@@ -551,40 +527,27 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
     throw new ApiError(400, "Imagem inválida: envie um print em PNG, JPEG, GIF ou WebP com no máximo 2 MB.");
   }
   if (!text && !image) throw new ApiError(400, "Escreva uma mensagem ou anexe um print.");
-  // Sala restrita: mesma regra do chat normal — sem o cargo exigido, não
-  // fala (bots não têm cargos, então também não falam nessas salas).
-  if (room.restricted === 1) {
-    const allowed = await db.select().from(schema.roomTags).where(eq(schema.roomTags.roomId, room.id));
-    if (allowed.length > 0) {
-      const mine = await db
-        .select()
-        .from(schema.memberRoles)
-        .where(and(eq(schema.memberRoles.groupId, group.id), eq(schema.memberRoles.memberId, sender.id)));
-      const allowedIds = new Set(allowed.map((t) => t.tagId));
-      if (!mine.some((mt) => allowedIds.has(mt.roleId))) {
-        throw new ApiError(403, "Você não possui o cargo necessário para falar nesta sala.");
-      }
+  // Canal privado/anúncio: sobrescritas valem também para bots e API —
+  // @everyone negando viewChannel/sendMessages bloqueia, salvo allow
+  // explícito de um cargo do remetente ou dele mesmo.
+  {
+    const overrides = await db.select().from(schema.roomOverrides).where(eq(schema.roomOverrides.roomId, room.id));
+    const mine = await db
+      .select()
+      .from(schema.memberRoles)
+      .where(and(eq(schema.memberRoles.groupId, group.id), eq(schema.memberRoles.memberId, sender.id)));
+    const myRoleIds = new Set(mine.map((mt) => mt.roleId));
+    const parse = (raw: string): string[] => { try { const v: unknown = JSON.parse(raw); return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []; } catch { return []; } };
+    for (const perm of ["viewChannel", "sendMessages"]) {
+      const everyone = overrides.find((o) => o.targetType === "role" && o.targetId === "@everyone");
+      if (!everyone || !parse(everyone.deny).includes(perm)) continue;
+      const allowed = overrides.some((o) =>
+        ((o.targetType === "role" && myRoleIds.has(o.targetId)) || (o.targetType === "member" && sender.userId !== null && o.targetId === sender.userId)) &&
+        parse(o.allow).includes(perm));
+      if (!allowed) throw new ApiError(403, "Você não tem permissão para falar nesta sala.");
     }
   }
-  // Powers: só valem os que o remetente possui (em Grupo Supremo, todos).
-  // Bots não possuem powers: os códigos ficam como texto puro.
-  let usedPowers: string[] = [];
-  let magic: string | null = null;
-  let nickCode: string | null = null;
-  let authorId: string | null = null;
-  if (ident.kind === "user") {
-    authorId = ident.user.id;
-    const usableOwned = group.isSupreme === 1
-      ? new Set(POWERS_CATALOG.map((p) => p.id))
-      : await effectiveOwnedMagics(ident.user.id);
-    usedPowers = resolveUsedPowers(text, usableOwned);
-    const profRow = (await db.select().from(schema.profile).limit(1))[0];
-    magic = profRow && (profRow.lifetimeActive === 1 || group.isSupreme === 1) ? profRow.equippedMagic : null;
-    // Cor/glow do nome POR USUÁRIO (migração 0035): o código da linha
-    // users de quem envia — nunca mais o da linha global profile.
-    const authorRow = (await db.select().from(schema.users).where(eq(schema.users.id, ident.user.id)))[0];
-    nickCode = authorRow?.nickCode ?? null;
-  }
+  const authorId = ident.kind === "user" ? ident.user.id : null;
   const now = Date.now();
   const inserted = await db
     .insert(schema.messages)
@@ -592,15 +555,11 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
       roomId: room.id,
       senderId: sender.id,
       senderName: stripRoleSuffix(sender.name),
-      pawn: sender.pawn,
-      magic,
       text,
       image,
       authorId,
       edited: 0,
       replyTo: null,
-      usedPowers: JSON.stringify(usedPowers),
-      nickCode,
       createdAt: now,
     })
     .returning({ id: schema.messages.id });
@@ -610,7 +569,7 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
   if (!saved) throw new ApiError(500, "Falha ao salvar a mensagem.");
   // Gateway (Fase 3): a mensagem chega em tempo real a quem está
   // conectado no grupo.
-  broadcastToGroup(group.id, "MESSAGE_CREATE", gatewayMessagePayload(saved, group.id));
+  broadcastToGroup(group.id, "MESSAGE_CREATE", gatewayMessagePayload(saved, group.id), { onlyUserIds: await channelViewerUserIds(group.id, room.id) });
   return apiJson(publicMessage(saved), 201);
 }
 
@@ -636,7 +595,7 @@ async function handleDeleteMessage(ident: Identity, roomId: string, messageIdRaw
     throw new ApiError(403, "Tokens de aplicação não podem apagar mensagens.");
   }
   await db.delete(schema.messages).where(eq(schema.messages.id, messageId));
-  broadcastToGroup(room.groupId, "MESSAGE_DELETE", { id: messageId, room_id: room.id, group_id: room.groupId });
+  broadcastToGroup(room.groupId, "MESSAGE_DELETE", { id: messageId, room_id: room.id, group_id: room.groupId }, { onlyUserIds: await channelViewerUserIds(room.groupId, room.id) });
   return apiJson({ ok: true });
 }
 
@@ -827,15 +786,11 @@ async function handleInteractionCallback(ident: Identity, interactionId: string,
       roomId: interaction.roomId,
       senderId: sender.id,
       senderName: stripRoleSuffix(sender.name),
-      pawn: sender.pawn,
-      magic: null,
       text,
       image: null,
       authorId: null,
       edited: 0,
       replyTo: null,
-      usedPowers: "[]",
-      nickCode: null,
       ephemeralTo: ephemeral ? interaction.userId : null,
       createdAt: now,
     })
@@ -852,7 +807,7 @@ async function handleInteractionCallback(ident: Identity, interactionId: string,
       onlyUserId: interaction.userId,
     });
   } else {
-    broadcastToGroup(interaction.groupId, "MESSAGE_CREATE", gatewayMessagePayload(saved, interaction.groupId));
+    broadcastToGroup(interaction.groupId, "MESSAGE_CREATE", gatewayMessagePayload(saved, interaction.groupId), { onlyUserIds: await channelViewerUserIds(interaction.groupId, saved.roomId) });
   }
   return apiJson({ ok: true, message: publicMessage(saved) });
 }

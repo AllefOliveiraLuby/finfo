@@ -258,8 +258,6 @@ export async function installBot(app: DevAppRow, groupId: string, addedByUserId:
       groupId,
       id: memberId,
       name: app.name,
-      pawn: "🤖",
-      magic: null,
       isSelf: 0,
       sort: siblings.length,
       userId: null,

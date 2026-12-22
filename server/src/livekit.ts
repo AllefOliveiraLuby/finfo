@@ -130,7 +130,10 @@ export async function mintLiveKitToken(opts: {
     roomJoin: true,
     canPublish: opts.canPublish,
     canSubscribe: true,
-    canPublishData: false,
+    // Data channel: meta da transmissão + screen-watch/unwatch
+    // (contagem de espectadores). Com false, o publishData do cliente
+    // era recusado pelo SFU e espectadores/meta nunca chegavam.
+    canPublishData: true,
   });
   return at.toJwt();
 }

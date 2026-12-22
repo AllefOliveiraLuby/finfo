@@ -7,7 +7,7 @@
 // cliente nunca decide sozinho qual versão registrar.
 
 /** Versão vigente da Política de Privacidade e dos Termos de Uso. */
-export const LGPD_POLICY_VERSION = "1.0";
+export const LGPD_POLICY_VERSION = "1.1";
 
 /** Encarregado pelo tratamento de dados pessoais (DPO). */
 export const DPO_NAME = "Allef Oliveira";
