@@ -13,7 +13,7 @@
 | SFU | **LiveKit** (binário único em Go, open-source, `livekit-server`) |
 | Por que LiveKit e não mediasoup? | O mediasoup é uma biblioteca: exige montar servidor de sinalização, gerenciar routers/transports e escrever muito código próprio. O LiveKit já é um SFU completo — sinalização, salas, tokens JWT, simulcast/SVC, dynacast, TURN embutido — e o `livekit-client` já resolve publicação/assinatura no navegador. Menos código nosso, menos lugar para quebrar. |
 | Versões usadas | `livekit-client` 2.26.2 (navegador/app) e `livekit-server-sdk` 2.20.1 (emissão de tokens no servidor FinFo) |
-| Papel do servidor FinFo | **Só assinar tokens JWT** (`POST /livekit/token`, 6h, sala `finfo-tela-<roomId>`, publicar+assistir, sem `canPublishData`). A mídia nunca passa pelo servidor FinFo: vai do navegador/app direto para o SFU. |
+| Papel do servidor FinFo | **Só assinar tokens JWT** (`POST /livekit/token`, 6h, sala `finfo-tela-<roomId>`, publicar+assistir, com `canPublishData` para a contagem de espectadores e os dados da transmissão). A mídia nunca passa pelo servidor FinFo: vai do navegador/app direto para o SFU. |
 | Papel do SFU | Receber a captura de quem transmite e **encaminhar** para cada espectador, **sem re-codificar** (só repassa os pacotes). É isso que escala: com 10 espectadores, quem transmite envia 1 vez, não 10 — no P2P direto, cada espectador novo custa um novo envio. O SFU também **esconde o IP** dos participantes (ninguém vê o IP de ninguém, só o do SFU). |
 
 ## Onde o SFU roda (importante)

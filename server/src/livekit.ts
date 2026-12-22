@@ -130,7 +130,10 @@ export async function mintLiveKitToken(opts: {
     roomJoin: true,
     canPublish: opts.canPublish,
     canSubscribe: true,
-    canPublishData: false,
+    // Mensagens curtas entre quem transmite e quem assiste (contagem de
+    // espectadores, qualidade, "com áudio", transmissão pausada). Quem só
+    // assiste também precisa: é ele que avisa que entrou e que saiu.
+    canPublishData: true,
   });
   return at.toJwt();
 }

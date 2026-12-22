@@ -15,7 +15,7 @@ import {
   type MenuGroupRef,
   type RoomMenuInfo,
 } from "./context-menus";
-import { ScreenShareSession, type LiveKitHealth, type ScreenMeta, type ScreenShareQuality, type StreamFps, type StreamResolution } from "./livekit";
+import { ScreenShareSession, type LiveKitHealth, type ScreenMeta, type ScreenShareQuality, type StreamFocus, type StreamFps, type StreamResolution } from "./livekit";
 // Supressão de ruído RNNoise (estilo Krisp): cadeia WASM/AudioWorklet do
 // microfone local. Desenho em docs/supressao-ruido-krisp-rnnoise.md.
 import { createRnnoiseChain, type NoiseCpuStats, type NoiseMode, type RnnoiseChain } from "./audio/noise-chain";
@@ -86,7 +86,9 @@ function loadLiveKit() {
 type State = ApiResponse<typeof api, "getState">;
 type Group = State["groups"][number];
 type Member = Group["members"][number];
-type Participant = ApiResponse<typeof api, "voiceParticipants">["participants"][number];
+// `deafened` não vem do servidor: chega direto do outro peer (ver
+// PeerLiveState) e só existe quando os dois lados estão conectados.
+type Participant = ApiResponse<typeof api, "voiceParticipants">["participants"][number] & { deafened?: boolean };
 type AccountInfo = NonNullable<ApiResponse<typeof api, "getSession">["account"]>;
 
 const SESSION_KEY = "tracfe_session_token";
@@ -1223,13 +1225,21 @@ function myPeerId(): string {
 // (RTT, packet loss, available bandwidth, encoder quality limitation).
 // ---------------------------------------------------------------------------
 const SHARE_TIERS = [
-  { label: "1080p30", width: 1920, height: 1080, fps: 30, bitrate: 2_500_000 },
-  { label: "720p30", width: 1280, height: 720, fps: 30, bitrate: 1_200_000 },
-  { label: "720p15", width: 1280, height: 720, fps: 15, bitrate: 700_000 },
-  { label: "480p15", width: 854, height: 480, fps: 15, bitrate: 400_000 },
-  { label: "360p10", width: 640, height: 360, fps: 10, bitrate: 220_000 },
+  { label: "1080p60", width: 1920, height: 1080, fps: 60, bitrate: 7_000_000 },
+  { label: "1080p30", width: 1920, height: 1080, fps: 30, bitrate: 4_000_000 },
+  { label: "1080p15", width: 1920, height: 1080, fps: 15, bitrate: 2_500_000 },
+  { label: "720p60", width: 1280, height: 720, fps: 60, bitrate: 3_500_000 },
+  { label: "720p30", width: 1280, height: 720, fps: 30, bitrate: 2_000_000 },
+  { label: "720p15", width: 1280, height: 720, fps: 15, bitrate: 1_200_000 },
+  { label: "480p30", width: 854, height: 480, fps: 30, bitrate: 900_000 },
+  { label: "480p15", width: 854, height: 480, fps: 15, bitrate: 500_000 },
+  { label: "360p10", width: 640, height: 360, fps: 10, bitrate: 250_000 },
 ] as const;
-const SHARE_START_TIER = 1; // 720p30: leve por padrão
+// Tira o som do próprio FinFo (as vozes da chamada) da captura do
+// sistema: sem isto os amigos ouvem eco de si mesmos. Navegadores que não
+// conhecem a opção a ignoram; o tipo do TypeScript ainda não a tem.
+const NO_OWN_AUDIO = { restrictOwnAudio: true } as MediaTrackConstraints;
+const SHARE_START_TIER = 4; // 720p30: leve por padrão
 
 // Go Live (1.0.20): qualidade escolhida no seletor. Decisão do Allef
 // (2026-12-11 10:38, atualizada): TUDO LIBERADO para todos por enquanto
@@ -1249,15 +1259,26 @@ const STREAM_RESOLUTIONS: { id: StreamResolution; label: string }[] = [
   { id: "source", label: "Fonte" },
 ];
 const STREAM_FPS_OPTIONS: StreamFps[] = [15, 30, 60];
-// Teto de captura/bitrate por qualidade (espelha STREAM_QUALITY_PRESETS
-// do livekit.ts; aqui também serve o caminho P2P).
-const STREAM_QUALITY_CAPS: Record<StreamResolution, { width: number; height: number; bitrate: number }> = {
-  "480p": { width: 854, height: 480, bitrate: 400_000 },
-  "720p": { width: 1280, height: 720, bitrate: 1_200_000 },
-  "1080p": { width: 1920, height: 1080, bitrate: 2_500_000 },
-  "1440p": { width: 2560, height: 1440, bitrate: 4_000_000 },
-  source: { width: 3840, height: 2160, bitrate: 6_000_000 },
+// Teto de captura por qualidade no caminho P2P (o bitrate vem da escada).
+const STREAM_QUALITY_CAPS: Record<StreamResolution, { width: number; height: number }> = {
+  "480p": { width: 854, height: 480 },
+  "720p": { width: 1280, height: 720 },
+  "1080p": { width: 1920, height: 1080 },
+  "1440p": { width: 2560, height: 1440 },
+  source: { width: 3840, height: 2160 },
 };
+// Última qualidade escolhida, lembrada entre sessões.
+function readStoredStreamQuality(): StreamQuality {
+  try {
+    const v = JSON.parse(localStorage.getItem("finfo_stream_quality") ?? "null") as Partial<StreamQuality> | null;
+    const resolution = STREAM_RESOLUTIONS.find((r) => r.id === v?.resolution)?.id;
+    const fps = STREAM_FPS_OPTIONS.find((f) => f === v?.fps);
+    if (resolution && fps) return { resolution, fps, focus: v?.focus === "detail" ? "detail" : "motion" };
+  } catch {
+    /* valor antigo ou corrompido */
+  }
+  return DEFAULT_STREAM_QUALITY;
+}
 function streamQualityLabel(q: StreamQuality): string {
   return `${q.resolution === "source" ? "Fonte" : q.resolution} · ${q.fps} fps`;
 }
@@ -1359,7 +1380,7 @@ function ShareGearMenuPortal(props: {
           <button
             key={r.id}
             type="button"
-            onClick={() => props.onChangeQuality({ resolution: r.id, fps: q.fps })}
+            onClick={() => props.onChangeQuality({ ...q, resolution: r.id })}
             aria-pressed={q.resolution === r.id}
             className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.resolution === r.id ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#BFE97A]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
           >
@@ -1372,7 +1393,7 @@ function ShareGearMenuPortal(props: {
           <button
             key={f}
             type="button"
-            onClick={() => props.onChangeQuality({ resolution: q.resolution, fps: f })}
+            onClick={() => props.onChangeQuality({ ...q, fps: f })}
             aria-pressed={q.fps === f}
             className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.fps === f ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#BFE97A]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
           >
@@ -1380,7 +1401,26 @@ function ShareGearMenuPortal(props: {
           </button>
         ))}
       </div>
-      <p className="text-[11px] text-[var(--dim)] mt-1.5">Agora: {streamQualityLabel(q)} · vale para todos, sem trava de Turbo.</p>
+      <div className="flex gap-1 mt-1" role="group" aria-label="Prioridade da imagem">
+        {STREAM_FOCUS_OPTIONS.map((o) => {
+          const on = (q.focus ?? "motion") === o.id;
+          return (
+            <button
+              key={o.id}
+              type="button"
+              title={o.hint}
+              onClick={() => props.onChangeQuality({ ...q, focus: o.id })}
+              aria-pressed={on}
+              className={`flex-1 px-2 py-1 rounded-lg border text-[11px] font-bold ${on ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#BFE97A]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+            >
+              {o.label}
+            </button>
+          );
+        })}
+      </div>
+      <p className="text-[11px] text-[var(--dim)] mt-1.5">
+        {STREAM_FOCUS_OPTIONS.find((o) => o.id === (q.focus ?? "motion"))?.hint}.
+      </p>
       <div className="border-t border-[var(--border)] mt-2 pt-2 flex flex-col gap-1">
         <button
           type="button"
@@ -1407,19 +1447,50 @@ function ShareGearMenuPortal(props: {
     document.body,
   );
 }
-// Índice do tier P2P que NÃO passa da qualidade escolhida (o adaptativo
-// pode descer por congestionamento, mas nunca subir acima da escolha).
-function qualityCapTierIdx(q: StreamQuality): number {
+// Degraus da escada P2P que respeitam a qualidade escolhida, do melhor
+// para o mais leve. O adaptativo só anda DENTRO desta lista: desce por
+// congestionamento e nunca passa da escolha. Em "motion" pula os degraus
+// de 15 fps enquanto dá para baixar a resolução (jogo travado é pior
+// que jogo menos nítido).
+function allowedShareTiers(q: StreamQuality): number[] {
   const cap = STREAM_QUALITY_CAPS[q.resolution];
-  let idx = SHARE_TIERS.length - 1;
-  for (let i = 0; i < SHARE_TIERS.length; i += 1) {
-    const t = SHARE_TIERS[i];
-    if (t && t.width <= cap.width && t.height <= cap.height && t.fps <= q.fps) {
-      idx = i;
-      break;
-    }
+  const smooth = (q.focus ?? "motion") === "motion" && q.fps > 15;
+  const out: number[] = [];
+  SHARE_TIERS.forEach((t, i) => {
+    if (t.width > cap.width || t.height > cap.height || t.fps > q.fps) return;
+    if (smooth && t.fps === 15 && t.height > 480) return;
+    out.push(i);
+  });
+  return out;
+}
+
+function qualityCapTierIdx(q: StreamQuality): number {
+  return allowedShareTiers(q)[0] ?? SHARE_TIERS.length - 1;
+}
+
+function shareDegradation(q: StreamQuality): RTCDegradationPreference {
+  return q.focus === "detail" ? "maintain-resolution" : "maintain-framerate";
+}
+
+const STREAM_FOCUS_OPTIONS: { id: StreamFocus; label: string; hint: string }[] = [
+  { id: "motion", label: "Fluidez", hint: "Jogos e vídeos: segura os quadros por segundo" },
+  { id: "detail", label: "Nitidez", hint: "Texto e código: segura a resolução" },
+];
+
+// Estado do outro lado, recebido direto pela conexão P2P da voz: mudo,
+// ensurdecido, tela e câmera mudam na hora, sem esperar o heartbeat de
+// 4 s. O servidor continua sendo a fonte para quem não está na chamada.
+type PeerLiveState = { muted: boolean; deafened: boolean; sharing: boolean; video: boolean };
+
+function parsePeerLiveState(raw: unknown): PeerLiveState | null {
+  if (typeof raw !== "string" || raw.length > 500) return null;
+  try {
+    const m = JSON.parse(raw) as Record<string, unknown>;
+    if (m?.t !== "state") return null;
+    return { muted: m.muted === true, deafened: m.deafened === true, sharing: m.sharing === true, video: m.video === true };
+  } catch {
+    return null;
   }
-  return idx;
 }
 
 /** Meta de uma transmissão remota (recebida pelo data channel do SFU):
@@ -1444,6 +1515,11 @@ type PeerConn = {
   audioEl: HTMLAudioElement;
   makingOffer: boolean;
   polite: boolean;
+  // Remetente do MICROFONE desta conexão. A troca de microfone usa só
+  // ele: o primeiro remetente de áudio pode ser o som da tela.
+  micSender: RTCRtpSender | null;
+  // Canal de estado (mudo, ensurdecido, tela, câmera) com o outro peer.
+  stateChannel: RTCDataChannel | null;
   videoSender: RTCRtpSender | null;
   // Áudio do sistema da tela (quando quem transmite inclui): enviado
   // junto com o vídeo e tocado no <video> da tela, não no áudio da voz.
@@ -1579,7 +1655,7 @@ function tuneVoiceOpusSdp(sdp: string, voiceMid: string | null): string {
   params.set("usedtx", "0");
   params.set("stereo", "0");
   params.set("sprop-stereo", "0");
-  params.set("maxaveragebitrate", "40000");
+  params.set("maxaveragebitrate", "64000");
   if (!params.has("useinbandfec")) params.set("useinbandfec", "1");
   const fmtpLine = `a=fmtp:${opusPt} ${[...params.entries()].map(([k, v]) => (v === "" ? k : `${k}=${v}`)).join(";")}`;
   if (fmtpIdx >= 0) {
@@ -1638,9 +1714,10 @@ type VoiceApi = {
   // entra-se pelo botão "Assistir transmissão".
   streamPreviewsEnabled: boolean;
   setStreamPreviewsEnabled: (enabled: boolean) => void;
-  // Aceleração de hardware (Videochamada): ligada por padrão; desligar
-  // ajuda quando a transmissão está com lag. Flag persistido por
-  // enquanto — sem aplicação no pipeline de captura nesta leva.
+  // Aceleração de hardware (Videochamada): ligada por padrão, usa o
+  // encoder da GPU na tela e na câmera (SFU). Desligada, codifica em VP8
+  // pela CPU, para placas/drivers com vídeo travado ou verde. Vale na
+  // próxima vez que a tela ou a câmera for ligada.
   hardwareAcceleration: boolean;
   setHardwareAcceleration: (enabled: boolean) => void;
   micError: string | null;
@@ -1944,8 +2021,11 @@ function useVoice(
   // se o meu último quadro está segurado (janela minimizada); o tipo da
   // fonte atual (janela ou tela inteira — decide o auto-pause do PiP);
   // pré-visualizações ligadas por padrão (localStorage).
-  const [shareQualityChoice, setShareQualityChoice] = useState<StreamQuality>(DEFAULT_STREAM_QUALITY);
-  const shareQualityChoiceRef = useRef<StreamQuality>(DEFAULT_STREAM_QUALITY);
+  const [shareQualityChoice, setShareQualityChoice] = useState<StreamQuality>(readStoredStreamQuality);
+  const shareQualityChoiceRef = useRef<StreamQuality>(shareQualityChoice);
+  useEffect(() => {
+    try { localStorage.setItem("finfo_stream_quality", JSON.stringify(shareQualityChoice)); } catch { /* best-effort */ }
+  }, [shareQualityChoice]);
   const [shareViewers, setShareViewers] = useState(0);
   const [remoteStreamMeta, setRemoteStreamMeta] = useState<Record<string, RemoteStreamMeta>>({});
   const remoteStreamMetaRef = useRef<Record<string, RemoteStreamMeta>>({});
@@ -1972,8 +2052,7 @@ function useVoice(
   const streamPreviewsEnabledRef = useRef(streamPreviewsEnabled);
   // Aceleração de hardware (Go Live, guia do Discord art. 33030151293079):
   // ligada por padrão; desligar ajuda quando a transmissão está com lag.
-  // Por enquanto é só o flag (persistido) — a aplicação real no pipeline
-  // de captura fica para a próxima leva (limitação documentada).
+  // Decide o codec em ScreenShareSession.startShare/startVideo.
   const [hardwareAcceleration, setHardwareAccelerationState] = useState<boolean>(() => {
     try {
       return localStorage.getItem("finfo_hardware_acceleration") !== "0";
@@ -1981,7 +2060,9 @@ function useVoice(
       return true;
     }
   });
+  const hardwareAccelerationRef = useRef(hardwareAcceleration);
   const setHardwareAcceleration = useCallback((enabled: boolean) => {
+    hardwareAccelerationRef.current = enabled;
     setHardwareAccelerationState(enabled);
     try {
       localStorage.setItem("finfo_hardware_acceleration", enabled ? "1" : "0");
@@ -2000,6 +2081,7 @@ function useVoice(
   // porque o ensureLkRoom (definido antes) precisa dele, mas o teto de
   // 50 precisa do stopWatching (definido depois).
   const handleScreenMetaRef = useRef<((peerId: string, meta: ScreenMeta) => void) | null>(null);
+  const handleLkLostRef = useRef<(() => void) | null>(null);
 
   // Abre o seletor próprio de fonte (desktop) e aguarda a escolha.
   // No web, ou se a lista de fontes falhar, devolve "direct" — quem chama
@@ -2173,6 +2255,8 @@ function useVoice(
     setAudioBlocked(v);
   }, []);
   const participantsRef = useRef<Participant[]>([]);
+  // Último estado recebido direto de cada peer (ver PeerLiveState).
+  const peerLiveRef = useRef<Map<string, PeerLiveState>>(new Map());
   // Última lista de participantes vista: o diff dela dispara os sons de
   // entrada/saída. null = ainda não entramos (não toca som de quem já
   // estava na sala quando chegamos).
@@ -2211,6 +2295,8 @@ function useVoice(
   const roomGenerationRef = useRef(0);
   const mutedRef = useRef(false);
   const sharingRef = useRef(false);
+  // A transmissão atual está publicada no SFU (e não na malha P2P).
+  const shareOnSfuRef = useRef(false);
   const deafenedRef = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   // Sons de entrada/saída decodificados (1.0.7): o buffer fica em cache
@@ -2218,12 +2304,16 @@ function useVoice(
   const cueBuffersRef = useRef<Map<string, AudioBuffer>>(new Map());
   const shareTierRef = useRef(SHARE_START_TIER);
   const shareGoodStreakRef = useRef(0);
+  const shareTierChangedAtRef = useRef(0);
   const shareStatsRef = useRef<Map<string, { sent: number; lost: number }>>(new Map());
   // Go Live via SFU (LiveKit): uma sala de tela por sala de voz. Sem LiveKit
   // configurado no servidor, estes refs ficam vazios e tudo segue no P2P.
   const lkRef = useRef<ScreenShareSession | null>(null);
   const lkConfigRef = useRef<LiveKitHealth>({ configured: false, url: null });
-  const lkWatchJoiningRef = useRef(false);
+  // Entrada na sala SFU em andamento: quem chega no meio espera por ela
+  // em vez de desistir (clicar em transmitir enquanto a sala abria para
+  // assistir caía no P2P sem motivo).
+  const lkJoiningRef = useRef<Promise<unknown> | null>(null);
   // Sala de tela do SFU que a sessão LiveKit atual cobre (voz ou espectador).
   const lkRoomRef = useRef<string | null>(null);
   const analysersRef = useRef<Map<string, { source: MediaStreamAudioSourceNode; analyser: AnalyserNode }>>(new Map());
@@ -2337,6 +2427,7 @@ function useVoice(
   // Espelho do syncPeers para o handler de falha do peer (1.0.14): o
   // createPeer não pode depender do syncPeers (dependência circular) —
   // a reconexão imediata passa por este ref.
+  const beatNowRef = useRef<(() => void) | null>(null);
   const syncPeersRef = useRef<((list: Participant[]) => void) | null>(null);
 
   // Busca os servidores ICE (com TURN) ao logar, para a primeira entrada
@@ -2449,6 +2540,10 @@ function useVoice(
   const clearRemoteScreens = useCallback(() => {
     remoteScreensRef.current.clear();
     setRemoteScreens([]);
+    // As câmeras vêm da mesma sala SFU: sem limpar junto, o quadro
+    // congelado de quem ficou na sala antiga aparecia na nova.
+    remoteCamerasRef.current.clear();
+    setRemoteCameras([]);
     // 1.0.7.1b: a seleção obsoleta sobrevivia — se o mesmo peerId
     // voltasse a transmitir noutra sala, o palco pré-selecionava a
     // tela dele sem o usuário ter escolhido.
@@ -2790,7 +2885,13 @@ function useVoice(
   // Diff da lista de participantes: entrada/saída de outro membro toca o
   // som correspondente. A primeira lista (quando entramos) não toca nada.
   const handleParticipantChange = useCallback(
-    (next: Participant[]) => {
+    (list: Participant[]) => {
+      // O estado recebido direto do peer vale mais que o do servidor, que
+      // pode estar até 4 s atrasado.
+      const next = list.map((p) => {
+        const live = peerLiveRef.current.get(p.peerId);
+        return live ? { ...p, ...live } : p;
+      });
       const prev = prevParticipantsRef.current;
       prevParticipantsRef.current = next;
       participantsRef.current = next;
@@ -2805,6 +2906,7 @@ function useVoice(
     },
     [peerId, playVoiceCue],
   );
+  const handleParticipantChangeRef = useRef<((list: Participant[]) => void) | null>(null);
 
   const attachAnalyser = useCallback((key: string, stream: MediaStream) => {
     const ctx = ensureAudioCtx();
@@ -2821,6 +2923,8 @@ function useVoice(
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
+      // Resposta rápida do anel verde (o padrão 0,8 atrasa ~200 ms).
+      analyser.smoothingTimeConstant = 0.4;
       src.connect(analyser);
       analysersRef.current.set(key, { source: src, analyser });
     } catch {
@@ -2984,6 +3088,7 @@ function useVoice(
   const applyShareTier = useCallback(async (tierIdx: number) => {
     const tier = SHARE_TIERS[tierIdx] ?? SHARE_TIERS[SHARE_START_TIER];
     shareTierRef.current = tierIdx;
+    shareTierChangedAtRef.current = Date.now();
     const track = screenStreamRef.current?.getVideoTracks()[0];
     if (track) {
       try {
@@ -3000,7 +3105,7 @@ function useVoice(
       if (!entry.videoSender) continue;
       try {
         const params = entry.videoSender.getParameters();
-        params.degradationPreference = "maintain-framerate";
+        params.degradationPreference = shareDegradation(shareQualityChoiceRef.current);
         params.encodings = [
           {
             ...(params.encodings?.[0] ?? {}),
@@ -3024,6 +3129,7 @@ function useVoice(
   // (modo espectador, sem publicar nada).
   const ensureLkRoom = useCallback(async (roomId?: string, publish = false): Promise<boolean> => {
     if (!lkConfigRef.current.configured) return false;
+    while (lkJoiningRef.current) await lkJoiningRef.current;
     const target = roomId ?? roomRef.current;
     if (!target) return false;
     if (lkRef.current?.connected) {
@@ -3043,7 +3149,6 @@ function useVoice(
       lkRoomRef.current = null;
       void old.disconnect();
     }
-    if (lkWatchJoiningRef.current) return false;
     let sessionToken = "";
     try {
       sessionToken = localStorage.getItem(SESSION_KEY) ?? "";
@@ -3051,7 +3156,8 @@ function useVoice(
       sessionToken = "";
     }
     if (!sessionToken) return false;
-    lkWatchJoiningRef.current = true;
+    let joinDone: () => void = () => undefined;
+    lkJoiningRef.current = new Promise<void>((resolve) => { joinDone = resolve; });
     try {
       const { ScreenShareSession } = await loadLiveKit();
       const session = new ScreenShareSession({
@@ -3071,15 +3177,28 @@ function useVoice(
         // teto de 50 precisa) — aqui só despacha.
         onScreenMeta: (peerIdArg, meta) => handleScreenMetaRef.current?.(peerIdArg, meta),
         onScreenViewers: (count) => setShareViewers(count),
+        onDisconnected: () => {
+          if (lkRef.current !== session) return;
+          lkRef.current = null;
+          lkRoomRef.current = null;
+          handleLkLostRef.current?.();
+        },
       });
       await session.join(target, sessionToken, peerId, publish);
+      // Saí da sala (ou parei de assistir) enquanto a conexão abria: sem
+      // isto a sessão ficava pendurada recebendo vídeo à toa.
+      if ((roomRef.current ?? spectateRoomRef.current ?? target) !== target) {
+        void session.disconnect();
+        return false;
+      }
       lkRef.current = session;
       lkRoomRef.current = target;
       return true;
     } catch {
       return false;
     } finally {
-      lkWatchJoiningRef.current = false;
+      lkJoiningRef.current = null;
+      joinDone();
     }
   }, [addRemoteScreen, addRemoteCamera, clearRemoteScreens, peerId, removeRemoteScreen, removeRemoteCamera]);
 
@@ -3092,8 +3211,10 @@ function useVoice(
   const maybeJoinLkWatch = useCallback(
     (list: Participant[]) => {
       if (!lkConfigRef.current.configured) return;
-      if (lkRef.current?.connected) return;
-      if (!list.some((pt) => pt.peerId !== peerId && pt.sharing)) return;
+      if (lkRef.current?.connected || lkJoiningRef.current) return;
+      // Câmera conta igual à tela: só com `sharing`, quem ligava a câmera
+      // sem transmitir a tela não aparecia para ninguém.
+      if (!list.some((pt) => pt.peerId !== peerId && (pt.sharing || pt.video))) return;
       void ensureLkRoom();
     },
     [ensureLkRoom, peerId],
@@ -3120,6 +3241,7 @@ function useVoice(
       }
       pcsRef.current.delete(remoteId);
     }
+    peerLiveRef.current.delete(remoteId);
     // 1.0.7.1b: desconecta o par source/analyser do peer (ver attachAnalyser).
     const pair = analysersRef.current.get(remoteId);
     if (pair) {
@@ -3200,6 +3322,18 @@ function useVoice(
     }
   }, [setPeerConnState]);
 
+  // Manda o meu estado a um peer: só a quem está na presença da voz (uma
+  // oferta forjada abre conexão, mas não recebe nada).
+  const sendLiveStateTo = useCallback((remoteId: string) => {
+    const ch = pcsRef.current.get(remoteId)?.stateChannel;
+    if (ch?.readyState !== "open" || !participantsRef.current.some((p) => p.peerId === remoteId)) return;
+    try {
+      ch.send(JSON.stringify({ t: "state", muted: mutedRef.current, deafened: deafenedRef.current, sharing: sharingRef.current, video: videoRef.current }));
+    } catch {
+      /* canal fechando */
+    }
+  }, []);
+
   const createPeer = useCallback(
     (remoteId: string, opts?: { recvOnly?: boolean }): PeerConn => {
       const existing = pcsRef.current.get(remoteId);
@@ -3220,6 +3354,8 @@ function useVoice(
         audioEl,
         makingOffer: false,
         polite: peerId > remoteId,
+        micSender: null,
+        stateChannel: null,
         videoSender: null,
         screenAudioSender: null,
         screenStream: new MediaStream(),
@@ -3241,6 +3377,23 @@ function useVoice(
         remoteAudioOrigins: new Map(),
       };
       pcsRef.current.set(remoteId, entry);
+
+      // Canal negociado (mesmo id dos dois lados): existe desde a primeira
+      // oferta, sem renegociar. Versões antigas do app ignoram o canal e
+      // seguem só com o heartbeat.
+      try {
+        const ch = pc.createDataChannel("finfo-state", { negotiated: true, id: 0 });
+        entry.stateChannel = ch;
+        ch.onopen = () => sendLiveStateTo(remoteId);
+        ch.onmessage = (ev) => {
+          const live = parsePeerLiveState(ev.data);
+          if (!live || !participantsRef.current.some((p) => p.peerId === remoteId)) return;
+          peerLiveRef.current.set(remoteId, live);
+          handleParticipantChangeRef.current?.(participantsRef.current);
+        };
+      } catch {
+        /* sem data channel: o heartbeat cobre */
+      }
 
       // Conexão morta (o outro lado fechou ou o ICE falhou de vez): limpa
       // a entrada para o próximo sync recriar do zero, em vez de segurar
@@ -3423,7 +3576,7 @@ function useVoice(
       };
       return entry;
     },
-    [addRemoteScreen, applyLocalDescription, applyOutputSink, applyPeerVolume, attachAnalyser, closePeer, peerId, playRemote, refreshPeerConnState, refreshViaRelay, removeRemoteScreen],
+    [addRemoteScreen, applyLocalDescription, applyOutputSink, applyPeerVolume, attachAnalyser, closePeer, peerId, playRemote, refreshPeerConnState, refreshViaRelay, removeRemoteScreen, sendLiveStateTo],
   );
 
   // 1.0.7.1 — anexa microfone/tela a uma conexão EXISTENTE, só para peers
@@ -3436,7 +3589,7 @@ function useVoice(
     if (opts.mic && !entry.micAttached) {
       const local = localStreamRef.current;
       if (local) {
-        for (const track of local.getAudioTracks()) entry.pc.addTrack(track, local);
+        for (const track of local.getAudioTracks()) entry.micSender = entry.pc.addTrack(track, local);
         entry.micAttached = true;
       }
     }
@@ -3453,7 +3606,7 @@ function useVoice(
           queueMicrotask(() => {
             try {
               const params = sender.getParameters();
-              params.degradationPreference = "maintain-framerate";
+              params.degradationPreference = shareDegradation(shareQualityChoiceRef.current);
               params.encodings = [{ maxBitrate: tier.bitrate, maxFramerate: tier.fps, scaleResolutionDownBy: 1 }];
               void sender.setParameters(params);
             } catch {
@@ -3556,7 +3709,7 @@ function useVoice(
             // oferta forjada criava uma conexão COM o nosso microfone.
             const inVoice = participantsRef.current.some((p) => p.peerId === fromPeer);
             if (inVoice) {
-              attachMedia(entry, { mic: true, screen: sharingRef.current });
+              attachMedia(entry, { mic: true, screen: sharingRef.current && !shareOnSfuRef.current });
             } else if (isSpectatorOffer) {
               attachMedia(entry, { mic: false, screen: sharingRef.current });
             } else {
@@ -3567,7 +3720,7 @@ function useVoice(
               try {
                 const fresh = await api.voiceParticipants({ roomId, token: tokenRef.current ?? "" });
                 if (fresh.participants.some((p) => p.peerId === fromPeer)) {
-                  attachMedia(entry, { mic: true, screen: sharingRef.current });
+                  attachMedia(entry, { mic: true, screen: sharingRef.current && !shareOnSfuRef.current });
                 }
               } catch {
                 /* syncPeers resolve no próximo heartbeat */
@@ -3656,7 +3809,13 @@ function useVoice(
         const entry = createPeer(p.peerId);
         // 1.0.7.1: a mídia vai para quem está na presença da voz — aqui
         // o peer é conhecido (está na lista), então anexa na hora.
-        attachMedia(entry, { mic: true, screen: sharingRef.current });
+        // Transmitindo pelo SFU, a tela NÃO vai também pela malha: eram
+        // dois envios (mais um por amigo na sala) disputando a mesma
+        // conexão, e o P2P ainda sobrepunha a imagem do SFU.
+        // Transmitindo pelo SFU, a tela NÃO vai também pela malha: eram
+        // dois envios (mais um por amigo na sala) disputando a mesma
+        // conexão, e o P2P ainda sobrepunha a imagem do SFU.
+        attachMedia(entry, { mic: true, screen: sharingRef.current && !shareOnSfuRef.current });
         applyPeerVolume(entry, p.displayName);
       }
       for (const remoteId of Array.from(pcsRef.current.keys())) {
@@ -3784,6 +3943,7 @@ function useVoice(
       entry.screenAttached = false;
     });
     sharingRef.current = false;
+    shareOnSfuRef.current = false;
     setSharing(false);
     setShareQuality(null);
     shareTierRef.current = SHARE_START_TIER;
@@ -3827,6 +3987,9 @@ function useVoice(
         // Para a NOSSA tela (se estávamos transmitindo), mas mantém a
         // tela remota, a conexão P2P com quem transmite e a sala SFU.
         if (sharingRef.current) stopShareInternal();
+        // A câmera é da chamada: saiu da voz, desliga. Antes ela seguia
+        // ligada e enviando para quem ficou na sala.
+        if (videoRef.current) stopVideoInternal();
         // 1.0.7.1b: mantém TODOS os peers com tela no ar, não só o da
         // tela efetiva — com 2+ transmissores as outras telas sumiam e
         // só voltavam até 4 s depois pela reconciliação.
@@ -3842,6 +4005,7 @@ function useVoice(
         if (videoRef.current) stopVideoInternal();
         setSharing(false);
         sharingRef.current = false;
+        shareOnSfuRef.current = false;
         if (screenStreamRef.current) {
           screenStreamRef.current.getTracks().forEach((t) => t.stop());
           screenStreamRef.current = null;
@@ -4259,8 +4423,7 @@ function useVoice(
     const newTrack = stream.getAudioTracks()[0];
     if (newTrack) {
       for (const entry of pcsRef.current.values()) {
-        const sender = entry.pc.getSenders().find((sd) => sd.track?.kind === "audio");
-        if (sender) void sender.replaceTrack(newTrack).catch(() => undefined);
+        if (entry.micSender) void entry.micSender.replaceTrack(newTrack).catch(() => undefined);
       }
       attachAnalyser(peerId, stream);
     }
@@ -4440,11 +4603,35 @@ function useVoice(
     return () => navigator.mediaDevices.removeEventListener("devicechange", onChange);
   }, [refreshMicDevices, refreshOutputDevices, selectMic, selectOutput, switchMic]);
 
+  // Mudança vinda pelo canal de estado: atualiza a lista e, se alguém
+  // ligou tela ou câmera, já entra na sala SFU sem esperar o heartbeat.
+  useEffect(() => {
+    handleParticipantChangeRef.current = (list) => {
+      handleParticipantChange(list);
+      maybeJoinLkWatch(participantsRef.current);
+    };
+  }, [handleParticipantChange, maybeJoinLkWatch]);
+
+  // A sala SFU caiu sozinha: o que era publicado nela acabou de verdade.
+  // Sem isto o botão seguia em "transmitindo" com nada no ar.
+  useEffect(() => {
+    handleLkLostRef.current = () => {
+      const wasSharing = sharingRef.current;
+      const wasVideo = videoRef.current;
+      clearRemoteScreens();
+      if (wasSharing) stopShareInternal();
+      if (wasVideo) stopVideoInternal();
+      if (wasSharing || wasVideo) {
+        notify(`A conexão de vídeo caiu e ${wasSharing ? "a transmissão parou" : "a câmera desligou"}. Ligue de novo para voltar.`);
+      }
+    };
+  });
+
   // Heartbeat + signaling poll while connected
   useEffect(() => {
     if (!voiceRoomId) return;
     const roomId = voiceRoomId;
-    const hb = window.setInterval(async () => {
+    const beat = async () => {
       if (roomRef.current !== roomId) return;
       try {
         const res = await api.voiceHeartbeat({ roomId, peerId, muted: mutedRef.current, sharing: sharingRef.current, video: videoRef.current, token: tokenRef.current ?? "" });
@@ -4486,7 +4673,9 @@ function useVoice(
       } catch {
         /* next heartbeat retries */
       }
-    }, 4000);
+    };
+    beatNowRef.current = () => void beat();
+    const hb = window.setInterval(beat, 4000);
     const sp = window.setInterval(async () => {
       if (roomRef.current !== roomId) return;
       try {
@@ -4503,25 +4692,45 @@ function useVoice(
         /* next poll retries */
       }
     }, 600);
+    // Anel verde de quem fala: lê a cada 100 ms e segura 250 ms depois do
+    // último som, para não piscar entre sílabas.
+    const heardAt = new Map<string, number>();
+    const data = new Uint8Array(32);
     const speak = window.setInterval(() => {
+      const now = performance.now();
       const next = new Set<string>();
-      const data = new Uint8Array(32);
       analysersRef.current.forEach(({ analyser }, key) => {
         analyser.getByteFrequencyData(data);
         const avg = data.reduce((a, b) => a + b, 0) / data.length;
-        if (avg > 18) next.add(key);
+        if (avg > 18) heardAt.set(key, now);
+        if (now - (heardAt.get(key) ?? -Infinity) < 250) next.add(key);
       });
       setSpeaking((prev) => {
         if (prev.size === next.size && Array.from(next).every((k) => prev.has(k))) return prev;
         return next;
       });
-    }, 350);
+    }, 100);
     return () => {
+      beatNowRef.current = null;
       window.clearInterval(hb);
       window.clearInterval(sp);
       window.clearInterval(speak);
     };
   }, [voiceRoomId, peerId, closePeer, handleParticipantChange, handleSignal, maybeJoinLkWatch, notify, renegotiatePeer, resendOffer, syncPeers, teardownRoom]);
+
+  // Mudo, ensurdecer, tela ou câmera mudou: avisa os peers pelo canal
+  // direto e o servidor por um heartbeat extra (quem está fora da chamada
+  // vê pela lista de canais). O pequeno atraso junta cliques seguidos.
+  useEffect(() => {
+    if (!voiceRoomId) return;
+    for (const remoteId of pcsRef.current.keys()) sendLiveStateTo(remoteId);
+    const t = window.setTimeout(() => {
+      // Só depois do voiceJoin confirmado: antes dele o servidor diria que
+      // não estou na sala e a chamada cairia.
+      if (prevParticipantsRef.current) beatNowRef.current?.();
+    }, 150);
+    return () => window.clearTimeout(t);
+  }, [voiceRoomId, muted, deafened, sharing, videoOn, sendLiveStateTo]);
 
   // Poll de sinalização do modo espectador (sem voz): mantém a conexão
   // P2P com quem transmite viva e recebe as respostas/ICE daquela sala.
@@ -4556,6 +4765,9 @@ function useVoice(
     if (!roomId) return;
     const reconcile = async () => {
       if (spectateRoomRef.current !== roomId || lkRef.current?.connected) return;
+      // O SFU caiu enquanto assistia: volta por ele antes do P2P.
+      if (await ensureLkRoom(roomId)) return;
+      if (spectateRoomRef.current !== roomId) return;
       try {
         const res = await api.voiceParticipants({ roomId, token: tokenRef.current ?? "" });
         const sharers = res.participants.filter((p) => p.sharing && p.peerId !== peerId);
@@ -4583,7 +4795,7 @@ function useVoice(
     };
     const iv = window.setInterval(reconcile, 4000);
     return () => window.clearInterval(iv);
-  }, [spectating, spectateRoomId, voiceRoomId, peerId, closePeer, connectSpectatorTo, renegotiatePeer, resendOffer]);
+  }, [spectating, spectateRoomId, voiceRoomId, peerId, closePeer, connectSpectatorTo, ensureLkRoom, renegotiatePeer, resendOffer]);
 
   // Leave cleanly when the page closes
   useEffect(() => {
@@ -4747,10 +4959,10 @@ function useVoice(
           const stream = await lkRef.current.startShare({
             quality: q,
             audio: pick.kind === "choice" ? pick.audio : true,
+            hardware: hardwareAccelerationRef.current,
           });
           const vt = stream.getVideoTracks()[0];
           if (!vt) throw new Error("no video track");
-          vt.contentHint = "motion";
           screenStreamRef.current = stream;
           setLocalScreenStream(stream);
           setShareSourceKindBoth(
@@ -4761,6 +4973,7 @@ function useVoice(
               : (vt.getSettings().displaySurface === "monitor" ? "screen" : "window"),
           );
           vt.onended = () => stopShareInternal();
+          shareOnSfuRef.current = true;
           sharingRef.current = true;
           setSharing(true);
           setShareQuality({ tier: `SFU · ${streamQualityLabel(q)}`, rttMs: null });
@@ -4786,6 +4999,7 @@ function useVoice(
           notify("SFU indisponível — não foi possível transmitir sem estar na voz. Entre na voz para transmitir por conexão direta.");
           return;
         }
+        console.warn("[transmissao] SFU falhou, usando P2P:", e);
         notify("SFU indisponível — transmitindo por conexão direta (P2P).");
       }
     }
@@ -4826,12 +5040,12 @@ function useVoice(
           noiseSuppression: false,
           autoGainControl: false,
           channelCount: 2,
+          ...NO_OWN_AUDIO,
         },
       });
       const vt = stream.getVideoTracks()[0];
       if (!vt) throw new Error("no video track");
-      // Smooth motion over razor detail: cheaper to encode, lower latency.
-      vt.contentHint = "motion";
+      vt.contentHint = q.focus ?? "motion";
       screenStreamRef.current = stream;
       setLocalScreenStream(stream);
       setShareSourceKindBoth(
@@ -4922,7 +5136,7 @@ function useVoice(
         if (!roomRef.current) endShareSessionLocal();
         return;
       }
-      const stream = await lkRef.current.startVideo();
+      const stream = await lkRef.current.startVideo({ hardware: hardwareAccelerationRef.current });
       const vt = stream.getVideoTracks()[0];
       if (!vt) throw new Error("no video track");
       vt.onended = () => stopVideoInternal();
@@ -5038,16 +5252,16 @@ function useVoice(
     setShareQualityChoice(q);
     hidePreviewRef.current = pick.kind === "choice" ? pick.hidePreview : false;
     const oldStream = screenStreamRef.current;
-    if (lkRef.current?.connected) {
+    if (shareOnSfuRef.current && lkRef.current) {
       try {
         await lkRef.current.stopShare();
         const stream = await lkRef.current.startShare({
           quality: q,
           audio: pick.kind === "choice" ? pick.audio : true,
+          hardware: hardwareAccelerationRef.current,
         });
         const vt = stream.getVideoTracks()[0];
         if (!vt) throw new Error("no video track");
-        vt.contentHint = "motion";
         screenStreamRef.current = stream;
         setLocalScreenStream(stream);
         setShareSourceKindBoth(
@@ -5084,11 +5298,12 @@ function useVoice(
           noiseSuppression: false,
           autoGainControl: false,
           channelCount: 2,
+          ...NO_OWN_AUDIO,
         },
       });
       const vt = stream.getVideoTracks()[0];
       if (!vt) throw new Error("no video track");
-      vt.contentHint = "motion";
+      vt.contentHint = q.focus ?? "motion";
       screenStreamRef.current = stream;
       setLocalScreenStream(stream);
       setShareSourceKindBoth(
@@ -5103,8 +5318,7 @@ function useVoice(
       for (const entry of pcsRef.current.values()) {
         // 1.0.7.1: só peers da voz ou espectadores recebem a tela.
         if (!entry.micAttached && !entry.spectator) continue;
-        const sender = entry.pc.getSenders().find((s) => s.track?.kind === "video");
-        if (sender) void sender.replaceTrack(vt).catch(() => undefined);
+        if (entry.videoSender) void entry.videoSender.replaceTrack(vt).catch(() => undefined);
         else entry.videoSender = entry.pc.addTrack(vt, stream);
         entry.screenAttached = true;
         // Áudio do sistema da nova fonte: troca a faixa no sender que
@@ -5148,7 +5362,7 @@ function useVoice(
     shareQualityChoiceRef.current = q;
     setShareQualityChoice(q);
     if (!sharingRef.current) return;
-    if (lkRef.current?.connected) {
+    if (shareOnSfuRef.current && lkRef.current) {
       try {
         await lkRef.current.setShareQuality(q);
       } catch {
@@ -5160,8 +5374,9 @@ function useVoice(
       publishMyMeta();
       return;
     }
-    const tierIdx = qualityCapTierIdx(q);
-    await applyShareTier(tierIdx);
+    const track = screenStreamRef.current?.getVideoTracks()[0];
+    if (track) track.contentHint = q.focus ?? "motion";
+    await applyShareTier(qualityCapTierIdx(q));
     setShareQuality({ tier: streamQualityLabel(q), rttMs: null });
     publishMyMeta();
   }, [applyShareTier, publishMyMeta]);
@@ -5292,7 +5507,7 @@ function useVoice(
     if (!sharing) return;
     const timer = window.setInterval(async () => {
       if (!sharingRef.current) return;
-      if (lkRef.current?.connected) return; // SFU: o LiveKit adapta sozinho
+      if (shareOnSfuRef.current) return; // SFU: o LiveKit adapta sozinho
       let worstRtt = 0;
       let worstLoss = 0;
       let cpuBound = false;
@@ -5330,7 +5545,12 @@ function useVoice(
       }
       const tier = SHARE_TIERS[shareTierRef.current] ?? SHARE_TIERS[SHARE_START_TIER];
       const congested =
-        worstRtt > 0.35 || worstLoss > 0.05 || cpuBound || (Number.isFinite(minBandwidth) && minBandwidth < tier.bitrate * 0.9);
+        worstRtt > 0.35 ||
+        worstLoss > 0.05 ||
+        cpuBound ||
+        // A estimativa de banda começa baixa e sobe aos poucos: logo após
+        // uma troca de degrau ela ainda não diz nada sobre a conexão.
+        (Date.now() - shareTierChangedAtRef.current > 9000 && Number.isFinite(minBandwidth) && minBandwidth < tier.bitrate * 0.6);
       const clean = worstRtt > 0 && worstRtt < 0.15 && worstLoss < 0.01 && !cpuBound;
       setShareQuality({ tier: tier.label, rttMs: worstRtt > 0 ? Math.round(worstRtt * 1000) : null });
       // Contagem de espectadores (P2P, aproximação local): quantos peers
@@ -5341,15 +5561,17 @@ function useVoice(
       setShareViewers(viewers);
       // O adaptativo nunca sobe acima da qualidade escolhida no seletor
       // (o teto é a escolha do usuário, não o topo da escada).
-      const capIdx = qualityCapTierIdx(shareQualityChoiceRef.current);
-      if (congested && shareTierRef.current < SHARE_TIERS.length - 1) {
+      const allowed = allowedShareTiers(shareQualityChoiceRef.current);
+      const lower = allowed.find((i) => i > shareTierRef.current);
+      const higher = allowed.filter((i) => i < shareTierRef.current).pop();
+      if (congested && lower !== undefined) {
         shareGoodStreakRef.current = 0;
-        void applyShareTier(shareTierRef.current + 1);
+        void applyShareTier(lower);
       } else if (clean) {
         shareGoodStreakRef.current += 1;
-        if (shareGoodStreakRef.current >= 3 && shareTierRef.current > capIdx) {
+        if (shareGoodStreakRef.current >= 3 && higher !== undefined) {
           shareGoodStreakRef.current = 0;
-          void applyShareTier(shareTierRef.current - 1);
+          void applyShareTier(higher);
         }
       } else {
         shareGoodStreakRef.current = 0;
@@ -6866,14 +7088,19 @@ export function App() {
   // perder o volume escolhido.
   const [screenVolume, setScreenVolume] = useState(() => {
     try {
-      const v = Number(localStorage.getItem("finfo_screen_volume"));
+      // A chave antiga gravava 0 sozinha na primeira abertura
+      // (Number(null) é 0) e a transmissão começava muda: um 0 vindo dela
+      // não foi escolha de ninguém.
+      const saved = localStorage.getItem("finfo_screen_volume_v2") ?? (localStorage.getItem("finfo_screen_volume") || null);
+      const v = Number(saved);
+      if (localStorage.getItem("finfo_screen_volume_v2") === null && v === 0) return 100;
       return Number.isFinite(v) ? Math.min(100, Math.max(0, Math.round(v))) : 100;
     } catch { return 100; }
   });
   const [screenMuted, setScreenMuted] = useState(() => {
     try { return localStorage.getItem("finfo_screen_muted") === "1"; } catch { return false; }
   });
-  useEffect(() => { try { localStorage.setItem("finfo_screen_volume", String(screenVolume)); } catch { /* ignore */ } }, [screenVolume]);
+  useEffect(() => { try { localStorage.setItem("finfo_screen_volume_v2", String(screenVolume)); } catch { /* ignore */ } }, [screenVolume]);
   useEffect(() => { try { localStorage.setItem("finfo_screen_muted", screenMuted ? "1" : "0"); } catch { /* ignore */ } }, [screenMuted]);
   // Go Live (1.0.20): modo de visualização da voz (grade/focada, lembrado),
   // menus de engrenagem do palco/PiP (qualidade no meio da transmissão),
@@ -22492,8 +22719,10 @@ function CaptureSourceModal({
   // Qualidade Go Live: 480p/720p/1080p/1440p/Fonte e 15/30/60 fps —
   // TUDO liberado para todos por enquanto (decisão do Allef, 2026-12-11
   // 10:38): sem trava por Turbo, sem selo TURBO no seletor.
-  const [resolution, setResolution] = useState<StreamResolution>("720p");
-  const [fps, setFps] = useState<StreamFps>(30);
+  const [initialQuality] = useState(readStoredStreamQuality);
+  const [resolution, setResolution] = useState<StreamResolution>(initialQuality.resolution);
+  const [fps, setFps] = useState<StreamFps>(initialQuality.fps);
+  const [focus, setFocus] = useState<StreamFocus>(initialQuality.focus ?? "motion");
   const [hidePreview, setHidePreview] = useState(false);
   const selectedIsScreen = isScreenSourceId(selectedId);
 
@@ -22518,7 +22747,7 @@ function CaptureSourceModal({
 
   const confirm = () => {
     if (!selectedId) return;
-    onConfirm(selectedId, selectedIsScreen && includeAudio, { resolution, fps }, hidePreview);
+    onConfirm(selectedId, selectedIsScreen && includeAudio, { resolution, fps, focus }, hidePreview);
   };
 
   const renderSource = (s: CaptureSource) => (
@@ -22634,7 +22863,21 @@ function CaptureSourceModal({
                 </button>
               ))}
             </div>
-            <p className="text-[11px] text-[var(--dim)]">Dá para trocar a qualidade no meio da transmissão, pela engrenagem ⚙️ do mini-player. Qualidade maior pesa mais na conexão.</p>
+            <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Prioridade da imagem">
+              {STREAM_FOCUS_OPTIONS.map((o) => (
+                <button
+                  key={o.id}
+                  type="button"
+                  onClick={() => setFocus(o.id)}
+                  aria-pressed={focus === o.id}
+                  className={`px-3 py-2 rounded-lg border text-left transition ${focus === o.id ? "border-[var(--accent)] bg-[var(--accent)]/15" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+                >
+                  <span className="block text-xs font-bold">{o.label}</span>
+                  <span className="block text-[11px] text-[var(--dim)]">{o.hint}</span>
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-[var(--dim)]">Dá para trocar a qualidade no meio da transmissão, pela engrenagem do player. Qualidade maior pesa mais na conexão.</p>
           </section>
         </div>
         <div className="px-5 py-3.5 border-t border-[var(--border)] flex items-center justify-between gap-3 flex-wrap">
