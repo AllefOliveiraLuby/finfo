@@ -1,41 +1,7 @@
-// Loja de Banners Animados — catálogo, componente de banner de perfil e
-// tela da loja (FinFo 1.0.9).
-//
-// Os 85 GIFs animados de verdade (17 franquias × 5 variantes) são os do
-// mockup aprovado (pesquisados no Giphy): ficam em client/src/banners/,
-// otimizados com ffmpeg (largura máx. 320px, 6 fps, paleta de 64 cores,
-// máx. 3 s por loop — 235 MB → ~32 MB no total) e importados aqui, então
-// o build os emite em client/dist/assets/ e o servidor os serve.
-// NADA aqui é arte recriada: cada banner é o GIF original, só comprimido.
-//
-// Interface pública (congelada com o trabalhador da lista de membros —
-// NÃO mudar a assinatura do componente):
-//   ProfileBanner({ bannerId, className }) — GIF do banner equipado.
-//   bannerUrlFor(value) / bannerIdFromValue(value) / BANNER_URLS — lookup.
-//   BannerShop — tela da loja, montada na aba Banners do Santuário
-//   (PowersStore, em App.tsx).
-//
-// O QUE CHEGA EM `bannerId` (contrato do servidor, já no ar):
-//   - URL direta da imagem (http(s), data URL ou blob) — o usuário
-//     enviou/colou; usa como src sem passar pelo catálogo.
-//   - "banner:<id>" — banner do catálogo da Loja; o id é resolvido em
-//     BANNER_URLS. É o valor que o servidor guarda em profile.bannerUrl
-//     quando o banner vem da loja (action setProfileBanner).
-//   - "<id>" do catálogo — id puro, também resolvido em BANNER_URLS.
-// Sem banner (null/undefined/vazio), não renderiza nada e a linha do
-// membro fica normal (o cartão de perfil tem o próprio gradiente neutro
-// para esse caso).
-//
-// Compra: desde a 1.0.14 os 85 banners são GRÁTIS para todos os
-// usuários (liberação geral decidida pelo Allef, igual ao grant dos
-// 100 primeiros para os powers) — ninguém paga Coins e COINS_PAUSED
-// nunca bloqueia. O botão "pegar grátis" só registra a posse
-// (owned_banners) e equipa. Antes da 1.0.14 custavam 5.000 Coins cada
-// e só o admin do app (FINFO_ADMIN_USER_ID, bannersFree no estado)
-// tinha tudo liberado.
-// Equipar usa a action real do servidor (setProfileBanner, com posse
-// verificada); comprar usa buyBanner (posse por usuário em
-// owned_banners, devolvida em profile.ownedBanners no estado).
+// Catálogo de banners animados (85 GIFs, 17 franquias × 5) — GRÁTIS
+// para todos, sem loja/Coins/posse (restaurado na 1.1.4 a pedido do
+// Allef; o resto dos powers continua fora). GIF parado no primeiro
+// quadro, anima só no hover (PausedGif, comportamento aprovado).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import gifDragonballVideo2 from "./banners/dragonball-video-2.gif";
@@ -123,9 +89,6 @@ import gifVideoValorant2 from "./banners/video-valorant-2.gif";
 import gifVideoValorant3 from "./banners/video-valorant-3.gif";
 import gifVideoValorant4 from "./banners/video-valorant-4.gif";
 import gifVideoValorant5 from "./banners/video-valorant-5.gif";
-
-export const BANNER_PRICE = 5000;
-export const BANNER_PRICE_BRL = 5;
 
 export type BannerCategory = "fps" | "moba" | "rpg" | "mmo" | "luta" | "corrida" | "outros";
 
@@ -456,340 +419,72 @@ export function PausedGif({
   );
 }
 
-const CATEGORIES: { cat: BannerCategory | "all"; label: string }[] = [
-  { cat: "all", label: "Todos" },
-  { cat: "fps", label: "FPS" },
-  { cat: "moba", label: "MOBA" },
-  { cat: "rpg", label: "RPG" },
-  { cat: "mmo", label: "MMORPG" },
-  { cat: "luta", label: "Luta" },
-  { cat: "corrida", label: "Corrida" },
-  { cat: "outros", label: "Outros" },
-];
-
-const BTN_PRIMARY =
-  "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold rounded-xl px-4 py-2 text-sm hover:opacity-90 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed";
-const BTN_GHOST =
-  "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-3)] rounded-xl px-3 py-2 text-sm transition disabled:opacity-50 disabled:cursor-not-allowed";
-
-/** Botão comprar/equipar de um banner, no mesmo padrão da Loja de Powers.
-    Desde a 1.0.14 os banners são grátis para todos (bannersFree): o
-    botão vira "Liberado" — pegar grátis, sem preço e sem passar pelo
-    bloqueio de Coins. */
-function BannerActionButton({
-  banner,
-  owned,
-  equipped,
-  coins,
-  coinsPaused,
-  bannersFree,
-  pending,
-  onBuy,
-  onEquip,
+/** Seletor de banners do catálogo (grátis): grade por franquia, clique
+    equipa na hora ("banner:<id>"). Usado em Configurações > Perfil. */
+export function BannerPicker({
+  value,
+  onPick,
+  saving,
 }: {
-  banner: BannerCatalogItem;
-  owned: boolean;
-  equipped: boolean;
-  coins: number;
-  coinsPaused: boolean;
-  bannersFree: boolean;
-  pending: boolean;
-  onBuy: (id: string) => void;
-  onEquip: (id: string) => void;
+  value: string | null;
+  onPick: (bannerValue: string) => void;
+  saving?: boolean;
 }) {
-  if (owned) {
-    return (
-      <button
-        type="button"
-        onClick={() => onEquip(banner.id)}
-        disabled={equipped || pending}
-        className={`w-full py-2 rounded-xl text-xs font-bold ${
-          equipped ? "bg-[var(--surface-3)] text-[var(--dim)] border border-[var(--border)]" : BTN_GHOST
-        } disabled:opacity-70`}
-      >
-        {equipped ? "✓ Banner Equipado" : pending ? "Equipando…" : "Equipar Banner"}
-      </button>
-    );
-  }
-  if (bannersFree) {
-    return (
-      <button type="button" onClick={() => onBuy(banner.id)} disabled={pending} className={`${BTN_PRIMARY} w-full`}>
-        {pending ? "Liberando…" : "🎉 Liberado — pegar grátis"}
-      </button>
-    );
-  }
-  const cantAfford = coins < BANNER_PRICE;
+  const [query, setQuery] = useState("");
+  const [franchise, setFranchise] = useState<string>("all");
+  const equippedId = bannerIdFromValue(value);
+  const q = query.trim().toLowerCase();
+  const shown = BANNERS.filter(
+    (b) =>
+      (franchise === "all" || b.franchiseSlug === franchise) &&
+      (!q || `${b.name} ${b.franchise}`.toLowerCase().includes(q)),
+  );
   return (
-    <button
-      type="button"
-      onClick={() => onBuy(banner.id)}
-      disabled={coinsPaused || cantAfford || pending}
-      title={coinsPaused ? "Coins em breve" : cantAfford ? "Coins insuficientes" : undefined}
-      className={`${BTN_PRIMARY} w-full`}
-    >
-      {coinsPaused ? "Em breve — Coins" : cantAfford ? "Coins insuficientes" : pending ? "Comprando…" : `Comprar por ${BANNER_PRICE.toLocaleString("pt-BR")} Coins`}
-    </button>
-  );
-}
-
-/** Tela da Loja de Banners Animados: busca, filtros por gênero, seções por
-    franquia (85 banners), prévia com o cartão de perfil e compra/equipar. */
-export function BannerShop({
-  ownedBanners,
-  equippedBannerId,
-  coins,
-  coinsPaused,
-  bannersFree,
-  buyPending,
-  equipPending,
-  displayName,
-  avatarUrl,
-  onBuy,
-  onEquip,
-}: {
-  ownedBanners: string[];
-  equippedBannerId: string | null;
-  coins: number;
-  coinsPaused: boolean;
-  // Banners grátis para todos (1.0.14): todos os 85 liberados de graça.
-  bannersFree: boolean;
-  buyPending: boolean;
-  equipPending: boolean;
-  displayName: string;
-  avatarUrl: string | null;
-  onBuy: (id: string) => void;
-  onEquip: (id: string) => void;
-}) {
-  const [search, setSearch] = useState("");
-  const [category, setCategory] = useState<BannerCategory | "all">("all");
-  const [onlyOwned, setOnlyOwned] = useState(false);
-  const [previewId, setPreviewId] = useState<string | null>(null);
-
-  const ownedSet = useMemo(() => new Set(ownedBanners), [ownedBanners]);
-  const filtered = useMemo(
-    () =>
-      BANNERS.filter((b) => {
-        if (category !== "all" && b.cat !== category) return false;
-        if (onlyOwned && !ownedSet.has(b.id)) return false;
-        if (search && !`${b.name} ${b.franchise} ${b.id}`.toLowerCase().includes(search.toLowerCase())) return false;
-        return true;
-      }),
-    [category, onlyOwned, ownedSet, search],
-  );
-  const visibleFranchises = useMemo(
-    () => BANNER_FRANCHISES.filter((f) => filtered.some((b) => b.franchiseSlug === f.slug)),
-    [filtered],
-  );
-  const preview = previewId ? bannerById(previewId) : null;
-
-  return (
-    <div className="space-y-4">
-      {/* ===== Cabeçalho da loja ===== */}
-      <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-bold">🖼️ Loja de Banners Animados</h2>
-          <p className="text-sm text-[var(--dim)] mt-1 max-w-2xl">
-            {BANNER_COUNT} banners animados de verdade, em {BANNER_FRANCHISES.length} franquias. O banner aparece no topo do seu cartão de perfil e
-            surge atrás do seu nome na lista de membros quando passam o mouse por cima — igualzinho ao efeito que você viu no Discord, mas com a sua
-            franquia favorita. Toque num banner para ver a prévia no seu perfil antes de comprar.
-          </p>
-          {bannersFree ? (
-            <p className="text-sm mt-2">
-              <strong className="text-[var(--accent-soft)]">🎉 Liberado — grátis para todos:</strong>{" "}
-              <span className="text-[var(--dim)]">todos os {BANNER_COUNT} banners são seus, de graça. Equipe qualquer um.</span>
-            </p>
-          ) : coinsPaused ? (
-            <p className="text-sm mt-2">
-              <strong className="text-amber-300">Coins em breve:</strong>{" "}
-              <span className="text-[var(--dim)]">as compras com Coins ainda não foram liberadas — as Coins serão pagas futuramente.</span>
-            </p>
-          ) : (
-            <p className="text-sm text-[var(--dim)] mt-2">
-              Cada banner custa <strong className="text-zinc-100">{BANNER_PRICE.toLocaleString("pt-BR")} Coins</strong> (≈ R$ {BANNER_PRICE_BRL}) e é
-              permanente. Seu saldo: <strong className="text-amber-300">{coins.toLocaleString("pt-BR")} Coins</strong>.
-            </p>
-          )}
-        </div>
-        <div className="text-right shrink-0">
-          <p className="text-2xl font-bold">
-            {ownedBanners.length}
-            <span className="text-sm text-[var(--dim)] font-semibold"> / {BANNER_COUNT}</span>
-          </p>
-          <p className="text-[11px] text-[var(--dim)]">banners seus</p>
-          {equippedBannerId && (
-            <p className="text-[11px] text-[var(--accent-soft)] font-semibold mt-1">✓ {bannerById(equippedBannerId)?.name ?? equippedBannerId}</p>
-          )}
-        </div>
-      </section>
-
-      {/* ===== Busca e filtros ===== */}
-      <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            type="search"
-            placeholder="Buscar banner ou franquia… (ex.: Goku, Valorant, Tibia)"
-            aria-label="Buscar banner"
-            className="flex-1 min-w-52 bg-[var(--surface-2)] border border-[var(--border)] rounded-xl px-3 py-2 text-sm outline-none focus:border-[var(--accent)]"
-          />
-          <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
-            <input type="checkbox" checked={onlyOwned} onChange={(e) => setOnlyOwned(e.target.checked)} />
-            Só os meus ({ownedBanners.length})
-          </label>
-          <span className="text-xs text-[var(--muted)]">{filtered.length} banners</span>
-        </div>
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filtrar por gênero">
-          {CATEGORIES.map((c) => (
-            <button
-              key={c.cat}
-              type="button"
-              onClick={() => setCategory(c.cat)}
-              aria-pressed={category === c.cat}
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
-                category === c.cat ? "bg-[var(--accent)] text-[var(--accent-ink)] border-transparent" : "bg-white/5 text-[var(--dim)] border-[var(--border)] hover:text-white"
-              }`}
-            >
-              {c.label}
-            </button>
+    <div className="space-y-2" aria-label="Catálogo de banners animados">
+      <div className="flex items-center gap-2 flex-wrap">
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Buscar banner… (ex.: Pokémon, Tibia)"
+          aria-label="Buscar banner"
+          className="flex-1 min-w-[160px] rounded-xl bg-white/5 border border-[var(--border)] px-3 py-2 text-xs outline-none"
+        />
+        <select
+          value={franchise}
+          onChange={(e) => setFranchise(e.target.value)}
+          aria-label="Filtrar por franquia"
+          className="rounded-xl bg-white/5 border border-[var(--border)] px-2 py-2 text-xs"
+        >
+          <option value="all">Todas as franquias</option>
+          {BANNER_FRANCHISES.map((f) => (
+            <option key={f.slug} value={f.slug}>{f.name}</option>
           ))}
-        </div>
-        {visibleFranchises.length > 0 && (
-          <nav className="flex flex-wrap gap-1.5" aria-label="Ir para a seção de uma franquia">
-            {visibleFranchises.map((f) => (
-              <a
-                key={f.slug}
-                href={`#banner-franchise-${f.slug}`}
-                className="text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-[var(--border)] text-[var(--dim)] hover:text-white hover:border-[var(--accent)]/50 transition"
-              >
-                {f.name}
-              </a>
-            ))}
-          </nav>
-        )}
-      </section>
-
-      {/* ===== Seções por franquia ===== */}
-      {filtered.length === 0 ? (
-        <p className="text-sm text-[var(--dim)] py-6 text-center">Nenhum banner encontrado com esse filtro.</p>
-      ) : (
-        visibleFranchises.map((f) => {
-          const items = filtered.filter((b) => b.franchiseSlug === f.slug);
+        </select>
+      </div>
+      <p className="text-[11px] text-[var(--dim)]">
+        {BANNER_COUNT} banners animados grátis — clique para equipar. Parado na lista de membros, anima ao passar o mouse.
+      </p>
+      <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-72 overflow-y-auto pr-1">
+        {shown.map((b) => {
+          const equipped = equippedId === b.id;
           return (
-            <section key={f.slug} id={`banner-franchise-${f.slug}`} className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-4 space-y-3 scroll-mt-4" aria-label={`Banners de ${f.name}`}>
-              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                <h3 className="font-bold text-base">{f.name}</h3>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--link)]">{f.genre}</span>
-                <span className="text-xs text-[var(--dim)] ml-auto">
-                  {items.length} de 5 · {ownedSet.size > 0 ? `${items.filter((b) => ownedSet.has(b.id)).length} seus` : "vídeo de verdade (GIF animado)"}
-                </span>
-              </div>
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                {items.map((b) => {
-                  const owned = ownedSet.has(b.id);
-                  const equipped = equippedBannerId === b.id;
-                  return (
-                    <div key={b.id} className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewId(b.id)}
-                        title={`Ver prévia de ${b.name}`}
-                        aria-label={`Ver prévia de ${b.name}, banner de ${b.franchise}`}
-                        className="relative block w-full h-44 bg-black/40 group"
-                      >
-                        <PausedGif src={b.gif} alt={`Banner animado ${b.name}, de ${b.franchise}`} loading="lazy" decoding="async" className="w-full h-full object-contain" />
-                        <span className="absolute top-2 left-2 text-[10px] px-2 py-0.5 rounded-full bg-black/60 text-white font-bold">▶ Vídeo</span>
-                        {equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-100 font-bold">✓ Equipado</span>}
-                        {owned && !equipped && <span className="absolute top-2 right-2 text-[10px] px-2 py-0.5 rounded-full bg-black/60 text-zinc-100 font-bold">Seu</span>}
-                        <span className="absolute inset-x-0 bottom-0 py-1 text-center text-[11px] font-semibold text-white bg-black/50 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
-                          👁️ Ver prévia no perfil
-                        </span>
-                      </button>
-                      <div className="p-3 flex flex-col gap-2 flex-1">
-                        <div>
-                          <h4 className="font-bold text-sm leading-snug">{b.name}</h4>
-                          <p className="text-[11px] text-[var(--dim)]">
-                            {b.franchise} · Imagem {b.variant} de 5
-                          </p>
-                        </div>
-                        <div className="mt-auto flex items-center justify-between gap-2">
-                          <span className="mono text-xs px-2.5 py-1 rounded-lg bg-white/5 border border-[var(--border)] text-amber-300 font-bold shrink-0">
-                            {owned ? (bannersFree ? "🎉 LIBERADO" : "ADQUIRIDO") : bannersFree ? "🎉 LIBERADO" : `${BANNER_PRICE.toLocaleString("pt-BR")} 🪙`}
-                          </span>
-                          <span className="text-[11px] text-[var(--muted)]">{bannersFree ? "Grátis" : `≈ R$ ${BANNER_PRICE_BRL}`}</span>
-                        </div>
-                        <BannerActionButton
-                          banner={b}
-                          owned={owned}
-                          equipped={equipped}
-                          coins={coins}
-                          coinsPaused={coinsPaused}
-                          bannersFree={bannersFree}
-                          pending={buyPending || equipPending}
-                          onBuy={onBuy}
-                          onEquip={onEquip}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
+            <button
+              key={b.id}
+              type="button"
+              disabled={saving}
+              onClick={() => onPick(`banner:${b.id}`)}
+              aria-pressed={equipped}
+              title={`${b.name} (${b.franchise})`}
+              className={`group relative rounded-xl overflow-hidden border text-left ${equipped ? "border-[var(--accent)] ring-2 ring-[var(--accent)]" : "border-[var(--border)] hover:border-white/40"}`}
+            >
+              <PausedGif src={b.gif} alt="" className="w-full h-14 object-cover" loading="lazy" decoding="async" />
+              <span className="block px-1.5 py-1 text-[10px] leading-tight truncate bg-black/40">{b.name}</span>
+              {equipped && <span className="absolute top-1 right-1 text-[10px] font-bold bg-[var(--accent)] text-[var(--accent-ink)] rounded-full px-1.5 py-0.5">Equipado</span>}
+            </button>
           );
-        })
-      )}
-
-      {/* ===== Prévia: GIF grande + mini cartão de perfil ===== */}
-      {preview && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label={`Prévia de ${preview.name}`}>
-          <button type="button" aria-label="Fechar prévia" className="absolute inset-0 cursor-default" onClick={() => setPreviewId(null)} />
-          <div className="relative bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-lg p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h3 className="font-bold text-lg leading-snug">{preview.name}</h3>
-                <p className="text-xs text-[var(--dim)]">
-                  Banner de {preview.franchise} · Imagem {preview.variant} de 5 do tema · Vídeo de verdade (GIF animado)
-                </p>
-              </div>
-              <button type="button" onClick={() => setPreviewId(null)} aria-label="Fechar prévia" className="text-[var(--dim)] hover:text-white text-lg px-2 shrink-0">
-                ✕
-              </button>
-            </div>
-            <PausedGif src={preview.gif} alt={`Banner animado ${preview.name}, de ${preview.franchise}`} className="w-full max-h-72 object-contain bg-black/40 rounded-xl" />
-            {/* Mini-prévia: como o banner fica no topo do cartão de perfil, com o avatar por cima. */}
-            <div className="rounded-xl overflow-hidden border border-[var(--border)]">
-              <ProfileBanner bannerId={preview.id} className="block w-full h-24 object-cover" />
-              <div className="flex items-center gap-3 px-4 pb-4 -mt-7 relative">
-                {avatarUrl ? (
-                  <img src={avatarUrl} alt="" className="w-14 h-14 rounded-full object-cover border-4 border-[var(--surface-2)] bg-[var(--surface-3)] shrink-0" />
-                ) : (
-                  <span className="w-14 h-14 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] border-4 border-[var(--surface-2)] flex items-center justify-center text-xl font-bold shrink-0">
-                    {displayName.charAt(0).toUpperCase()}
-                  </span>
-                )}
-                <div className="min-w-0 pt-7">
-                  <p className="font-bold truncate">{displayName}</p>
-                  <p className="text-[11px] text-[var(--dim)]">É assim que seu perfil fica com este banner.</p>
-                </div>
-              </div>
-            </div>
-            <BannerActionButton
-              banner={preview}
-              owned={ownedSet.has(preview.id)}
-              equipped={equippedBannerId === preview.id}
-              coins={coins}
-              coinsPaused={coinsPaused}
-              bannersFree={bannersFree}
-              pending={buyPending || equipPending}
-              onBuy={onBuy}
-              onEquip={onEquip}
-            />
-            {coinsPaused && !bannersFree && !ownedSet.has(preview.id) && (
-              <p className="text-xs text-[var(--dim)] text-center">A compra libera quando as Coins chegarem — a prévia acima já mostra o resultado.</p>
-            )}
-          </div>
-        </div>
-      )}
+        })}
+        {shown.length === 0 && <p className="text-xs text-[var(--dim)] col-span-full">Nenhum banner com esse nome.</p>}
+      </div>
     </div>
   );
 }

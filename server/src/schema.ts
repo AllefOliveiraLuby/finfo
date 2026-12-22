@@ -1,6 +1,8 @@
-// FinFo schema: user accounts + sessions, private groups, tags, members,
-// linked text+voice rooms, persistent chat, magics/coins economy, private
-// chat and WebRTC voice presence + signaling.
+// FinFo (limpeza Discord): contas+sessões, servidores/canais texto e voz,
+// cargos/permissões, DMs/amigos, presença e sinalização WebRTC.
+// Powers/Coins/loja/magics/pawn foram removidos; banner (catálogo
+// grátis) e nameglow voltaram na 1.1.4, sem venda.
+// (migração 0036 apaga tabelas/colunas).
 // (O sistema de trade seguro foi removido na 1.0.13: a tabela `trades`
 // continua existindo no banco — dormente, sem código que a leia ou
 // escreva — porque apagar tabela de produção é irreversível; a migração
@@ -25,15 +27,11 @@ export const users = sqliteTable("users", {
   consentPrivacyAt: integer("consent_privacy_at"),
   consentTermsAt: integer("consent_terms_at"),
   consentVersion: text("consent_version"),
-  // Powers liberados para os 100 primeiros: 1 = a conta está entre as
-  // 100 primeiras criadas e tem todos os 171 powers liberados de graça
-  // (migração 0016). A ordem é a de criação da conta, não a do login.
-  powersFree: integer("powers_free").notNull().default(0),
   // Banner do perfil e "sobre mim" POR USUÁRIO (1.0.9 — migração 0022):
   // até a 0021 viviam na linha global `profile` (quem equipava por
   // último vencia para todo mundo); agora cada conta tem os seus.
-  // banner_url aceita data URL, link http(s) ou "banner:<id>" do
-  // catálogo da loja (a posse é checada em owned_banners). about é
+  // banner_url aceita data URL ou link http(s) (grátis, enviado pelo
+  // usuário). about é
   // texto livre (máx. 200 chars, validado na action).
   bannerUrl: text("banner_url"),
   about: text("about"),
@@ -44,15 +42,13 @@ export const users = sqliteTable("users", {
   // que os outros usuários veem na lista, no chat e nos amigos. Sem
   // foto, o cliente mostra um avatar padrão determinístico por id.
   avatarUrl: text("avatar_url"),
-  // Cor/glow do nome, peão e status POR USUÁRIO (migração 0035): até a
-  // 0034 viviam só na linha global `profile` (quem salvava por último
-  // vencia para todo mundo — a cor do Leo mudava o nome do Allef).
-  // nick_code guarda o código `(glow#...)`; NULL = nunca escolhido
-  // (conta nova recebe um sorteado — ver randomNickCode em actions.ts;
-  // a migração semeia um aleatório para as contas existentes).
-  nickCode: text("nick_code"),
-  pawnFx: text("pawn_fx"),
+  // Status personalizado (texto livre sob o nome) + status de presença
+  // estilo Discord (migração 0036): online|idle|dnd|invisible.
+  status: text("status").notNull().default("online"),
   statusText: text("status_text"),
+  // Nameglow (1.1.4, migração 0040): estilo do nome em JSON
+  // {glow,color,grad,wave}, grátis para todos. Null = cor do cargo.
+  nameStyle: text("name_style"),
 });
 
 export const sessions = sqliteTable("sessions", {
@@ -64,28 +60,7 @@ export const sessions = sqliteTable("sessions", {
 
 export const profile = sqliteTable("profile", {
   id: integer("id").primaryKey(),
-  coins: integer("coins").notNull().default(0),
-  lifetimeActive: integer("lifetime_active").notNull().default(1),
-  equippedMagic: text("equipped_magic"),
   theme: text("theme").notNull().default("dark"),
-  // LEGADO desde a migração 0035: nick/status/peão por usuário vivem em
-  // `users.nick_code` / `users.status_text` / `users.pawn_fx`; estas
-  // colunas globais ficam intactas sem uso (leitura/rollback) — o
-  // servidor não escreve mais nelas.
-  nickCode: text("nick_code"),
-  statusText: text("status_text"),
-  pawnFx: text("pawn_fx"),
-  avatarUrl: text("avatar_url"),
-  // Banner do perfil (1.0.9 — migração 0021): data URL de imagem (GIF
-  // incluso), link http(s) ou "banner:<id>" do catálogo da loja. O
-  // catálogo em si é trabalho do cliente; aqui só o campo + a action
-  // setProfileBanner. "Sobre mim" do cartão de perfil (texto livre).
-  // LEGADO desde a migração 0022: banner/about por usuário vivem em
-  // `users.banner_url` / `users.about`; estas colunas globais ficam
-  // intactas sem uso (leitura/rollback) — o servidor não escreve mais
-  // nelas.
-  bannerUrl: text("banner_url"),
-  about: text("about"),
 });
 
 export const groups = sqliteTable("groups", {
@@ -94,7 +69,6 @@ export const groups = sqliteTable("groups", {
   icon: text("icon").notNull().default("🛡️"),
   unlocked: integer("unlocked").notNull().default(1),
   inviteCode: text("invite_code").notNull(),
-  isSupreme: integer("is_supreme").notNull().default(0),
   sort: integer("sort").notNull().default(0),
   createdAt: integer("created_at").notNull().default(0),
   // Conta que criou o grupo (1.0.9 — migração 0021, com backfill a
@@ -110,6 +84,9 @@ export const groups = sqliteTable("groups", {
   description: text("description"),
   bannerColor: text("banner_color"),
   features: text("features").notNull().default("[]"),
+  // @everyone editável (1.1.1): JSON do conjunto efetivo de permissões
+  // base; NULL = padrão de fábrica (ver actions.ts).
+  everyonePermissions: text("everyone_permissions"),
   // Segurança (1.0.16 — migração 0028, Pacote 3): canal de alerta do
   // AutoMod e dos Alertas de Atividade (room id, NULL = sem canal —
   // os alertas só aparecem no banner e no registro) + limiares da
@@ -162,13 +139,6 @@ export const groups = sqliteTable("groups", {
   // Sem boosts: no Discord isto exigiria impulso N3; no FinFo é
   // grátis para o admin do grupo.
   vanityCode: text("vanity_code"),
-});
-
-export const tags = sqliteTable("tags", {
-  id: text("id").primaryKey(),
-  groupId: text("group_id").notNull(),
-  name: text("name").notNull(),
-  color: text("color").notNull().default("sky"),
 });
 
 // ---------------------------------------------------------------------------
@@ -243,14 +213,8 @@ export const members = sqliteTable(
     groupId: text("group_id").notNull(),
     id: text("id").notNull(),
     name: text("name").notNull(),
-    pawn: text("pawn").notNull().default("👤"),
-    magic: text("magic"),
     isSelf: integer("is_self").notNull().default(0),
     sort: integer("sort").notNull().default(0),
-    // Permissão de editar tags (criar/apagar/atribuir) concedida pelo
-    // admin do grupo. Padrão 0; o admin sempre pode editar tags, com ou
-    // sem a flag (ver actions.ts / requireTagEditor).
-    canEditTags: integer("can_edit_tags").notNull().default(0),
     // Conta dona desta linha de membro. NULL nas linhas legadas (criadas
     // antes da identidade por usuário): o primeiro login depois da
     // migração reivindica a linha para si. Uma conta tem no máximo uma
@@ -598,21 +562,10 @@ export const serverTemplates = sqliteTable(
   (t) => [index("server_templates_group_idx").on(t.groupId)],
 );
 
-export const memberTags = sqliteTable(
-  "member_tags",
-  {
-    groupId: text("group_id").notNull(),
-    memberId: text("member_id").notNull(),
-    tagId: text("tag_id").notNull(),
-  },
-  (t) => [primaryKey({ columns: [t.groupId, t.memberId, t.tagId] })],
-);
-
 export const rooms = sqliteTable("rooms", {
   id: text("id").primaryKey(),
   groupId: text("group_id").notNull(),
   name: text("name").notNull(),
-  restricted: integer("restricted").notNull().default(0),
   sort: integer("sort").notNull().default(0),
   // Categoria da sala (migração 0019): NULL = sem categoria.
   categoryId: text("category_id"),
@@ -690,30 +643,17 @@ export const categoryOverrides = sqliteTable(
   (t) => [uniqueIndex("category_overrides_category_target_unique").on(t.categoryId, t.targetType, t.targetId)],
 );
 
-export const roomTags = sqliteTable(
-  "room_tags",
-  {
-    roomId: text("room_id").notNull(),
-    tagId: text("tag_id").notNull(),
-  },
-  (t) => [primaryKey({ columns: [t.roomId, t.tagId] })],
-);
-
 export const messages = sqliteTable("messages", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   roomId: text("room_id").notNull(),
   senderId: text("sender_id").notNull(),
   senderName: text("sender_name").notNull(),
-  pawn: text("pawn").notNull().default("👤"),
-  magic: text("magic"),
   text: text("text").notNull(),
   image: text("image"),
   authorId: text("author_id"),
   edited: integer("edited").notNull().default(0),
   replyTo: integer("reply_to"),
   pinned: integer("pinned").notNull().default(0),
-  usedPowers: text("used_powers"),
-  nickCode: text("nick_code"),
   // Resposta efêmera de um bot (Fase 3): quando preenchido com o id da
   // conta de quem invocou o comando, só ela vê a mensagem — os outros
   // membros não a recebem em listMessages nem na API v1 (ver o filtro
@@ -726,25 +666,6 @@ export const messages = sqliteTable("messages", {
   createdAt: integer("created_at").notNull(),
 });
 
-export const ownedMagics = sqliteTable("owned_magics", {
-  magicId: text("magic_id").primaryKey(),
-});
-
-// Posse de banners animados da loja, POR USUÁRIO (1.0.9 — migração
-// 0022): uma linha por (conta, banner do catálogo). O preço é fixo
-// (5.000 Coins, ver BANNER_PRICE em actions.ts); o débito usa o saldo
-// global de `profile.coins` (limitação pré-existente do app — o saldo
-// de Coins é uma linha global, não por conta), mas a POSSE é por conta.
-export const ownedBanners = sqliteTable(
-  "owned_banners",
-  {
-    userId: text("user_id").notNull(),
-    bannerId: text("banner_id").notNull(),
-    boughtAt: integer("bought_at").notNull(),
-  },
-  (t) => [primaryKey({ columns: [t.userId, t.bannerId] })],
-);
-
 export const pvMessages = sqliteTable("pv_messages", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   peerId: text("peer_id").notNull(),
@@ -752,9 +673,13 @@ export const pvMessages = sqliteTable("pv_messages", {
   text: text("text").notNull(),
   image: text("image"),
   authorId: text("author_id"),
+  // Destinatário da DM (1.1.1 — privacidade): a conversa é o PAR
+  // (author_id, recipient_id). Antes só existia peer_id (o outro lado
+  // de quem enviou), então mensagens de qualquer pessoa para o mesmo
+  // destinatário caíam na mesma "conversa" e vazavam para terceiros.
+  recipientId: text("recipient_id"),
   edited: integer("edited").notNull().default(0),
   replyTo: integer("reply_to"),
-  usedPowers: text("used_powers"),
   createdAt: integer("created_at").notNull(),
 });
 
@@ -792,7 +717,6 @@ export const voiceParticipants = sqliteTable(
     roomId: text("room_id").notNull(),
     peerId: text("peer_id").notNull(),
     displayName: text("display_name").notNull(),
-    pawn: text("pawn").notNull().default("👤"),
     muted: integer("muted").notNull().default(0),
     sharing: integer("sharing").notNull().default(0),
     // Câmera ligada (1.0.12): 1 enquanto o peer publica vídeo.

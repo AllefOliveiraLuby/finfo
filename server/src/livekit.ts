@@ -130,9 +130,9 @@ export async function mintLiveKitToken(opts: {
     roomJoin: true,
     canPublish: opts.canPublish,
     canSubscribe: true,
-    // Mensagens curtas entre quem transmite e quem assiste (contagem de
-    // espectadores, qualidade, "com áudio", transmissão pausada). Quem só
-    // assiste também precisa: é ele que avisa que entrou e que saiu.
+    // Data channel: meta da transmissão + screen-watch/unwatch
+    // (contagem de espectadores). Com false, o publishData do cliente
+    // era recusado pelo SFU e espectadores/meta nunca chegavam.
     canPublishData: true,
   });
   return at.toJwt();

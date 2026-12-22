@@ -1,11 +1,11 @@
 # Política de Privacidade — FinFo
 
-**Versão:** 1.0 — primeira versão
-**Vigência:** 7 de dezembro de 2026
+**Versão:** 1.1
+**Vigência:** 15 de dezembro de 2026
 **Controlador:** Allef Oliveira (responsável pelo FinFo)
 **Encarregado de dados (DPO):** Allef Oliveira — allef.oliveira.silva@gmail.com
 
-> Leia com calma: esta política explica, em linguagem simples, quais dados o FinFo coleta, para que cada dado serve, com quem ele é compartilhado e o que você pode fazer com os seus dados. O FinFo é um aplicativo de comunidades privadas (estilo Discord) para desktop (Electron) e web, com salas de texto e voz, transmissão de tela (Go Live), chat privado, amizades e uma Loja de Powers com Coins.
+> Leia com calma: esta política explica, em linguagem simples, quais dados o FinFo coleta, para que cada dado serve, com quem ele é compartilhado e o que você pode fazer com os seus dados. O FinFo é um aplicativo de comunidades privadas (estilo Discord) para desktop (Electron) e web, com canais de texto e voz, transmissão de tela (Go Live), chat privado, amizades e personalização gratuita de perfil (banner e nameglow). O FinFo não tem moeda virtual nem loja.
 
 ## 1. Quem somos
 
@@ -24,7 +24,6 @@ Coletamos apenas o necessário para o app funcionar. Não coletamos CPF, endere�
 | Nome de exibição, nome de usuário e e-mail | Identificar você, permitir login e contato sobre a conta |
 | Senha | Só guardamos o **hash** da senha (veja a seção 10). Nunca guardamos a senha em texto claro. Contas criadas com o Google não têm senha no FinFo |
 | Provedor de login (`password` ou `google`) e data de criação da conta | Saber como você entra e quando a conta foi criada |
-| Flag "100 primeiros" (`powers_free`) | Saber se a sua conta está entre as 100 primeiras e tem todos os powers liberados de graça |
 
 **Login com o Google:** se você entrar com o Google, o Google nos envia apenas o seu **nome e o seu e-mail verificado** (escopo `openid email profile`). Não recebemos a sua senha do Google nem a lista dos seus contatos. O e-mail precisa estar verificado pelo Google; sem isso, o login é recusado.
 
@@ -32,16 +31,15 @@ Coletamos apenas o necessário para o app funcionar. Não coletamos CPF, endere�
 
 | Dado | Para que serve |
 |---|---|
-| Foto ou GIF de avatar (`avatarUrl`) — arquivo de até 350 KB ou link de imagem | Mostrar a sua foto no app |
-| Código do nick, texto de status, efeito do peão, tema (claro/escuro) e power equipado | Personalizar como o seu nome e o seu perfil aparecem |
-| Coins e powers que você possui | Fazer a Loja de Powers funcionar |
+| Foto ou GIF de avatar, banner de perfil e ícone do grupo — arquivo de até 10 MB, link de imagem ou banner do catálogo gratuito do app | Mostrar a sua foto e o seu banner no app |
+| Nameglow (cores do brilho e do nome), texto de status, presença e tema (claro/escuro) | Personalizar como o seu nome e o seu perfil aparecem |
 
 ### 2.3 Conteúdo que você cria no app
 
 | Dado | Para que serve |
 |---|---|
-| Mensagens em salas de texto e em chats privados (texto, imagens, respostas, edições, fixações, reações com emoji, powers usados na mensagem) | Mostrar a conversa para você e para os outros membros da sala ou do chat privado |
-| Grupos que você cria ou dos quais participa, salas, tags (cargos) e membros | Fazer as comunidades funcionarem |
+| Mensagens em salas de texto e em chats privados (texto, imagens, respostas, edições, fixações, reações com emoji) | Mostrar a conversa para você e para os outros membros da sala ou do chat privado |
+| Grupos que você cria ou dos quais participa, canais, categorias, cargos e membros | Fazer as comunidades funcionarem |
 | Amizades (pedidos enviados e recebidos) | Fazer a lista de amigos funcionar |
 | Participação em voz: em qual sala você está, se está mutado e se está transmitindo tela | Mostrar quem está na chamada e permitir a transmissão de tela |
 
@@ -97,7 +95,7 @@ Quando você entra com o Google, há **transferência internacional de dados par
 
 | Dado | Prazo |
 |---|---|
-| Dados da conta (nome, usuário, e-mail, perfil, Coins, powers) | Enquanto a conta existir. Ao excluir a conta, são apagados (veja a seção 6) |
+| Dados da conta (nome, usuário, e-mail, perfil, banner, nameglow) | Enquanto a conta existir. Ao excluir a conta, são apagados (veja a seção 6) |
 | Mensagens de salas e de chats privados | Até a exclusão da conta, a exclusão do grupo (pelo admin) ou a exclusão da mensagem por você (quando o app oferecer) |
 | Sessões (tokens de login) | 30 dias desde o último uso; o token é apagado ao expirar ou ao clicar em Sair |
 | "Digitando..." | Cerca de 6 segundos |
@@ -150,7 +148,7 @@ Protegemos os seus dados com:
 - **Tráfego criptografado (HTTPS)** entre o app e o servidor, e conexão segura (WSS) com o servidor de mídia.
 - **Tokens de sessão opacos** guardados no servidor, com expiração (30 dias desde o último uso) e invalidação ao sair.
 - **Segredos de aplicativos de terceiros guardados só como hash** (SHA-256), nunca em texto claro.
-- **Acesso por convite:** ninguém vê os seus grupos sem ser membro — só membros veem o grupo, as salas e as mensagens. O admin do grupo controla tags e pode remover membros e excluir o grupo.
+- **Acesso por convite:** ninguém vê os seus grupos sem ser membro — só membros veem o grupo, as salas e as mensagens. O admin do grupo controla cargos e permissões e pode remover membros e excluir o grupo.
 - **Login com o Google com verificação de e-mail e código anti-fraude** (state em cookie `HttpOnly`).
 
 Nenhum sistema é 100% seguro. Se houver um incidente que afete os seus dados (por exemplo, acesso indevido), vamos avaliar o risco, conter o problema e avisar você e a ANPD em prazo razoável, conforme a lei.
@@ -164,3 +162,4 @@ Podemos atualizar esta política quando o FinFo mudar (novas funções, novos pa
 | Versão | Data | O que mudou |
 |---|---|---|
 | 1.0 | 7 de dezembro de 2026 | Primeira versão da Política de Privacidade do FinFo. |
+| 1.1 | 15 de dezembro de 2026 | Loja de Powers e Coins removidas do app: dados de banner/nameglow gratuitos no lugar de Coins/powers; cargos no lugar de tags. |

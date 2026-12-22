@@ -41,9 +41,8 @@ import {
 export type ScreenCodec = "av1" | "h264" | "vp8";
 
 /** Qualidade da transmissão Go Live (decisão do Allef, 2026-12-11):
- * 720p/30 para todos; 1080p, 1440p, Fonte e 60 fps só no Turbo. O
- * seletor nunca oferece 4K (o Discord com Nitro vai até 4K/60, mas o
- * teto do FinFo para aqui). "source" = resolução nativa da fonte. */
+ * todas as resoluções e fps liberados para todos, sem plano pago. O
+ * seletor nunca oferece 4K. "source" = resolução nativa da fonte. */
 export type StreamResolution = "480p" | "720p" | "1080p" | "1440p" | "source";
 export type StreamFps = 15 | 30 | 60;
 /** O que preservar quando a conexão aperta: "motion" segura os quadros
@@ -633,8 +632,8 @@ export class ScreenShareSession {
     this.seedBitrate(1_100_000);
     const pub = await this.room.localParticipant.setCameraEnabled(
       true,
-      { resolution: VideoPresets.h720 },
-      { videoCodec: codec, simulcast: true },
+      { resolution: VideoPresets.h720, frameRate: 30, facingMode: "user" },
+      { videoCodec: codec, simulcast: true, videoEncoding: { maxBitrate: 1_700_000, maxFramerate: 30 } },
     );
     this.cameraPublication = pub ?? null;
     const track = pub?.track;

@@ -30,9 +30,11 @@ import {
   broadcastPresence,
   broadcastToApp,
   broadcastToGroup,
+  broadcastToUser,
   broadcastTyping,
   gatewayMessagePayload,
   isAppConnected,
+  isUserConnected,
   syncIdentityGroups,
 } from "./dev-gateway";
 import { getPresence, parsePresenceInput, setPresence, type Presence } from "./dev-presence";
@@ -45,11 +47,6 @@ import {
   validateLgpdConsent,
 } from "./lgpd";
 
-// ---------------------------------------------------------------------------
-// Powers catalog (xat powers validated on the official xat wiki + the
-// original FinFo magics) — full data lives in ./powers
-// ---------------------------------------------------------------------------
-import { POWERS_CATALOG, COLLECTIONS, POWER_SOURCES } from "./powers";
 import { getIceServers } from "./livekit";
 import {
   addWaited,
@@ -64,10 +61,7 @@ import {
   VOICE_WAIT_MAX_MS,
 } from "./voice-bus";
 
-export const MAGICS_CATALOG = POWERS_CATALOG;
-
 const VOICE_STALE_MS = 25_000;
-const SUPREME_PRICE = 2500;
 
 // Início da sessão de voz por sala (1.0.16 — Pacote 5, layout Discord):
 // estado efêmero em memória, sem migração — igual à presença. Marcado
@@ -152,6 +146,21 @@ async function userIdForPvPeer(peerId: string): Promise<string | null> {
   return member?.userId ?? null;
 }
 
+// Participante de uma DM: só remetente e destinatário. Linhas legadas
+// sem recipient_id (peer sem conta resolvível) só valem para o autor.
+function isPvParticipant(
+  row: { authorId: string | null; recipientId: string | null },
+  userId: string,
+): boolean {
+  return row.authorId === userId || row.recipientId === userId;
+}
+
+async function requirePvParticipant(messageId: number, userId: string) {
+  const row = (await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, messageId)))[0];
+  if (!row || !isPvParticipant(row, userId)) throw new Error("Mensagem não encontrada.");
+  return row;
+}
+
 // Chave da conversa de PV para uma mensagem do servidor ao alvo: o PV
 // é endereçado pelo id com que o DESTINATÁRIO abriria a conversa — a
 // linha de membro de quem envia num grupo compartilhado (o cliente abre
@@ -179,16 +188,19 @@ async function invitePvPeerId(fromUserId: string, targetUserId: string): Promise
 
 // Envia uma mensagem PV do servidor (convite de grupo): mesma tabela do
 // sendPv, com authorId de quem envia — o outro lado vê fromSelf false.
-async function sendServerPv(fromUserId: string, peerId: string, text: string): Promise<void> {
+async function sendServerPv(fromUserId: string, peerId: string, recipientUserId: string, text: string): Promise<void> {
   await db.insert(schema.pvMessages).values({
     peerId,
     fromSelf: 1,
     text,
     image: null,
     authorId: fromUserId,
+    // O destinatário é o convidado (account id), nunca quem o peerId
+    // resolve: peerId é a chave da conversa do lado de quem recebe
+    // (linha de membro de quem envia) e resolvia para o remetente.
+    recipientId: recipientUserId,
     edited: 0,
     replyTo: null,
-    usedPowers: "[]",
     createdAt: Date.now(),
   });
 }
@@ -230,162 +242,32 @@ function timeLabel(ms: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-// ---------------------------------------------------------------------------
-// Power codes in chat: (power), (smile#r), (hat#...), #allpowers etc. only
-// render for the sender when they own the required powers (or in a Supreme
-// group, where every power is active). sendMessage/sendPv resolve the codes
-// against the sender's owned powers and store the authorized set on the
-// message row; the client renders exactly that set.
-// ---------------------------------------------------------------------------
-const POWER_ID_SET = new Set(POWERS_CATALOG.map((p) => p.id));
-const MODIFIER_POWERS: Record<string, string> = {
-  r: "red",
-  g: "green",
-  b: "blue",
-  s: "square",
-  h: "heart",
-  m: "mirror",
-  i: "invert",
-  f: "fade",
-  d: "diamond",
-  o: "octogram",
-  y: "cycle",
-  x: "hexagon",
-  c: "clear",
-};
-
-function collectionComplete(id: string, owned: Set<string>): boolean {
-  const c = COLLECTIONS.find((x) => x.id === id);
-  return !!c && c.requiredIds.every((r) => owned.has(r));
-}
-
-// Requirement ids for one "(...)" code token. Collection requirements are
-// stored as the collection id ("allpowers" | "superfx" | "everypower") and
-// the "(powers)" smilie as "powers".
-function tokenRequirements(inner: string): string[] {
-  const parts = inner.split("#");
-  const base = (parts[0] ?? "").trim().toLowerCase();
-  const reqs = new Set<string>();
-  if (base === "hat") {
-    reqs.add("hat");
-    for (const seg of parts.slice(1)) {
-      const s = seg.trim().toLowerCase();
-      if (POWER_ID_SET.has(s)) reqs.add(s);
-      else if (s === "e") reqs.add("allpowers"); // (hat#e) Ovo Dourado do AllPowers
-      else if (s.length === 3 && s.startsWith("e")) reqs.add("everypower"); // (hat#Ehh), (hat#Ekr)…
-    }
-    return [...reqs];
-  }
-  if (base === "superfx") reqs.add("superfx");
-  else if (base === "powers") reqs.add("powers");
-  else if (POWER_ID_SET.has(base)) reqs.add(base);
-  for (const seg of parts.slice(1)) {
-    const s = seg.trim().toLowerCase();
-    const mod = MODIFIER_POWERS[s];
-    if (mod) reqs.add(mod);
-    else if (/^-+$/.test(s) || /^\++$/.test(s)) reqs.add("light");
-    else if (s === "allpowers" || s === "w1") reqs.add("allpowers");
-    // A power id after the # is a layer of the smiley combination: a hat on
-    // the head, e.g. (six#hat); a "back" (fundo) smilie, e.g. (smile#flower);
-    // or an FX layer, e.g. (d#glitterfx): it needs that power too.
-    else if (POWER_ID_SET.has(s)) reqs.add(s);
-    // xat FX backs are named with a "back" suffix: (six#flame#pulsefxback)
-    // needs the Pulsefx power.
-    else if (s.endsWith("fxback") && POWER_ID_SET.has(s.slice(0, -4))) reqs.add(s.slice(0, -4));
-  }
-  return [...reqs];
-}
-
-// ---------------------------------------------------------------------------
-// Nick style codes: in xat the display name itself carries the combination —
-// "Nick (glow#0#grad#...) (hat#...)". FinFo stores that code per user
-// (users.nick_code, desde a migração 0035) and validates every effect
-// against the powers the user actually owns, exactly like chat codes.
-// Returns the requirement ids.
-// ---------------------------------------------------------------------------
-function colorLetterReqs(token: string, reqs: Set<string>): void {
-  const t = token.trim().toLowerCase();
-  if (!t || t === "0") return;
-  if (/^[0-9a-f]{3,6}$/.test(t)) return; // hex color: gated by the name power itself
-  for (const ch of t) {
-    if (ch === "r") reqs.add("red");
-    else if (ch === "g") reqs.add("green");
-    else if (ch === "b") reqs.add("blue");
-    else if (ch === "+" || ch === "-" || ch === "w" || ch === "x") reqs.add("light");
-  }
-}
-
-function nickRequirements(nickCode: string): string[] {
-  const reqs = new Set<string>();
-  const rest = nickCode.replace(/\((glow|hat)(#[^()]*)?\)/gi, " ").trim();
-  if (rest) throw new Error("O código do nick só pode conter códigos (glow#…) e (hat#…).");
-  for (const match of nickCode.matchAll(/\((glow|hat)(#[^()]*)?\)/gi)) {
-    const base = (match[1] ?? "").toLowerCase();
-    const inner = `${base}${match[2] ?? ""}`;
-    const parts = inner.split("#").map((s) => s.trim());
-    if (base === "hat") {
-      for (const r of tokenRequirements(inner)) reqs.add(r);
-      // Hats (uppercase hat letters) need the Hats power.
-      const hatSeg = (parts[1] ?? "").trim();
-      if (/^[SCPWHOGFJ]$/.test(hatSeg)) reqs.add("hats");
-      continue;
-    }
-    // glow family
-    reqs.add("nameglow");
-    const glowSeg = parts[1] ?? "";
-    colorLetterReqs(glowSeg, reqs);
-    const second = (parts[2] ?? "").toLowerCase();
-    if (second === "flag") {
-      // Nameflag: (glow#GLOW#flag#xx#efeitos) — exige Namecolor + Nameglow.
-      // Combinação real do xat: (glow#GLOW#flag#jewel#COR) mistura flag+jewel.
-      reqs.add("namecolor");
-      reqs.add("nameflag");
-      if ((parts[3] ?? "").toLowerCase() === "jewel") {
-        reqs.add("ruby");
-        for (const seg of parts.slice(4)) colorLetterReqs(seg, reqs);
-      }
-      continue;
-    }
-    if (second === "jewel") {
-      // Ruby/Jewel: (glow#GLOW#jewel#COR#efeitos) — exige Namecolor + Nameglow.
-      reqs.add("namecolor");
-      reqs.add("ruby");
-      for (const seg of parts.slice(3)) colorLetterReqs(seg, reqs);
-      continue;
-    }
-    if (second === "grad") {
-      reqs.add("namecolor");
-      reqs.add("namegrad");
-      for (const seg of parts.slice(3)) {
-        const s = seg.trim().toLowerCase();
-        if (/^r-?\d+$/.test(s)) continue; // rotation
-        if (/^o[0-3]$/.test(s) || /^f[134]$/.test(s)) {
-          reqs.add("namewave");
-          continue;
-        }
-        if (/^s\d+$/.test(s)) continue; // gradient shift
-        colorLetterReqs(s, reqs);
-      }
-    } else if (second) {
-      reqs.add("namecolor");
-      colorLetterReqs(second, reqs);
-    }
-  }
-  return [...reqs];
-}
-
-function requirementMet(req: string, owned: Set<string>): boolean {
-  if (req === "powers") return owned.size >= 1;
-  if (req === "allpowers" || req === "superfx" || req === "everypower") return collectionComplete(req, owned);
-  return owned.has(req);
-}
-
-const FREE_FACE_BASES = new Set(["smile", "d", "yum", "angel", "six", "wink", "cool", "cry", "inlove", "sleepy", "stick", "hehe", "look", "beat", "confused", "moon", "star", "l"]);
-
 // Avatares padrão do FinFo (client/src/avatars.ts): o valor salvo no
 // perfil é "default:<id>". Esta lista é a única fonte aceita no servidor
 // — se um avatar novo for criado no cliente, ele precisa entrar aqui.
 const DEFAULT_AVATAR_IDS = new Set(["gamepad", "crown", "robot", "skull", "dragon", "cat", "ninja", "star", "rocket", "ghost"]);
+
+// Fotos do usuário (1.1.2, pedido do Allef): avatar, banner de perfil
+// e ícone de grupo aceitam arquivo de até 10 MB. O arquivo viaja como
+// data URL base64 dentro do JSON da action, então o limite é medido no
+// tamanho BINÁRIO decodificado (10 MiB exatos entram, 1 byte a mais
+// não), e o teto do zod fica acima dele só como sanidade de payload —
+// quem recusa com a mensagem clara "até 10 MB" é o validador semântico.
+export const MAX_USER_PHOTO_BYTES = 10 * 1024 * 1024;
+// Data URL de um arquivo de 10 MiB: prefixo + ceil(10MiB/3)*4 ≈ 13,98M
+// caracteres. O teto de entrada (16M) deixa um arquivo de ~11-12 MB
+// chegar ao validador e receber a mensagem clara, em vez do erro cru
+// de schema; acima disso o zod recusa com a mesma mensagem.
+const MAX_USER_PHOTO_INPUT_CHARS = 16_000_000;
+
+/** Tamanho binário de uma data URL base64, sem decodificar. */
+function dataUrlByteLength(value: string): number {
+  const comma = value.indexOf(",");
+  if (comma < 0) return Number.POSITIVE_INFINITY;
+  const b64 = value.slice(comma + 1);
+  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.floor((b64.length * 3) / 4) - padding;
+}
 
 /** Valida um valor de avatar. Aceita: vazio (limpa o avatar),
  *  "default:<id>" (avatar padrão), data URL de imagem (foto ou GIF) ou
@@ -399,48 +281,19 @@ function validateAvatarUrl(value: string): string | null {
       ? null
       : "Avatar padrão desconhecido — escolha um dos avatares da lista.";
   }
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) return null;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) {
+    return dataUrlByteLength(value) <= MAX_USER_PHOTO_BYTES
+      ? null
+      : "Foto muito grande: use uma foto ou GIF de até 10 MB.";
+  }
   if (/^https?:\/\/.+/i.test(value)) return null;
   return "Foto inválida: envie uma imagem, escolha um avatar padrão ou cole o link de uma imagem.";
 }
 
-export function resolveUsedPowers(text: string, owned: Set<string>): string[] {
-  const used = new Set<string>();
-  const authorize = (inner: string) => {
-    const reqs = tokenRequirements(inner);
-    if (reqs.length > 0 && reqs.every((r) => requirementMet(r, owned))) {
-      for (const r of reqs) used.add(r);
-    }
-  };
-  for (const match of text.matchAll(/\(([^()]*)\)/g)) {
-    const inner = match[1] ?? "";
-    if (!inner.trim()) continue;
-    authorize(inner);
-  }
-  // Combinações soltas, sem parênteses — como os usuários escrevem: Six#hat
-  for (const match of text.matchAll(/(?:^|\s)([a-zA-Z][a-zA-Z0-9]*#[a-zA-Z0-9#+.-]+)/g)) {
-    const inner = (match[1] ?? "").toLowerCase();
-    const base = inner.split("#")[0] ?? "";
-    if (!FREE_FACE_BASES.has(base) && !POWER_ID_SET.has(base)) continue;
-    authorize(inner);
-  }
-  return [...used];
-}
-
-function parseUsedPowers(raw: string | null): string[] {
-  if (!raw) return [];
-  try {
-    const v: unknown = JSON.parse(raw);
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Shared response shapes
 // ---------------------------------------------------------------------------
-const tagShape = z.object({ id: z.string(), name: z.string(), color: z.string() });
 // Cargo (1.0.9): cor em hex, position (menor = mais alto), hoist
 // (separar por cargo) e permissions (mapa permissão -> true).
 const roleShape = z.object({
@@ -482,13 +335,8 @@ const presenceShape = z.object({
 const memberShape = z.object({
   id: z.string(),
   name: z.string(),
-  pawn: z.string(),
-  magic: z.string().nullable(),
   isSelf: z.boolean(),
-  tagIds: z.array(z.string()),
-  // Cargos (1.0.9): roleIds é a fonte nova (mesmos ids das tags antigas,
-  // que a migração copiou); tagIds continua por compat com o cliente.
-  // highestRoleColor é a cor do cargo mais alto do membro (null sem
+  // Cargos: highestRoleColor é a cor do cargo mais alto do membro (null sem
   // cargo) — o cliente pinta o nome com ela. temporary marca quem entrou
   // por convite temporário e ainda não tem cargo.
   roleIds: z.array(z.string()),
@@ -497,8 +345,6 @@ const memberShape = z.object({
   // Conta dona da linha (null em linhas de bot/legadas sem dono). O
   // cliente usa para o botão "Adicionar amigo" no perfil e na lista.
   userId: z.string().nullable(),
-  // Permissão de editar tags concedida pelo admin (migração 0015).
-  canEditTags: z.boolean(),
   // Castigo (1.0.16 — migração 0027, P0-4): instante (ms) até o qual o
   // membro está castigado, ou null sem castigo. Valor passado já vem
   // como null (expiração automática na leitura); mods veem o selo no
@@ -508,20 +354,18 @@ const memberShape = z.object({
   // da conta dona da linha; null sem banner ou em linha sem dono). O
   // cliente usa para o fundo animado da linha na lista de membros.
   bannerUrl: z.string().nullable(),
+  // Nameglow (1.1.4): JSON do estilo do nome da conta dona da linha.
+  nameStyle: z.string().nullable(),
   // Foto do membro (1.0.15): avatar por servidor (member_profiles,
   // quando existir) senão o avatar da conta (users.avatar_url); null
   // sem foto — o cliente mostra um avatar padrão por usuário.
   avatarUrl: z.string().nullable(),
-  // Cor/glow do nome e peão POR USUÁRIO (migração 0035): o código
-  // `(glow#...)` da conta dona da linha e o efeito do peão; null sem
-  // escolha — conta nova recebe um sorteado (ver randomNickCode).
-  nickCode: z.string().nullable(),
-  pawnFx: z.string().nullable(),
-  // Powers liberados para os 100 primeiros (migração 0016): true quando
-  // a conta dona da linha está entre as 100 primeiras criadas. O card
-  // de perfil mostra o selo "Liberado — primeiros 100" para qualquer
-  // pessoa com o grant, não só para si mesmo.
-  powersFree: z.boolean(),
+  // Presença estilo Discord: status escolhido (online|idle|dnd|
+  // invisible|offline — invisível/offline aparecem como offline para
+  // os outros) + status personalizado (texto livre, pode ser null).
+  status: z.enum(["online", "idle", "dnd", "invisible", "offline"]),
+  statusText: z.string().nullable(),
+  about: z.string().nullable(),
   // Rich Presence (Fase 4): null quando a conta não definiu presença.
   // Linhas de bot (userId null) nunca têm presença na v1.
   presence: presenceShape.nullable(),
@@ -544,7 +388,6 @@ const memberShape = z.object({
 const voiceOccupantShape = z.object({
   peerId: z.string(),
   displayName: z.string(),
-  pawn: z.string(),
   muted: z.boolean(),
   sharing: z.boolean(),
   // Câmera ligada (1.0.12).
@@ -555,8 +398,6 @@ const voiceOccupantShape = z.object({
 const roomShape = z.object({
   id: z.string(),
   name: z.string(),
-  restricted: z.boolean(),
-  allowedTagIds: z.array(z.string()),
   // Quem está na voz DESTA sala agora (foto do servidor, lastSeen
   // fresco): o Discord mostra os ocupantes embaixo do canal de voz. A
   // sala atual usa os participantes ao vivo do useVoice (com fala); as
@@ -599,6 +440,9 @@ const roomShape = z.object({
   stageLive: z.boolean(),
   stageRequestsEnabled: z.boolean(),
   myPermissions: z.array(z.string()),
+  // Canal privado (Discord): @everyone nega viewChannel nas
+  // sobrescritas — o cliente mostra o cadeado em vez do #.
+  isPrivate: z.boolean(),
 });
 // Sobrescrita de permissões de um canal/categoria (1.0.16 — P0-1/P0-7):
 // um alvo (cargo — "@everyone" ou id do cargo — ou membro, por id da
@@ -622,7 +466,6 @@ const groupShape = z.object({
   icon: z.string(),
   unlocked: z.boolean(),
   inviteCode: z.string(),
-  isSupreme: z.boolean(),
   // Convite personalizado (1.0.16 — Pacote 10, P1-14): apelido do grupo
   // sem o prefixo FNF- (ex.: "nego" → link FNF-nego). NULL = sem
   // código personalizado.
@@ -688,10 +531,6 @@ const groupShape = z.object({
     }),
   ),
   myOnboardingPending: z.boolean(),
-  // Tags legadas, derivadas dos cargos (1.0.9): o cliente antigo lê
-  // `tags`; o novo lê `roles`. A cor volta para o nome antigo quando
-  // conhecida (hex fora do mapa vira "sky").
-  tags: z.array(tagShape),
   roles: z.array(roleShape),
   // Conta que criou o grupo (null em legado sem fundador identificável)
   // e ghostView: true quando o admin do app vê o grupo sem ser membro
@@ -731,6 +570,7 @@ const groupShape = z.object({
     }),
   ),
   isAdmin: z.boolean(),
+  everyonePermissions: z.array(z.string()),
   mySettings: z.object({
     mutedUntil: z.number().nullable(),
     notifications: z.enum(["all", "mentions", "none"]),
@@ -743,47 +583,19 @@ const groupShape = z.object({
   myServerProfile: z.object({ nickname: z.string().nullable(), avatarUrl: z.string().nullable() }),
 });
 const profileShape = z.object({
-  coins: z.number(),
-  lifetimeActive: z.boolean(),
-  equippedMagic: z.string().nullable(),
   theme: z.string(),
-  nickCode: z.string().nullable(),
+  status: z.enum(["online", "idle", "dnd", "invisible"]),
   statusText: z.string().nullable(),
-  pawnFx: z.string().nullable(),
   avatarUrl: z.string().nullable(),
-  // Banner do perfil e "sobre mim" (1.0.9 — migração 0022: por usuário,
-  // em users.banner_url / users.about; sem sessão, null).
+  // Banner do perfil (grátis, URL/data URL do usuário) e "sobre mim".
   bannerUrl: z.string().nullable(),
   about: z.string().nullable(),
-  // Banners do catálogo que a conta possui (tabela owned_banners);
-  // fonte da verdade da Loja de Banners (o cliente usa localStorage só
-  // como fallback quando a lista não vem). [] sem sessão.
-  ownedBanners: z.array(z.string()),
-});
-const collectionShape = z.object({
-  id: z.string(),
-  name: z.string(),
-  icon: z.string(),
-  desc: z.string(),
-  requiredIds: z.array(z.string()),
-  total: z.number(),
-  ownedCount: z.number(),
-  unlocked: z.boolean(),
-  examples: z.array(z.string()),
+  // Nameglow próprio (1.1.4): JSON {glow,color,grad,wave} ou null.
+  nameStyle: z.string().nullable(),
 });
 const stateResponse = z.object({
   profile: profileShape,
   groups: z.array(groupShape),
-  ownedMagics: z.array(z.string()),
-  collections: z.array(collectionShape),
-  // Powers liberados para os 100 primeiros: true quando a conta que pede
-  // o estado está entre as 100 primeiras criadas (flag users.powers_free).
-  // O cliente mostra "Liberado — primeiros 100" na loja e no perfil.
-  powersFree: z.boolean(),
-  // Banners liberados para o admin do app (1.0.11): true quando a conta
-  // que pede o estado é o admin (FINFO_ADMIN_USER_ID). O cliente mostra
-  // "Liberado" na Loja de Banners e todos os 85 banners como seus.
-  bannersFree: z.boolean(),
   // Admin do app (1.0.13): true quando a conta que pede o estado é o
   // admin (FINFO_ADMIN_USER_ID, por id estável ou nome de usuário). O
   // cliente libera a UI de administração em todos os grupos — o bypass
@@ -831,112 +643,6 @@ const stateResponse = z.object({
 });
 type StateResponse = z.infer<typeof stateResponse>;
 
-// Coins pausados: as Coins serão um recurso pago futuramente; por
-// enquanto nenhum gasto com Coins pode acontecer (loja, Grupo Supremo).
-// O bloqueio é no servidor — o cliente só desabilita os botões. Para
-// liberar, trocar para false quando as Coins lançarem.
-// O top-up de teste (addCoins) continua funcionando no servidor para os
-// testes automatizados; o botão "+1k" no cliente está desabilitado.
-export const COINS_PAUSED = true;
-export const COINS_PAUSED_MESSAGE =
-  "Coins em breve: a compra com Coins ainda não foi liberada.";
-function assertCoinsAvailable(): void {
-  if (COINS_PAUSED) throw new Error(COINS_PAUSED_MESSAGE);
-}
-
-// Loja de Banners Animados (1.0.9): cada banner do catálogo custava
-// 5.000 Coins. Desde a 1.0.14 os 85 banners são grátis para TODOS os
-// usuários (liberação geral) — o preço fica aqui só como referência
-// histórica. O id é o slug do catálogo do cliente (`<franquia>-<variante>`,
-// ex. dragonball-1, lol-3, cs2-1 — 85 no catálogo); o servidor valida
-// só o formato, não a lista (o catálogo vive no cliente).
-export const BANNER_PRICE = 5000;
-const BANNER_ID_RE = /^[a-z0-9]+-[1-9][0-9]*$/;
-function validateBannerId(bannerId: string): string | null {
-  return BANNER_ID_RE.test(bannerId) ? null : "Banner inválido.";
-}
-
-// Catálogo de banners no servidor (1.0.11): os 85 ids do catálogo do
-// cliente, gerados a partir das 17 franquias × 5 variantes
-// (`<slug>-<1..5>`). O servidor não guarda os GIFs, mas precisa da
-// lista para liberar todos os banners ao admin do app.
-const BANNER_FRANCHISE_SLUGS = [
-  "dragonball", "lol", "mario", "bomberman", "tibia", "cs2", "pokemon",
-  "muonline", "poe2", "mortalkombat", "gta6", "nfs", "monsterhunter",
-  "valorant", "dota2", "diablo4", "cod",
-] as const;
-export const ALL_BANNER_IDS: string[] = BANNER_FRANCHISE_SLUGS.flatMap((slug) =>
-  [1, 2, 3, 4, 5].map((v) => `${slug}-${v}`),
-);
-
-// Banners efetivos de uma conta (1.0.14): os 85 do catálogo são de
-// TODOS os usuários, de graça — liberação geral decidida pelo Allef,
-// igual ao grant dos 100 primeiros para os powers. A posse é virtual
-// e não depende de linha em owned_banners (o buyBanner grava a linha
-// quando chamado, para ficar registrado como "peguei"). O admin do
-// app (FINFO_ADMIN_USER_ID) continua com tudo liberado como antes —
-// o bypass de admin e as permissões não mudam; só os banners passaram
-// a ser grátis para todos. Ninguém paga e ninguém é bloqueado por
-// COINS_PAUSED; nada debita Coins.
-export async function effectiveOwnedBanners(userId: string | null | undefined): Promise<string[]> {
-  const rows = userId
-    ? await db.select().from(schema.ownedBanners).where(eq(schema.ownedBanners.userId, userId))
-    : [];
-  const ids = new Set(rows.map((r) => r.bannerId));
-  for (const id of ALL_BANNER_IDS) ids.add(id);
-  return [...ids];
-}
-
-// True quando a conta possui o banner (1.0.14): qualquer id válido do
-// catálogo vale para qualquer conta — a posse virtual vale para equipar.
-export async function userOwnsBanner(userId: string, bannerId: string): Promise<boolean> {
-  void userId;
-  return validateBannerId(bannerId) === null;
-}
-
-// Cor do nome aleatória por padrão (decisão do Allef, 2026-12-11): toda
-// conta nasce com uma cor sorteada desta paleta — as 20 cores padrão de
-// cargo do Discord, todas legíveis sobre fundo escuro. O código guardado
-// é `(glow#0#<hex>)`: sem brilho, só a cor do nome. A migração 0035
-// semeia a MESMA paleta em SQL para as contas existentes — se mudar
-// aqui, mude lá também (e vice-versa).
-export const NAME_COLOR_PALETTE = [
-  "1abc9c", "2ecc71", "3498db", "9b59b6", "e91e63",
-  "f1c40f", "e67e22", "e74c3c", "95a5a6", "5865f2",
-  "57f287", "fee75c", "eb459e", "ed4245", "00aff4",
-  "faa61a", "43b581", "f47fff", "99aab5", "ffffff",
-] as const;
-
-export function randomNickCode(): string {
-  const hex = NAME_COLOR_PALETTE[Math.floor(Math.random() * NAME_COLOR_PALETTE.length)] ?? "5865f2";
-  return `(glow#0#${hex})`;
-}
-
-export function randomBannerId(): string {
-  return ALL_BANNER_IDS[Math.floor(Math.random() * ALL_BANNER_IDS.length)] ?? "dragonball-1";
-}
-
-// Powers efetivos de uma conta: os comprados na loja (tabela global
-// owned_magics) + todos os 171 do catálogo quando a conta tem o grant
-// dos 100 primeiros (users.powers_free). É por aqui que o grant vale no
-// chat, no Nick Studio, em equipar e em comprar (já possui tudo).
-export async function effectiveOwnedMagics(currentUserId?: string | null): Promise<Set<string>> {
-  const ownedRows = await db.select().from(schema.ownedMagics);
-  const set = new Set(ownedRows.map((o) => o.magicId));
-  if (currentUserId) {
-    const rows = await db.select().from(schema.users).where(eq(schema.users.id, currentUserId));
-    if (rows[0]?.powersFree === 1) {
-      for (const p of POWERS_CATALOG) set.add(p.id);
-    }
-  }
-  return set;
-}
-
-export async function userHasPowersFree(userId: string | null | undefined): Promise<boolean> {
-  if (!userId) return false;
-  const rows = await db.select().from(schema.users).where(eq(schema.users.id, userId));
-  return rows[0]?.powersFree === 1;
-}
 
 // Uma reação agrupada: emoji + quantos reagiram + nomes + se eu reagi.
 const reactionShape = z.object({
@@ -959,8 +665,6 @@ const messageShape = z.object({
   roomId: z.string(),
   senderId: z.string(),
   senderName: z.string(),
-  pawn: z.string(),
-  magic: z.string().nullable(),
   text: z.string(),
   image: z.string().nullable(),
   authorId: z.string().nullable(),
@@ -969,8 +673,6 @@ const messageShape = z.object({
   reply: replyPreviewShape.nullable(),
   pinned: z.boolean(),
   reactions: z.array(reactionShape),
-  usedPowers: z.array(z.string()),
-  nickCode: z.string().nullable(),
   time: z.string(),
   createdAt: z.string(),
 });
@@ -987,7 +689,6 @@ const pvMessageShape = z.object({
   replyTo: z.number().nullable(),
   reply: replyPreviewShape.nullable(),
   reactions: z.array(reactionShape),
-  usedPowers: z.array(z.string()),
   time: z.string(),
   createdAt: z.string(),
 });
@@ -1173,17 +874,29 @@ async function pvReplyPreviews(peerId: string, ids: number[], viewerId?: string 
   const out = new Map<number, ReplyPreview>();
   const uniq = [...new Set(ids.filter((n) => Number.isFinite(n)))];
   if (uniq.length === 0) return out;
-  const [rows, memberRows] = await Promise.all([
+  const [rows, memberRows, peerUserRows] = await Promise.all([
     db.select().from(schema.pvMessages).where(inArray(schema.pvMessages.id, uniq)),
     db.select().from(schema.members).where(eq(schema.members.id, peerId)),
+    db.select({ displayName: schema.users.displayName }).from(schema.users).where(eq(schema.users.id, peerId)),
   ]);
   // 1.0.16 (correção do print): a linha de membro legada pode trazer
   // "(Fundador)" — o nome do outro lado do PV sai limpo.
-  const peerName = memberRows[0]?.name ? stripRoleSuffix(memberRows[0].name) : peerId;
+  // 1.1.6: DM é endereçada por account id; sem linha de membro com esse
+  // id, o nome vem da conta (antes caía no próprio id).
+  const peerName = memberRows[0]?.name
+    ? stripRoleSuffix(memberRows[0].name)
+    : (peerUserRows[0]?.displayName ?? peerId);
+  // Nome do autor de cada citação pela conta, quando houver authorId.
+  const authorIds = [...new Set(rows.map((r) => r.authorId).filter((x): x is string => Boolean(x)))];
+  const authorRows = authorIds.length > 0
+    ? await db.select({ id: schema.users.id, displayName: schema.users.displayName }).from(schema.users).where(inArray(schema.users.id, authorIds))
+    : [];
+  const authorNameById = new Map(authorRows.map((u) => [u.id, u.displayName]));
   for (const r of rows) {
-    if (r.peerId !== peerId) continue;
+    // Só citações da própria conversa do espectador (par autor/destinatário).
+    if (!viewerId || !isPvParticipant(r, viewerId)) continue;
     const fromViewer = r.authorId ? r.authorId === viewerId : r.fromSelf === 1;
-    out.set(r.id, { id: r.id, senderName: fromViewer ? "Você" : peerName, text: r.text, image: r.image ?? null });
+    out.set(r.id, { id: r.id, senderName: fromViewer ? "Você" : ((r.authorId && authorNameById.get(r.authorId)) || peerName), text: r.text, image: r.image ?? null });
   }
   return out;
 }
@@ -1197,14 +910,10 @@ function roomMessageFields(r: typeof schema.messages.$inferSelect) {
     // 1.0.16 (correção do print): mensagens legadas ainda guardam o
     // "(Fundador)" no banco — quem lê sai com o nome limpo.
     senderName: stripRoleSuffix(r.senderName),
-    pawn: r.pawn,
-    magic: r.magic,
     text: r.text,
     image: r.image ?? null,
     authorId: r.authorId ?? null,
     edited: r.edited === 1,
-    usedPowers: parseUsedPowers(r.usedPowers),
-    nickCode: r.nickCode,
     time: timeLabel(r.createdAt),
     createdAt: new Date(r.createdAt).toISOString(),
   };
@@ -1227,9 +936,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     memberRows,
     memberRoleRows,
     roomRows,
-    roomTagRows,
     voiceRows,
-    userGrantRows,
     categoryRows,
     eventRows,
     eventRsvpRows,
@@ -1249,7 +956,6 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     userNameRows,
     lastMessageRows,
     userBannerRows,
-    myOwnedBannerRows,
     roomOverrideRows,
     serverRuleRows,
     onboardingQuestionRows,
@@ -1262,9 +968,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
     db.select().from(schema.members).orderBy(asc(schema.members.sort)),
     db.select().from(schema.memberRoles),
     db.select().from(schema.rooms).orderBy(asc(schema.rooms.sort)),
-    db.select().from(schema.roomTags),
     db.select().from(schema.voiceParticipants),
-    db.select({ id: schema.users.id, powersFree: schema.users.powersFree }).from(schema.users),
     db.select().from(schema.roomCategories).orderBy(asc(schema.roomCategories.sort)),
     db.select().from(schema.groupEvents).orderBy(asc(schema.groupEvents.startsAt)),
     db.select().from(schema.eventRsvps),
@@ -1289,13 +993,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       .select({ roomId: schema.messages.roomId, last: max(schema.messages.createdAt) })
       .from(schema.messages)
       .groupBy(schema.messages.roomId),
-    // Banner/"sobre mim" por usuário (migração 0022), cor/glow do nome,
-    // peão e status por usuário (migração 0035) e banners possuídos
-    // pela conta que pede o estado (tabela owned_banners).
-    db.select({ id: schema.users.id, bannerUrl: schema.users.bannerUrl, about: schema.users.about, avatarUrl: schema.users.avatarUrl, nickCode: schema.users.nickCode, pawnFx: schema.users.pawnFx, statusText: schema.users.statusText }).from(schema.users),
-    currentUserId
-      ? db.select().from(schema.ownedBanners).where(eq(schema.ownedBanners.userId, currentUserId))
-      : Promise.resolve([] as (typeof schema.ownedBanners.$inferSelect)[]),
+    db.select({ id: schema.users.id, bannerUrl: schema.users.bannerUrl, about: schema.users.about, avatarUrl: schema.users.avatarUrl, statusText: schema.users.statusText, status: schema.users.status, nameStyle: schema.users.nameStyle }).from(schema.users),
     // Permissões por canal (1.0.16 — P0-1/P0-7): carregadas em lote
     // para filtrar as salas sem viewChannel e expor myPermissions por
     // sala (ver o map de rooms abaixo). As da categoria não entram
@@ -1337,13 +1035,13 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // Ocupantes da voz por sala (só os frescos — lastSeen dentro da janela
   // de 25s; o heartbeat do useVoice mantém o lastSeen atualizado).
   const voiceCutoff = Date.now() - VOICE_STALE_MS;
-  const voiceByRoom = new Map<string, { peerId: string; displayName: string; pawn: string; muted: boolean; sharing: boolean; video: boolean; userId: string | null }[]>();
+  const voiceByRoom = new Map<string, { peerId: string; displayName: string; muted: boolean; sharing: boolean; video: boolean; userId: string | null }[]>();
   for (const v of voiceRows) {
     if (v.lastSeen < voiceCutoff) continue;
     // Admin invisível não aparece na voz dos grupos que não criou.
     if (isHiddenInGroup(roomGroupById.get(v.roomId) ?? "", v.userId ?? null)) continue;
     const list = voiceByRoom.get(v.roomId) ?? [];
-    list.push({ peerId: v.peerId, displayName: v.displayName, pawn: v.pawn, muted: v.muted === 1, sharing: v.sharing === 1, video: v.video === 1, userId: v.userId ?? null });
+    list.push({ peerId: v.peerId, displayName: v.displayName, muted: v.muted === 1, sharing: v.sharing === 1, video: v.video === 1, userId: v.userId ?? null });
     voiceByRoom.set(v.roomId, list);
   }
   // Início da sessão de voz por sala (1.0.16 — Pacote 5): reconcilia o
@@ -1368,25 +1066,14 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   }
   const visibleGroups = groupRows.filter((g) => visibleGroupIds.has(g.id));
 
-  // Contas com o grant dos 100 primeiros (para o selo no card de perfil
-  // de qualquer membro, não só de quem pede o estado).
-  const grantedUserIds = new Set(userGrantRows.filter((u) => u.powersFree === 1).map((u) => u.id));
-
   // Menus de contexto (1.0.6): tabelas de apoio indexadas para o estado.
   const userNameById = new Map(userNameRows.map((u) => [u.id, u.displayName]));
-  // Banner/"sobre mim" por usuário (migração 0022): banner e about de
-  // cada conta, para o perfil próprio e o banner de cada membro. Desde
-  // a 0035 o mesmo select traz também nickCode/pawnFx/statusText por
-  // usuário — o mapa é a fonte única desses campos no estado.
+  // Banner/"sobre mim"/avatar/status por usuário: o mapa é a fonte
+  // única desses campos no estado.
   const userBannerById = new Map(userBannerRows.map((u) => [u.id, u]));
   // Avatar da conta por usuário (1.0.15): fallback quando não há avatar
   // por servidor (member_profiles.avatar_url) para a linha.
   const userAvatarById = new Map(userBannerRows.map((u) => [u.id, u.avatarUrl ?? null]));
-  // Banners (1.0.14): todos os 85 do catálogo, liberados de graça
-  // para TODOS os usuários — a posse é virtual (ver
-  // effectiveOwnedBanners); as linhas de owned_banners só registram
-  // os banners que cada um já "pegou" na loja.
-  const myOwnedBanners = [...new Set([...ALL_BANNER_IDS, ...myOwnedBannerRows.map((r) => r.bannerId)])];
   const serverProfileByKey = new Map(memberProfileRows.map((p) => [`${p.groupId}:${p.userId}`, p]));
   const myNotesByTarget = new Map(
     userNoteRows.filter((n) => n.ownerId === currentUserId).map((n) => [n.targetUserId, n.note]),
@@ -1480,23 +1167,18 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   // último vencia para todo mundo. Conta sem foto própria → null (o
   // cliente mostra o avatar padrão determinístico).
   const myUserAvatar = currentUserId ? userAvatarById.get(currentUserId) : undefined;
-  const profile: StateResponse["profile"] = !currentUserId
-    ? { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null, bannerUrl: null, about: null, ownedBanners: [] }
-    : prof
-      ? {
-          coins: prof.coins,
-          lifetimeActive: prof.lifetimeActive === 1,
-          equippedMagic: prof.equippedMagic,
-          theme: prof.theme,
-          nickCode: myUserBanner?.nickCode ?? null,
-          statusText: myUserBanner?.statusText ?? null,
-          pawnFx: myUserBanner?.pawnFx ?? null,
-          avatarUrl: myUserAvatar ?? null,
-          bannerUrl: myUserBanner?.bannerUrl ?? null,
-          about: myUserBanner?.about ?? null,
-          ownedBanners: myOwnedBanners,
-        }
-      : { coins: 0, lifetimeActive: true, equippedMagic: null, theme: "dark", nickCode: null, statusText: null, pawnFx: null, avatarUrl: null, bannerUrl: null, about: null, ownedBanners: myOwnedBanners };
+  const myStatus = (["online", "idle", "dnd", "invisible"].includes(myUserBanner?.status ?? "")
+    ? myUserBanner!.status
+    : "online") as StateResponse["profile"]["status"];
+  const profile: StateResponse["profile"] = {
+    theme: prof?.theme ?? "dark",
+    status: currentUserId ? myStatus : "online",
+    statusText: myUserBanner?.statusText ?? null,
+    avatarUrl: myUserAvatar ?? null,
+    bannerUrl: myUserBanner?.bannerUrl ?? null,
+    about: myUserBanner?.about ?? null,
+    nameStyle: myUserBanner?.nameStyle ?? null,
+  };
 
   const groups: StateResponse["groups"] = await Promise.all(
     visibleGroups.map(async (g) => {
@@ -1529,7 +1211,6 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
       icon: g.icon,
       unlocked: g.unlocked === 1,
       inviteCode: g.inviteCode,
-      isSupreme: g.isSupreme === 1,
       // Convite personalizado (1.0.16 — Pacote 10, P1-14).
       vanityCode: g.vanityCode ?? null,
       // Colapso de categorias sincronizado (1.0.16 — Pacote 10,
@@ -1609,9 +1290,6 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
               return !mine || parseStringArray(mine.answerIds).length === 0;
             })
         : false,
-      // Tags legadas derivadas dos cargos (compat): a cor volta para o
-      // nome antigo quando conhecida; hex fora do mapa vira "sky".
-      tags: groupRoles.map((t) => ({ id: t.id, name: t.name, color: HEX_TO_TAG_COLOR[t.color.toLowerCase()] ?? "sky" })),
       roles: groupRoles.map((t) => ({
         id: t.id,
         name: t.name,
@@ -1642,30 +1320,31 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
             // que o isSelf gravado seja 1 (linha legada "me" de outro dono).
             name: serverNick ?? m.name,
             baseName: m.name,
-            pawn: m.pawn,
-            magic: m.magic,
             isSelf: currentUserId ? m.userId === currentUserId : m.isSelf === 1,
             userId: m.userId ?? null,
-            tagIds: memberRoleIds,
             roleIds: memberRoleIds,
             highestRoleColor: highestRoleColor(memberRoleIds, rolesById),
             temporary: m.temporary === 1,
-            canEditTags: m.canEditTags === 1,
             // Castigo (1.0.16 — P0-4): só o valor ainda válido — o
             // expirado vira null aqui (expiração automática na leitura).
             timeoutUntil: m.timeoutUntil !== null && m.timeoutUntil !== undefined && m.timeoutUntil > Date.now() ? m.timeoutUntil : null,
-            powersFree: m.userId ? grantedUserIds.has(m.userId) : false,
             // Banner do perfil do membro (migração 0022): o banner da
             // conta dona da linha; null sem banner ou sem dono.
+            status: (() => {
+              if (!m.userId) return "offline" as const;
+              const chosen = userBannerById.get(m.userId)?.status ?? "online";
+              const isMe = m.userId === currentUserId;
+              if (chosen === "invisible") return isMe ? ("invisible" as const) : ("offline" as const);
+              if (!isMe && !isUserConnected(m.userId)) return "offline" as const;
+              return (["online", "idle", "dnd"].includes(chosen) ? chosen : "online") as "online" | "idle" | "dnd";
+            })(),
+            statusText: m.userId ? (userBannerById.get(m.userId)?.statusText ?? null) : null,
+            about: m.userId ? (userBannerById.get(m.userId)?.about ?? null) : null,
             bannerUrl: m.userId ? (userBannerById.get(m.userId)?.bannerUrl ?? null) : null,
-            // Cor/glow do nome e peão POR USUÁRIO (migração 0035): o
-            // código da conta dona da linha; null sem escolha (conta
-            // nova recebe um sorteado no cadastro).
-            nickCode: m.userId ? (userBannerById.get(m.userId)?.nickCode ?? null) : null,
-            pawnFx: m.userId ? (userBannerById.get(m.userId)?.pawnFx ?? null) : null,
-            // Foto do membro (1.0.15): avatar por servidor vence, senão
-            // o avatar da conta; null sem foto ou sem dono.
-            avatarUrl: m.userId ? (serverProfileByKey.get(`${g.id}:${m.userId}`)?.avatarUrl ?? userAvatarById.get(m.userId) ?? null) : null,
+            nameStyle: m.userId ? (userBannerById.get(m.userId)?.nameStyle ?? null) : null,
+            avatarUrl: m.userId
+              ? (serverProfileByKey.get(`${g.id}:${m.userId}`)?.avatarUrl ?? userAvatarById.get(m.userId) ?? null)
+              : null,
             // Rich Presence (Fase 4, em memória): a linha de bot (userId
             // null) nunca tem presença na v1.
             presence: (m.userId ? getPresence(m.userId) : null) as Presence | null,
@@ -1692,8 +1371,6 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
           return {
             id: r.id,
             name: r.name,
-            restricted: r.restricted === 1,
-            allowedTagIds: roomTagRows.filter((rt) => rt.roomId === r.id).map((rt) => rt.tagId),
             voice: voiceByRoom.get(r.id) ?? [],
             categoryId: r.categoryId ?? null,
             muted: myRoomMuted.get(r.id) ?? false,
@@ -1720,6 +1397,9 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
             stageLive: r.stageLive === 1,
             stageRequestsEnabled: r.stageRequestsEnabled === 1,
             myPermissions: [...perms].sort(),
+            isPrivate: roomOverrideRows.some(
+              (o) => o.roomId === r.id && o.targetType === "role" && o.targetId === "@everyone" && parseOverrideList(o.deny).includes("viewChannel"),
+            ),
           };
         }),
       categories: categoryRows
@@ -1750,6 +1430,7 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
         }),
       apps: appsByGroup.get(g.id) ?? [],
       isAdmin: myRoleIds.some((t) => adminRoleIds.has(t)),
+      everyonePermissions: everyonePermissionsOf(g.everyonePermissions),
       mySettings: {
         mutedUntil: myGroupSetting?.mutedUntil ?? null,
         // Notificação padrão do grupo (1.0.16 — Pacote 7): sem linha
@@ -1774,37 +1455,15 @@ async function loadState(ctx: Ctx, currentUserId?: string | null): Promise<State
   }),
   );
 
-  const ownedIds = currentUserId ? [...(await effectiveOwnedMagics(currentUserId))] : [];
-  const ownedSet = new Set(ownedIds);
-  const powersFree = await userHasPowersFree(currentUserId);
   // LGPD: a linha da conta logada decide o gate de consentimento e o
   // registro exibido em Configurações → Privacidade. Sem sessão, não há
   // conta — o gate fica desligado e o consentimento é null.
   const lgpdUser = currentUserId
     ? ((await db.select().from(schema.users).where(eq(schema.users.id, currentUserId)))[0] ?? null)
     : null;
-  const collections = COLLECTIONS.map((c) => {
-    const ownedCount = c.requiredIds.filter((id) => ownedSet.has(id)).length;
-    return {
-      id: c.id,
-      name: c.name,
-      icon: c.icon,
-      desc: c.desc,
-      requiredIds: c.requiredIds,
-      total: c.requiredIds.length,
-      ownedCount,
-      unlocked: ownedCount >= c.requiredIds.length,
-      examples: c.examples,
-    };
-  });
-
   return {
     profile,
     groups,
-    ownedMagics: ownedIds,
-    collections,
-    powersFree,
-    bannersFree: true, // 1.0.14: os 85 banners são grátis para TODOS (não só o admin).
     isAppAdmin: viewerIsAppAdmin,
     needsLgpdConsent: needsLgpdConsent(lgpdUser),
     lgpd: {
@@ -2131,7 +1790,6 @@ async function deleteGroupCascade(groupId: string): Promise<void> {
   const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, groupId))).map((r) => r.id);
   if (roomIds.length > 0) {
     await db.delete(schema.messages).where(inArray(schema.messages.roomId, roomIds));
-    await db.delete(schema.roomTags).where(inArray(schema.roomTags.roomId, roomIds));
     await db.delete(schema.voiceParticipants).where(inArray(schema.voiceParticipants.roomId, roomIds));
     roomIds.forEach(bumpPresence);
     await db.delete(schema.voiceSignals).where(inArray(schema.voiceSignals.roomId, roomIds));
@@ -2151,9 +1809,7 @@ async function deleteGroupCascade(groupId: string): Promise<void> {
   await db.delete(schema.groupInvites).where(eq(schema.groupInvites.groupId, groupId));
   // Legado (pré-1.0.9): as tabelas antigas ficam no banco; a cascata
   // limpa as linhas delas também para não deixar lixo órfão.
-  await db.delete(schema.memberTags).where(eq(schema.memberTags.groupId, groupId));
   await db.delete(schema.members).where(eq(schema.members.groupId, groupId));
-  await db.delete(schema.tags).where(eq(schema.tags.groupId, groupId));
   await db.delete(schema.rooms).where(eq(schema.rooms.groupId, groupId));
   await db.delete(schema.botMemberships).where(eq(schema.botMemberships.groupId, groupId));
   await db.delete(schema.devInteractions).where(eq(schema.devInteractions.groupId, groupId));
@@ -2195,17 +1851,10 @@ async function deleteGroupCascade(groupId: string): Promise<void> {
   await db.delete(schema.groups).where(eq(schema.groups.id, groupId));
 }
 
-// Permissão de editar tags (Parte 4): só o admin do grupo (cargo
-// "Admin") ou um membro com a permissão canEditTags concedida pelo admin
-// (1.0.9: ou com a permissão editTags num cargo — ver requirePermission).
-// Quem não tem nenhum dos dois recebe um erro claro, sem revelar nada além.
-async function requireTagEditor(userId: string, groupId: string): Promise<MemberRow> {
-  return requirePermission(userId, groupId, "editTags", "editar tags");
-}
 
 // ---------------------------------------------------------------------------
 // Admin do app (1.0.13): o bypass vale em TODAS as checagens de permissão
-// — manageRoles, editTags, manageChannels, kick, moveMembers, manageGroup
+// — manageRoles, manageChannels, kick, moveMembers, manageGroup
 // e createInvite — mesmo quando o admin não é membro do grupo (fantasma,
 // ghostView) ou não tem o cargo Admin. O reconhecimento é por
 // FINFO_ADMIN_USER_ID, que casa com o ID estável da conta (usr-...) ou
@@ -2228,11 +1877,8 @@ async function appAdminMemberRow(userId: string, groupId: string): Promise<Membe
     groupId,
     id: `ghost-${userId}`,
     name: user?.displayName ?? "Admin",
-    pawn: "👑",
-    magic: null,
     isSelf: 0,
     sort: 0,
-    canEditTags: 1,
     userId,
     temporary: 0,
     timeoutUntil: null,
@@ -2247,7 +1893,7 @@ async function appAdminMemberRow(userId: string, groupId: string): Promise<Membe
 // O cargo "Admin" só é atribuído/removido por quem é admin: ele é o que
 // define quem manda no grupo, então nem quem tem a permissão de cargos
 // pode mexer nele.
-async function requireAdminForTag(userId: string, groupId: string, tagId: string): Promise<void> {
+async function requireAdminForRole(userId: string, groupId: string, tagId: string): Promise<void> {
   const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, groupId), eq(schema.roles.id, tagId))))[0];
   if (role?.name === "Admin" && !(await isGroupAdmin(userId, groupId)) && !(await isAppAdmin(userId))) {
     throw new Error("Só o admin pode atribuir ou remover o cargo Admin.");
@@ -2262,8 +1908,7 @@ async function requireAdminForTag(userId: string, groupId: string, tagId: string
 // manageChannels (criar/apagar/renomear salas e categorias),
 // kick (expulsar — reservado, sem action ainda), moveMembers (mover /
 // desconectar da voz), manageGroup (editar/excluir o grupo — reservado,
-// as actions continuam exigindo o admin) e editTags (compat: editar
-// cargos pela API antiga de tags). O cargo "Admin" tem todas.
+// as actions continuam exigindo o admin). O cargo "Admin" tem todas.
 // 1.0.16: o modelo cresceu para o de canal do Discord — ban/timeout,
 // manageEvents, createPolls, bypassSlowmode, mentionRoles,
 // viewAnalytics, viewAuditLog, manageWebhooks, manageExpressions e
@@ -2283,7 +1928,6 @@ const ROLE_PERMISSIONS = [
   "kick",
   "moveMembers",
   "manageGroup",
-  "editTags",
   // 1.0.16 (P0-1): o modelo de canal do Discord. As de moderação
   // (ban, timeout) e as de recurso (manageEvents, manageWebhooks,
   // viewAuditLog, viewAnalytics, manageExpressions) ganham action
@@ -2339,16 +1983,6 @@ const ALL_PERMISSIONS_JSON = JSON.stringify(
 // Cores antigas das tags (nome) <-> hex dos cargos. A migração 0021
 // converteu as cores para hex; o estado continua expondo `tags` com o
 // nome antigo para o cliente não quebrar (ver loadState).
-const TAG_COLOR_TO_HEX: Record<string, string> = {
-  emerald: "#10b981",
-  sky: "#0ea5e9",
-  amber: "#f59e0b",
-  rose: "#f43f5e",
-  purple: "#a855f7",
-};
-const HEX_TO_TAG_COLOR: Record<string, string> = Object.fromEntries(
-  Object.entries(TAG_COLOR_TO_HEX).map(([name, hex]) => [hex, name]),
-);
 
 function parseRolePermissions(raw: string | null): Record<string, boolean> {
   if (!raw) return {};
@@ -2395,9 +2029,34 @@ async function roleIdsOfMember(groupId: string, memberId: string): Promise<strin
 
 // União das permissões dos cargos de um membro (o cargo Admin dá todas;
 // 1.0.14: um cargo com a permissão "administrator" também dá todas).
+// @everyone (Discord): permissões base de todo membro. NULL no banco =
+// padrão de fábrica; JSON gravado = conjunto efetivo escolhido.
+function everyonePermissionsOf(raw: string | null | undefined): RolePermission[] {
+  if (!raw) return [...DEFAULT_CHANNEL_PERMISSIONS];
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (Array.isArray(v)) return v.filter((k): k is RolePermission => typeof k === "string" && (ROLE_PERMISSIONS as readonly string[]).includes(k) && k !== "administrator");
+  } catch { /* JSON inválido: padrão */ }
+  return [...DEFAULT_CHANNEL_PERMISSIONS];
+}
+
 async function memberPermissions(userId: string, groupId: string): Promise<Set<RolePermission>> {
+  const member = (
+    await db
+      .select({ id: schema.members.id })
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
+  )[0];
+  return memberPermissionsByMemberId(member?.id ?? null, groupId);
+}
+
+// Permissões do servidor por LINHA de membro (humanos e bots — bot tem
+// linha `bot-<appId>` sem conta). memberId null = só o @everyone.
+async function memberPermissionsByMemberId(memberId: string | null, groupId: string): Promise<Set<RolePermission>> {
   const out = new Set<RolePermission>();
-  const roleIds = await memberRoleIds(userId, groupId);
+  const groupRow = (await db.select({ everyonePermissions: schema.groups.everyonePermissions }).from(schema.groups).where(eq(schema.groups.id, groupId)))[0];
+  for (const perm of everyonePermissionsOf(groupRow?.everyonePermissions)) out.add(perm);
+  const roleIds = memberId ? await roleIdsOfMember(groupId, memberId) : [];
   if (roleIds.length === 0) return out;
   const roles = await db
     .select()
@@ -2465,20 +2124,27 @@ async function requireNoAdminMint(
   groupId: string,
   permissions: Record<string, boolean> | undefined,
 ): Promise<void> {
-  if (permissions?.administrator !== true) return;
+  if (!permissions) return;
   if (await isAppAdmin(userId)) return;
   if (await isGroupAdmin(userId, groupId)) return;
-  const perms = await memberPermissions(userId, groupId);
-  if (!perms.has("administrator")) {
-    throw new Error("Só quem tem a permissão Administrador pode criar um cargo com Administrador.");
+  const mine = await memberPermissions(userId, groupId);
+  if (mine.has("administrator")) return;
+  // Discord: ninguém concede permissão que não tem — nem via cargo
+  // novo, nem editando as permissões de um cargo abaixo do seu.
+  for (const [key, value] of Object.entries(permissions)) {
+    if (value === true && !mine.has(key as RolePermission)) {
+      throw new Error(
+        key === "administrator"
+          ? "Só quem tem a permissão Administrador pode criar um cargo com Administrador."
+          : `Você não pode conceder a permissão "${key}" porque você não a tem.`,
+      );
+    }
   }
 }
 
 // Checagem de permissão por cargo: admin do grupo passa sempre; senão,
-// precisa da permissão num cargo. Legado (migração 0015): canEditTags
-// continua valendo para editTags e manageChannels (o que ela sempre
-// liberou: tags e salas/categorias) até o admin migrar para cargos.
-// A mensagem mantém o trecho que os testes e o cliente esperam.
+// precisa da permissão num cargo. A mensagem mantém o trecho que os
+// testes e o cliente esperam.
 async function requirePermission(
   userId: string,
   groupId: string,
@@ -2492,7 +2158,6 @@ async function requirePermission(
   if (await isGroupAdmin(userId, groupId)) return member;
   const perms = await memberPermissions(userId, groupId);
   if (perms.has(perm)) return member;
-  if (member.canEditTags === 1 && (perm === "editTags" || perm === "manageChannels")) return member;
   throw new Error(`Só o admin ou quem tem permissão pode ${actionLabel}.`);
 }
 
@@ -3016,15 +2681,11 @@ async function postAutomodMessage(
       roomId,
       senderId: "automod",
       senderName: "AutoMod",
-      pawn: "🛡️",
-      magic: null,
       text,
       image: null,
       authorId: null,
       edited: 0,
       replyTo: null,
-      usedPowers: "[]",
-      nickCode: null,
       ephemeralTo,
       createdAt: now,
     })
@@ -3034,7 +2695,7 @@ async function postAutomodMessage(
   if (ephemeralTo) {
     broadcastToGroup(groupId, "MESSAGE_CREATE", gatewayMessagePayload(row, groupId), { onlyUserId: ephemeralTo });
   } else {
-    broadcastToGroup(groupId, "MESSAGE_CREATE", gatewayMessagePayload(row, groupId));
+    await broadcastChannelMessage(groupId, roomId, "MESSAGE_CREATE", gatewayMessagePayload(row, groupId));
   }
   return row;
 }
@@ -3485,8 +3146,6 @@ async function postSystemMessage(groupId: string, channelId: string | null, text
     roomId: channelId,
     senderId: "me",
     senderName: "Sistema FinFo",
-    pawn: "✨",
-    magic: "neon",
     text,
     createdAt: Date.now(),
   });
@@ -3616,11 +3275,13 @@ async function applyOnboardingAnswers(
       );
   }
   // Atribui os cargos novos (só os que existem no grupo).
-  const groupRoleIds = new Set(
-    (await db.select({ id: schema.roles.id }).from(schema.roles).where(eq(schema.roles.groupId, groupId))).map((r) => r.id),
-  );
+  const groupRoleRows = await db.select().from(schema.roles).where(eq(schema.roles.groupId, groupId));
+  const groupRoleById = new Map(groupRoleRows.map((r) => [r.id, r]));
   for (const roleId of newRoles) {
-    if (!groupRoleIds.has(roleId)) continue;
+    const role = groupRoleById.get(roleId);
+    if (!role) continue;
+    // Onboarding nunca concede o Admin, mesmo com configuração antiga.
+    if (role.name === "Admin") continue;
     await db
       .insert(schema.memberRoles)
       .values({ groupId, memberId, roleId })
@@ -3859,7 +3520,7 @@ async function resolveChannelPermissions(userId: string, roomId: string): Promis
   const serverPerms = await memberPermissions(userId, room.groupId);
   if (serverPerms.has("administrator")) return new Set(ROLE_PERMISSIONS);
   const roleIds = await roleIdsOfMember(room.groupId, member.id);
-  const perms = new Set<RolePermission>([...serverPerms, ...DEFAULT_CHANNEL_PERMISSIONS]);
+  const perms = new Set<RolePermission>(serverPerms);
   // Só a lista DO CANAL vale aqui (ver o comentário do modelo acima):
   // um canal sincronizado já carrega a cópia das da categoria.
   const roomRows = await db.select().from(schema.roomOverrides).where(eq(schema.roomOverrides.roomId, roomId));
@@ -3892,7 +3553,7 @@ function resolveChannelPermissionsBulk(
       out.set(room.id, new Set(ROLE_PERMISSIONS));
       continue;
     }
-    const perms = new Set<RolePermission>([...serverPerms, ...DEFAULT_CHANNEL_PERMISSIONS]);
+    const perms = new Set<RolePermission>(serverPerms);
     applyChannelOverrides(perms, byRoom.get(room.id) ?? [], roleIds, userId);
     out.set(room.id, perms);
   }
@@ -3904,6 +3565,57 @@ function resolveChannelPermissionsBulk(
 async function requireChannelPermission(userId: string, roomId: string, perm: RolePermission, actionLabel: string): Promise<void> {
   const perms = await resolveChannelPermissions(userId, roomId);
   if (!perms.has(perm)) throw new Error(`Você não tem permissão para ${actionLabel} nesta sala.`);
+}
+
+// Contas que podem VER um canal (viewChannel resolvido). O gateway usa
+// isto para não vazar MESSAGE_CREATE de canal privado para o grupo
+// inteiro — canal privado é privado também em tempo real.
+export async function channelPermissionsFor(userId: string, roomId: string): Promise<Set<RolePermission>> {
+  return resolveChannelPermissions(userId, roomId);
+}
+
+export async function channelViewerUserIds(groupId: string, roomId: string): Promise<string[]> {
+  const members = await db.select().from(schema.members).where(eq(schema.members.groupId, groupId));
+  const out: string[] = [];
+  for (const m of members) {
+    if (!m.userId) continue;
+    try {
+      const perms = await resolveChannelPermissions(m.userId, roomId);
+      if (perms.has("viewChannel")) out.push(m.userId);
+    } catch { /* sem acesso */ }
+  }
+  return out;
+}
+
+// Bots instalados no grupo que podem VER o canal (viewChannel resolvido
+// pela linha de membro do bot: @everyone + cargos do bot + sobrescritas
+// do canal). Canal privado continua privado para bot sem acesso.
+export async function channelViewerAppIds(groupId: string, roomId: string): Promise<string[]> {
+  const memberships = await db
+    .select({ appId: schema.botMemberships.appId })
+    .from(schema.botMemberships)
+    .where(eq(schema.botMemberships.groupId, groupId));
+  if (memberships.length === 0) return [];
+  const roomRows = await db.select().from(schema.roomOverrides).where(eq(schema.roomOverrides.roomId, roomId));
+  const out: string[] = [];
+  for (const { appId } of memberships) {
+    const memberId = botMemberId(appId);
+    const perms = await memberPermissionsByMemberId(memberId, groupId);
+    if (!perms.has("administrator")) {
+      const roleIds = await roleIdsOfMember(groupId, memberId);
+      applyChannelOverrides(perms, roomRows, roleIds, memberId);
+    }
+    if (perms.has("administrator") || perms.has("viewChannel")) out.push(appId);
+  }
+  return out;
+}
+
+export async function broadcastChannelMessage(groupId: string, roomId: string, event: string, payload: unknown): Promise<void> {
+  const [viewers, appViewers] = await Promise.all([
+    channelViewerUserIds(groupId, roomId),
+    channelViewerAppIds(groupId, roomId),
+  ]);
+  broadcastToGroup(groupId, event, payload, { onlyUserIds: viewers, onlyAppIds: appViewers });
 }
 
 // Acesso a um tópico de canal (1.0.16 — PACOTE 8): membro do grupo
@@ -4030,7 +3742,7 @@ function parseStringArray(raw: string | null | undefined): string[] {
 }
 
 // Insere um cargo novo no grupo (posição = fim da lista). Usado por
-// createGroup (Admin/VIP), createRole e createTag (compat).
+// createGroup (Admin) e createRole.
 async function insertRoleRow(
   groupId: string,
   name: string,
@@ -4053,24 +3765,6 @@ async function insertRoleRow(
   return roleId;
 }
 
-// VIP para todos (1.0.14): o cargo VIP é de todos os membros de todos
-// os grupos — selo/cor âmbar, sem destravar permissão nenhuma (o VIP
-// nunca teve permissões). Garante o cargo VIP do grupo (cria se um
-// grupo legado não tiver) e o atribui ao membro — idempotente.
-async function grantVipRole(groupId: string, memberId: string): Promise<void> {
-  const existing = await db
-    .select({ id: schema.roles.id })
-    .from(schema.roles)
-    .where(and(eq(schema.roles.groupId, groupId), eq(schema.roles.name, "VIP")));
-  let vipRoleId = existing[0]?.id;
-  if (!vipRoleId) {
-    vipRoleId = await insertRoleRow(groupId, "VIP", TAG_COLOR_TO_HEX.amber!, { id: `tag-vip-${Date.now()}-${randomHex(3)}` });
-  }
-  await db
-    .insert(schema.memberRoles)
-    .values({ groupId, memberId, roleId: vipRoleId })
-    .onConflictDoNothing();
-}
 
 // Cor do cargo mais alto de um membro (menor position): o cliente pinta
 // o nome com ela na lista de membros e no chat. null sem cargo.
@@ -4082,10 +3776,6 @@ function highestRoleColor(
   for (const id of roleIds) {
     const r = rolesById.get(id);
     if (!r) continue;
-    // VIP universal (1.0.14, `tag-vip-<grupo>`): todo mundo tem VIP, então
-    // ele não pode pintar o nome — senão todos os nomes ficam âmbar. O
-    // selo VIP continua existindo; só a cor do nome o ignora.
-    if (id.startsWith("tag-vip-")) continue;
     if (!best || r.position < best.position) best = r;
   }
   return best ? best.color : null;
@@ -4173,7 +3863,7 @@ async function visibleMemberCount(groupId: string): Promise<number> {
 
 // ---------------------------------------------------------------------------
 // Membro temporário (1.0.9): quem entra por convite temporário e não tem
-// cargo além do VIP é expulso ao desconectar da voz. A expulsão apaga a linha de
+// cargo  é expulso ao desconectar da voz. A expulsão apaga a linha de
 // membro e os dados por grupo da conta (cargos, perfil por servidor,
 // silêncios e leituras) — sem apagar o grupo nem as mensagens.
 // ---------------------------------------------------------------------------
@@ -4185,22 +3875,11 @@ async function expelTemporaryMember(userId: string, groupId: string): Promise<bo
       .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
   )[0];
   if (!member || member.temporary !== 1) return false;
-  // VIP para todos (1.0.14): o VIP é de todo mundo e NÃO conta como
-  // "ganhar cargo" — só um cargo que não seja o VIP torna o temporário
-  // permanente. Sem isso, o VIP dado na entrada mataria o convite
-  // temporário: ninguém seria expulso nunca.
-  const nonVipRoles = await db
+  const memberRoleRows = await db
     .select({ roleId: schema.memberRoles.roleId })
     .from(schema.memberRoles)
-    .innerJoin(schema.roles, eq(schema.memberRoles.roleId, schema.roles.id))
-    .where(
-      and(
-        eq(schema.memberRoles.groupId, groupId),
-        eq(schema.memberRoles.memberId, member.id),
-        ne(schema.roles.name, "VIP"),
-      ),
-    );
-  if (nonVipRoles.length > 0) return false; // com cargo (além do VIP), virou permanente
+    .where(and(eq(schema.memberRoles.groupId, groupId), eq(schema.memberRoles.memberId, member.id)));
+  if (memberRoleRows.length > 0) return false; // com cargo, virou permanente
   // Só expulsa sem presença fresca na voz do grupo (quem ainda está
   // falando não é expulso no meio da chamada).
   const roomIds = (await db.select({ id: schema.rooms.id }).from(schema.rooms).where(eq(schema.rooms.groupId, groupId))).map(
@@ -4239,7 +3918,7 @@ async function expelTemporaryMember(userId: string, groupId: string): Promise<bo
 }
 
 // Faxina periódica (chamada pelo intervalo do server.ts, a cada 5 min):
-// expulsa os membros temporários sem cargo além do VIP e sem presença fresca na voz
+// expulsa os membros temporários sem cargo e sem presença fresca na voz
 // do grupo. Cobre o crash/aba fechada sem voiceLeave — a presença some
 // sozinha após 60 s sem heartbeat e a faxina expulsa em seguida. Quem
 // entrou por convite temporário e nunca entrou na voz também é expulso
@@ -4262,31 +3941,34 @@ export async function sweepTemporaryMembers(): Promise<number> {
 // http(s) — o GIF animado é liberado, igual ao avatar (que já aceitava
 // GIF desde a 1.0.2). Emoji curto continua valendo.
 // ---------------------------------------------------------------------------
-// Ícone de grupo: data URL de até 5 MB binários (~7M de caracteres em
-// base64 + prefixo). O teto do zod nos actions (10M) é só sanidade de
-// payload — o limite semântico com a mensagem "máx. 5 MB" vive aqui,
-// para o erro que chega ao usuário dizer 5 MB.
+// Ícone de grupo: mesmo limite das fotos do usuário (1.1.2) — data URL
+// de até 10 MB binários. O teto do zod nos actions é só sanidade de
+// payload; o limite semântico com a mensagem clara vive aqui.
 export function validateGroupIcon(value: string): string | null {
   if (!value) return "Ícone inválido.";
   if (value.length <= 8) return null; // emoji
   if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) {
-    return value.length <= 7000000 ? null : "Ícone muito grande (máx. 5 MB).";
+    return dataUrlByteLength(value) <= MAX_USER_PHOTO_BYTES
+      ? null
+      : "Ícone muito grande: use uma foto ou GIF de até 10 MB.";
   }
   if (/^https?:\/\/.+/i.test(value)) return null;
   return "Ícone inválido: use um emoji, uma imagem (GIF incluso) ou o link de uma imagem.";
 }
 
-// Banner do perfil: data URL de imagem (GIF incluso), link http(s) ou
-// "banner:<id>" do catálogo da loja (o catálogo é trabalho do cliente).
-// Vazio limpa o banner.
+// Banner do perfil (grátis): data URL de imagem (GIF incluso) ou link
+// http(s). Vazio limpa o banner. Sem catálogo/loja.
 function validateBannerUrl(value: string): string | null {
   if (!value) return null;
-  if (value.startsWith("banner:")) return value.length <= 80 ? null : "Banner inválido.";
+  // Banner do catálogo grátis (1.1.4): "banner:<id>" dos 85 GIFs.
+  if (/^banner:[a-z0-9]+-[1-5]$/.test(value)) return null;
   if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(value)) {
-    return value.length <= 450000 ? null : "Banner muito grande (máx. ~330 KB).";
+    return dataUrlByteLength(value) <= MAX_USER_PHOTO_BYTES
+      ? null
+      : "Banner muito grande: use uma imagem ou GIF de até 10 MB.";
   }
-  if (/^https?:\/\/.+/i.test(value)) return null;
-  return "Banner inválido: envie uma imagem (GIF incluso), cole o link de uma imagem ou escolha um banner da loja.";
+  if (/^https?:\/\/.+/i.test(value)) return value.length <= 450000 ? null : "Link do banner muito longo.";
+  return "Banner inválido: envie uma imagem (GIF incluso) ou cole o link de uma imagem.";
 }
 
 // Identidade por usuário: cada conta tem a SUA linha de membro em cada
@@ -4383,8 +4065,6 @@ async function ensureMemberRowForUserInGroup(
       groupId,
       id: memberId,
       name: user.displayName,
-      pawn: "👤",
-      magic: null,
       isSelf: 0,
       sort: siblings.length,
       userId: user.id,
@@ -4490,8 +4170,7 @@ async function freshParticipants(ctx: Ctx, roomId: string) {
     .map((r) => ({
       peerId: r.peerId,
       displayName: r.displayName,
-      pawn: r.pawn,
-      muted: r.muted === 1,
+        muted: r.muted === 1,
       sharing: r.sharing === 1,
       video: r.video === 1,
       userId: r.userId ?? null,
@@ -4528,7 +4207,6 @@ async function freshShareSessions(roomId: string) {
 const participantShape = z.object({
   peerId: z.string(),
   displayName: z.string(),
-  pawn: z.string(),
   muted: z.boolean(),
   sharing: z.boolean(),
   video: z.boolean(),
@@ -4576,7 +4254,7 @@ async function seedIfEmpty(ctx: Ctx): Promise<boolean> {
   void ctx;
   const existing = await db.select().from(schema.profile);
   if (existing.length === 0) {
-    await db.insert(schema.profile).values({ id: 1, coins: 0, lifetimeActive: 1, theme: "dark" });
+    await db.insert(schema.profile).values({ id: 1, theme: "dark" });
   }
   return false;
 }
@@ -4672,7 +4350,6 @@ const templateSnapshotShape = z.object({
       type: z.string(),
       sort: z.number(),
       categoryId: z.string().nullable(),
-      restricted: z.number(),
       slowmodeSeconds: z.number(),
       isSpoiler: z.number(),
       topic: z.string().nullable(),
@@ -4724,7 +4401,6 @@ async function buildTemplateSnapshot(groupId: string): Promise<TemplateSnapshot>
       type: r.type,
       sort: r.sort,
       categoryId: r.categoryId ?? null,
-      restricted: r.restricted,
       slowmodeSeconds: r.slowmodeSeconds,
       isSpoiler: r.isSpoiler,
       topic: r.topic ?? null,
@@ -4809,12 +4485,6 @@ export const Actions = {
       const all = await db.select().from(schema.users);
       if (all.some((u) => u.username === username)) throw new Error("Este usuário já está em uso. Escolha outro.");
       if (all.some((u) => u.email === email)) throw new Error("Este e-mail já tem uma conta. Faça login.");
-      // Banner aleatório + cor do nome aleatória por padrão (decisão do
-      // Allef, 2026-12-11; migração 0035): a conta já nasce com um
-      // banner sorteado dos 85 e uma cor sorteada da paleta — nunca
-      // sobrescreve nada, porque a conta acabou de nascer. O banner
-      // sorteado ganha a linha em owned_banners (registro de posse).
-      const defaultBannerId = randomBannerId();
       const user: typeof schema.users.$inferSelect = {
         id: `usr-${Date.now()}-${randomHex(4)}`,
         username,
@@ -4827,22 +4497,16 @@ export const Actions = {
         consentPrivacyAt: now,
         consentTermsAt: now,
         consentVersion: LGPD_POLICY_VERSION,
-        // Powers liberados para os 100 primeiros: quem chega enquanto
-        // ainda há menos de 100 contas ganha o grant (é a conta nº
-        // all.length + 1, por ordem de criação).
-        powersFree: all.length < 100 ? 1 : 0,
-        bannerUrl: `banner:${defaultBannerId}`,
+        bannerUrl: null,
         about: null,
         // Avatar por conta (1.0.15, migração 0025): conta nova começa
         // sem foto — o cliente mostra o avatar padrão por id.
         avatarUrl: null,
-        // Cor/glow do nome, peão e status POR USUÁRIO (migração 0035).
-        nickCode: randomNickCode(),
-        pawnFx: null,
         statusText: null,
+        status: "online",
+        nameStyle: null,
       };
       await db.insert(schema.users).values(user);
-      await db.insert(schema.ownedBanners).values({ userId: user.id, bannerId: defaultBannerId, boughtAt: now }).onConflictDoNothing();
       return startAuthSession(user);
     },
   }),
@@ -4963,7 +4627,7 @@ export const Actions = {
   // LGPD: exportação e exclusão dos próprios dados
   // -------------------------------------------------------------------------
   exportMyData: defineAction({
-    description: "Returns a JSON export with ONLY the signed-in account's own per-user data (account, consent record, group memberships, group messages sent, private chats, friends). The nick color/glow, pawn effect and status text ARE included since migration 0035 (per-user in users.nick_code / users.pawn_fx / users.status_text). Avatar, theme, Coins and powers are NOT included: they live in global tables shared by all accounts (single profile row, owned_magics without a user id) and are flagged as shared data in the export instead. Other users appear only by display name where strictly needed (e.g. the other participant of a private chat). Never includes third-party e-mails or password hashes.",
+    description: "Returns a JSON export with ONLY the signed-in account's own per-user data (account, consent record, group memberships, group messages sent, private chats, friends, status). Other users appear only by display name where strictly needed. Never includes third-party e-mails or password hashes.",
     request: z.object({ token: z.string().min(1).max(200) }),
     response: z.object({
       exportedAt: z.string(),
@@ -4980,13 +4644,8 @@ export const Actions = {
       consent: z
         .object({ privacyAt: z.string().nullable(), termsAt: z.string().nullable(), version: z.string().nullable() })
         .nullable(),
-      // LGPD — dados COMPARTILHADOS (não são "meus dados"): nesta versão
-      // do FinFo, avatar, nick, tema, Coins e powers vivem em tabelas
-      // globais sem dono (profile é uma linha única id 1; owned_magics
-      // só tem magicId, sem userId) e são compartilhados entre todas as
-      // contas do banco. Por isso NÃO entram na exportação como dados
-      // pessoais — este campo só registra o fato, para não induzir a
-      // erro. Torná-los por usuário exige migração futura (ver relatório).
+      // LGPD: o tema é preferência global (profile, linha única) e não
+      // entra na exportação como dado pessoal; este campo registra o fato.
       sharedData: z.object({ note: z.string(), fields: z.array(z.string()) }),
       groups: z.array(z.object({ id: z.string(), name: z.string(), memberName: z.string(), tags: z.array(z.string()) })),
       groupMessages: z.array(
@@ -5166,7 +4825,7 @@ export const Actions = {
       const pvRows = await db
         .select()
         .from(schema.pvMessages)
-        .where(or(eq(schema.pvMessages.authorId, user.id), inArray(schema.pvMessages.peerId, pvPeerIds)))
+        .where(or(eq(schema.pvMessages.authorId, user.id), eq(schema.pvMessages.recipientId, user.id)))
         .orderBy(asc(schema.pvMessages.id));
       const privateMessages = pvRows.map((r) => {
         const sent = r.authorId === user.id;
@@ -5353,14 +5012,12 @@ export const Actions = {
           dateOfBirth: user.dateOfBirth === null ? null : new Date(user.dateOfBirth).toISOString(),
           // Cor/glow do nome, peão e status POR USUÁRIO (migração
           // 0035): são dados pessoais da conta e entram na exportação.
-          nickCode: user.nickCode ?? null,
-          pawnFx: user.pawnFx ?? null,
           statusText: user.statusText ?? null,
         },
         consent: lgpdConsentInfo(user),
         sharedData: {
-          note: "Avatar, tema, Coins e powers são dados compartilhados nesta versão do FinFo (tabelas globais sem dono: profile é uma linha única e owned_magics não tem userId) — por isso não entram nesta exportação como dados pessoais.",
-          fields: ["avatarUrl", "theme", "coins", "powers"],
+          note: "Tema é preferência global compartilhada nesta versão — por isso não entra nesta exportação como dado pessoal.",
+          fields: ["theme"],
         },
         groups,
         groupMessages,
@@ -5416,7 +5073,7 @@ export const Actions = {
       for (const m of ownMessages) {
         await db
           .update(schema.messages)
-          .set({ senderId: "deleted", senderName: "Usuário excluído", pawn: "👤", magic: null, nickCode: null, authorId: null })
+          .set({ senderId: "deleted", senderName: "Usuário excluído", authorId: null })
           .where(eq(schema.messages.id, m.id));
       }
 
@@ -5430,10 +5087,7 @@ export const Actions = {
         .select({ id: schema.pvMessages.id })
         .from(schema.pvMessages)
         .where(
-          or(
-            eq(schema.pvMessages.authorId, user.id),
-            inArray(schema.pvMessages.peerId, [user.id, ...ownMemberIds]),
-          ),
+          or(eq(schema.pvMessages.authorId, user.id), eq(schema.pvMessages.recipientId, user.id)),
         );
       const ownPvIds = ownPvRows.map((r) => r.id);
       if (ownPvIds.length > 0) {
@@ -5454,7 +5108,6 @@ export const Actions = {
       // 7. Cargos e linhas de membro da conta em todos os grupos.
       if (ownMemberIds.length > 0) {
         await db.delete(schema.memberRoles).where(inArray(schema.memberRoles.memberId, ownMemberIds));
-        await db.delete(schema.memberTags).where(inArray(schema.memberTags.memberId, ownMemberIds));
       }
       await db.delete(schema.members).where(eq(schema.members.userId, user.id));
       // 7b. Menus de contexto (1.0.6): todas as linhas novas com a conta.
@@ -5499,10 +5152,8 @@ export const Actions = {
       await db.delete(schema.sessions).where(eq(schema.sessions.userId, user.id));
       // 10. A conta.
       await db.delete(schema.users).where(eq(schema.users.id, user.id));
-      // NÃO apagados, de propósito (ver relatório): a tabela profile é
-      // uma linha única global (id 1) compartilhada por todas as contas
-      // e owned_magics é uma coleção global sem coluna de dono — apagar
-      // qualquer das duas afetaria os outros usuários. Os grupos criados
+      // NÃO apagados, de propósito: a tabela profile (só o tema) é uma
+      // linha única global compartilhada por todas as contas. Os grupos criados
       // pela conta também ficam: seguem com os demais membros (ou vazios,
       // se ela era a única). Participantes de voz são efêmeros (expiram
       // em ~25 s sem heartbeat) e o peerId da voz é gerado no cliente,
@@ -5586,7 +5237,7 @@ export const Actions = {
   }),
 
   getState: defineAction({
-    description: "Returns the full FinFo state: profile (coins, lifetime, theme), groups with tags, members and rooms, and owned magics. With a session token, isSelf marks the requesting account's own member rows.",
+    description: "Returns the full state: profile (theme, status, avatar/banner), groups with roles, members and rooms. With a session token, isSelf marks the requesting account's own member rows.",
     request: z.object({ token: z.string().max(200).optional() }),
     response: stateResponse,
     async handler(ctx, args): Promise<StateResponse> {
@@ -5748,16 +5399,7 @@ export const Actions = {
       // enviar mensagem nunca cria a associação. Os cargos vêm do banco
       // quando a linha não está no estado (admin invisível: a linha dele
       // é filtrada da lista de membros dos grupos que não criou).
-      const inState = group.members.find((m) => m.id === member.id);
-      const sender: { id: string; name: string; pawn: string; tagIds: string[] } = {
-        id: member.id,
-        name: member.name,
-        pawn: member.pawn,
-        tagIds: inState?.tagIds ?? (await roleIdsOfMember(args.groupId, member.id)),
-      };
-      if (room.restricted && room.allowedTagIds.length > 0 && !room.allowedTagIds.some((t) => sender.tagIds.includes(t))) {
-        throw new Error("Você não possui a Tag necessária para falar nesta sala.");
-      }
+      const sender = { id: member.id, name: member.name };
       // 1.0.16 (P0-5 — Pacote 3): AutoMod — checado ANTES de gravar.
       // block/timeout: a mensagem NÃO é gravada; o autor recebe uma
       // resposta efêmera (só ele vê), o canal de alerta recebe o post
@@ -5810,8 +5452,6 @@ export const Actions = {
             roomId: args.roomId,
             senderId: "automod",
             senderName: "AutoMod",
-            pawn: "🛡️",
-            magic: null,
             text: notice,
             image: null,
             authorId: null,
@@ -5820,43 +5460,23 @@ export const Actions = {
             reply: null,
             pinned: false,
             reactions: [],
-            usedPowers: [],
-            nickCode: null,
             time: timeLabel(now),
             createdAt: new Date(now).toISOString(),
           },
         };
       }
-      const magic = state.profile.lifetimeActive || group.isSupreme ? state.profile.equippedMagic : null;
-      // Power codes typed in the message only take effect for powers the
-      // sender owns; in a Supreme group every power is active.
-      const usableOwned = group.isSupreme
-        ? new Set(POWERS_CATALOG.map((p) => p.id))
-        : new Set(state.ownedMagics);
-      const usedPowers = resolveUsedPowers(args.text, usableOwned);
-      // The sender's saved nick style (glow/hat codes) travels with the
-      // message, like the styled display name does in a xat conversation.
-      // POR USUÁRIO (migração 0035): o código da linha users do autor —
-      // nunca mais o da linha global profile (que carimbava a cor de
-      // quem salvou por último nas mensagens de todo mundo).
-      const authorRow = (await db.select().from(schema.users).where(eq(schema.users.id, author.id)))[0];
-      const nickCode = authorRow?.nickCode ?? null;
       const inserted = await db
         .insert(schema.messages)
         .values({
           roomId: args.roomId,
           senderId: sender.id,
           senderName: stripRoleSuffix(sender.name),
-          pawn: sender.pawn,
-          magic,
           text: args.text,
           image,
           authorId,
           edited: 0,
           replyTo: replyTarget?.id ?? null,
           threadId: thread?.id ?? null,
-          usedPowers: JSON.stringify(usedPowers),
-          nickCode,
           createdAt: now,
         })
         .returning({ id: schema.messages.id });
@@ -5875,7 +5495,7 @@ export const Actions = {
       // Gateway (Fase 3): a mensagem chega em tempo real a quem está
       // conectado no grupo.
       const saved = (await db.select().from(schema.messages).where(eq(schema.messages.id, row.id)))[0];
-      if (saved) broadcastToGroup(args.groupId, "MESSAGE_CREATE", gatewayMessagePayload(saved, args.groupId));
+      if (saved) await broadcastChannelMessage(args.groupId, args.roomId, "MESSAGE_CREATE", gatewayMessagePayload(saved, args.groupId));
       // 1.0.16 (P1-10): enviar mensagem é atividade — alimenta o prune.
       await touchMemberSeen(author.id, args.groupId);
       // 1.0.16 (Pacote 5): quem envia marca a própria sala como lida —
@@ -5917,8 +5537,6 @@ export const Actions = {
           // igual ao gravado — a versão crua com "(Fundador)" vazava
           // aqui e aparecia no chat logo após o envio.
           senderName: stripRoleSuffix(sender.name),
-          pawn: sender.pawn,
-          magic,
           text: args.text,
           image,
           authorId,
@@ -5927,8 +5545,6 @@ export const Actions = {
           reply: replyTarget ? { id: replyTarget.id, senderName: stripRoleSuffix(replyTarget.senderName), text: replyTarget.text, image: replyTarget.image ?? null } : null,
           pinned: false,
           reactions: [],
-          usedPowers,
-          nickCode,
           time: timeLabel(now),
           createdAt: new Date(now).toISOString(),
         },
@@ -5965,7 +5581,7 @@ export const Actions = {
         text: (msg.text ?? "").slice(0, 200),
         byModerator: msg.authorId !== user.id,
       });
-      broadcastToGroup(groupId, "MESSAGE_DELETE", { id: msg.id, room_id: msg.roomId, group_id: groupId });
+      await broadcastChannelMessage(groupId, msg.roomId, "MESSAGE_DELETE", { id: msg.id, room_id: msg.roomId, group_id: groupId });
       return { ok: true as const };
     },
   }),
@@ -5996,7 +5612,7 @@ export const Actions = {
       const updated = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId));
       const row = updated[0];
       if (!row) throw new Error("Mensagem não encontrada.");
-      broadcastToGroup(groupId, "MESSAGE_UPDATE", gatewayMessagePayload(row, groupId));
+      await broadcastChannelMessage(groupId, row.roomId, "MESSAGE_UPDATE", gatewayMessagePayload(row, groupId));
       const reactionMap = await reactionsFor("room", [row.id], user.id);
       const replyMap = row.replyTo ? await roomReplyPreviews([row.replyTo]) : new Map<number, ReplyPreview>();
       return {
@@ -6043,9 +5659,8 @@ export const Actions = {
         await requireRulesAccepted(user.id, groupId);
         await touchMemberSeen(user.id, groupId);
       } else {
-        // 1.0.16 (P0-8 — Pacote 4): reagir num PV também é falar com
-        // um membro — o gate de regras vale quando os dois compartilham
-        // um grupo em que o autor está pendente.
+        // Privacidade: só os dois participantes reagem numa DM.
+        await requirePvParticipant(args.messageId, user.id);
         const peerId = (target[0] as unknown as { peerId?: string }).peerId;
         const recipientId = peerId ? await userIdForPvPeer(peerId) : null;
         if (recipientId && recipientId !== user.id) {
@@ -6564,6 +6179,8 @@ export const Actions = {
         const roomId = (target[0] as unknown as { roomId?: string }).roomId;
         if (!roomId) throw new Error("Mensagem não encontrada.");
         await requireRoomMemberOrGhost(me.id, roomId);
+      } else {
+        await requirePvParticipant(args.messageId, me.id);
       }
       const key = and(
         eq(schema.messageFavorites.userId, me.id),
@@ -6640,7 +6257,7 @@ export const Actions = {
           const row = (
             await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, f.messageId))
           )[0];
-          if (!row) continue;
+          if (!row || !isPvParticipant(row, me.id)) continue;
           out.push({
             kind: "pv",
             messageId: f.messageId,
@@ -6677,6 +6294,8 @@ export const Actions = {
         const roomId = (target[0] as unknown as { roomId?: string }).roomId;
         if (!roomId) throw new Error("Mensagem não encontrada.");
         await requireRoomMemberOrGhost(me.id, roomId);
+      } else {
+        await requirePvParticipant(args.messageId, me.id);
       }
       const text = (target[0] as unknown as { text?: string }).text ?? "";
       const id = `rem-${Date.now()}-${randomHex(4)}`;
@@ -6766,6 +6385,8 @@ export const Actions = {
       if (args.kind === "room") {
         if (!src.roomId) throw new Error("Mensagem não encontrada.");
         await requireRoomMemberOrGhost(me.id, src.roomId);
+      } else {
+        await requirePvParticipant(args.messageId, me.id);
       }
       const fromName = src.senderName ? stripRoleSuffix(src.senderName) : "alguém";
       const text = `↪️ Encaminhada de ${fromName}:\n${src.text ?? ""}`.slice(0, 2000);
@@ -6789,22 +6410,18 @@ export const Actions = {
             roomId: args.targetId,
             senderId: member.id,
             senderName: stripRoleSuffix(member.name),
-            pawn: member.pawn,
-            magic: null,
             text,
             image: src.image ?? null,
             authorId: me.id,
             edited: 0,
             replyTo: null,
-            usedPowers: "[]",
-            nickCode: null,
             createdAt: now,
           })
           .returning({ id: schema.messages.id });
         const saved = inserted[0];
         if (saved) {
           const row = (await db.select().from(schema.messages).where(eq(schema.messages.id, saved.id)))[0];
-          if (row) broadcastToGroup(groupId, "MESSAGE_CREATE", gatewayMessagePayload(row, groupId));
+          if (row) await broadcastChannelMessage(groupId, args.targetId, "MESSAGE_CREATE", gatewayMessagePayload(row, groupId));
         }
         return { ok: true as const, messageId: saved?.id ?? null };
       }
@@ -6829,10 +6446,10 @@ export const Actions = {
           text,
           image: src.image ?? null,
           authorId: me.id,
+          recipientId,
           edited: 0,
           replyTo: null,
-          usedPowers: "[]",
-          createdAt: now,
+                createdAt: now,
         })
         .returning({ id: schema.pvMessages.id });
       return { ok: true as const, messageId: inserted[0]?.id ?? null };
@@ -6907,10 +6524,18 @@ export const Actions = {
         db.select().from(schema.userRoomRead).where(eq(schema.userRoomRead.userId, me.id)),
         db.select().from(schema.groups).where(inArray(schema.groups.id, groupIds)),
       ]);
+      // Canal privado não vaza na inbox: só salas que eu posso ver.
+      const visibleRooms: typeof rooms = [];
+      for (const room of rooms) {
+        try {
+          const perms = await resolveChannelPermissions(me.id, room.id);
+          if (perms.has("viewChannel")) visibleRooms.push(room);
+        } catch { /* sem acesso */ }
+      }
       const readByRoom = new Map(reads.map((r) => [r.roomId, r.lastReadAt]));
       const groupNameById = new Map(groups.map((g) => [g.id, g.name]));
       const unread: { roomId: string; roomName: string; groupId: string; groupName: string; unreadCount: number; lastAt: string }[] = [];
-      for (const room of rooms) {
+      for (const room of visibleRooms) {
         const lastRead = readByRoom.get(room.id) ?? 0;
         const countRows = await db
           .select({ c: sql<number>`count(*)` })
@@ -7000,7 +6625,7 @@ export const Actions = {
         )
         .orderBy(desc(schema.messages.id))
         .limit(50);
-      const roomById = new Map(rooms.map((r) => [r.id, r]));
+      const roomById = new Map(visibleRooms.map((r) => [r.id, r]));
       const lowerHas = (text: string, needle: string) => text.toLowerCase().includes(`@${needle.toLowerCase()}`);
       const mentions = mentionRows
         .filter((m) => m.authorId !== me.id && roomById.has(m.roomId))
@@ -7210,22 +6835,16 @@ export const Actions = {
   }),
 
   createGroup: defineAction({
-    description: "Creates a new private group with its own invite code, default roles (Admin + VIP) and a main room; the supreme tier costs 2500 coins. The founder member row belongs to the creating account — a session is required.",
+    description: "Creates a new private server (group) with its own invite code, default Admin role and a main text channel. The founder member row belongs to the creating account — a session is required.",
     request: z.object({
       name: z.string().trim().min(1).max(60),
-      icon: z.string().min(1).max(10000000),
-      tier: z.enum(["standard", "supreme"]),
+      icon: z.string().min(1).max(MAX_USER_PHOTO_INPUT_CHARS, "Ícone muito grande: use uma foto ou GIF de até 10 MB."),
       token: z.string().min(1).max(200),
     }),
     response: z.object({ groupId: z.string(), inviteCode: z.string(), state: stateResponse }),
     async handler(ctx, args) {
             await seedIfEmpty(ctx);
       const creator = await requireUser(ctx, args.token);
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      const isSupreme = args.tier === "supreme";
-      if (isSupreme) assertCoinsAvailable();
-      if (isSupreme && prof.coins < SUPREME_PRICE) throw new Error("Coins insuficientes para Grupo Supremo (2.500 Coins).");
       // Ícone do grupo (1.0.9): emoji curto ou imagem (GIF incluso).
       const iconErr = validateGroupIcon(args.icon);
       if (iconErr) throw new Error(iconErr);
@@ -7240,18 +6859,16 @@ export const Actions = {
         icon: args.icon,
         unlocked: 1,
         inviteCode: code,
-        isSupreme: isSupreme ? 1 : 0,
         sort: sortRows.length,
         createdAt: stamp,
         createdBy: creator.id,
       });
-      // Cargos padrão (1.0.9): Admin (todas as permissões, hoist) + VIP.
-      const adminRoleId = await insertRoleRow(groupId, "Admin", TAG_COLOR_TO_HEX.rose!, {
+      // Cargo padrão: Admin (todas as permissões, hoist).
+      const adminRoleId = await insertRoleRow(groupId, "Admin", "#f43f5e", {
         id: `tag-admin-${stamp}`,
         hoist: true,
         permissions: Object.fromEntries(ROLE_PERMISSIONS.map((p) => [p, true])),
       });
-      const vipRoleId = await insertRoleRow(groupId, "VIP", TAG_COLOR_TO_HEX.amber!, { id: `tag-vip-${stamp}` });
       // A linha do fundador pertence a quem criou o grupo (com o nome da
       // conta, sem sufixo — 1.0.14: o "(Fundador)" saiu do nome e virou
       // um selo discreto no cartão de perfil); a sessão é obrigatória,
@@ -7262,8 +6879,6 @@ export const Actions = {
         groupId,
         id: founderId,
         name: founderName,
-        pawn: "👑",
-        magic: prof.equippedMagic,
         isSelf: 1,
         sort: 0,
         userId: creator.id,
@@ -7272,10 +6887,7 @@ export const Actions = {
         lastSeenAt: stamp,
         inviteCode: code,
       });
-      await db.insert(schema.memberRoles).values([
-        { groupId, memberId: founderId, roleId: adminRoleId },
-        { groupId, memberId: founderId, roleId: vipRoleId },
-      ]);
+      await db.insert(schema.memberRoles).values({ groupId, memberId: founderId, roleId: adminRoleId });
       // O código primário do grupo também é um convite da tabela nova
       // (sem expiração, sem limite de usos) — listInvites o mostra.
       await db.insert(schema.groupInvites).values({
@@ -7290,7 +6902,7 @@ export const Actions = {
         temporary: 0,
         canCreateBy: "admin",
       });
-      await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", restricted: 0, sort: 0 });
+      await db.insert(schema.rooms).values({ id: roomId, groupId, name: "Sala Principal", sort: 0 });
       // 1.0.16 (Pacote 3 — P0-5): o grupo nasce com as 4 regras padrão
       // do AutoMod do Discord (a de palavras personalizadas, desligada).
       await ensureAutomodDefaults(groupId);
@@ -7298,8 +6910,6 @@ export const Actions = {
         roomId,
         senderId: "me",
         senderName: "Sistema FinFo",
-        pawn: "✨",
-        magic: "neon",
         text: `Grupo privado "${args.name}" criado! Chame seus amigos com o convite do grupo (veja o código atual no diálogo de convite).`,
         createdAt: stamp,
       });
@@ -7307,15 +6917,12 @@ export const Actions = {
       // novo e recebem a entrada do fundador.
       await syncIdentityGroups({ kind: "user", userId: creator.id, username: creator.username, displayName: creator.displayName, bot: false });
       broadcastToGroup(groupId, "GROUP_MEMBER_ADD", { group_id: groupId, user_id: creator.id, member_id: founderId, name: founderName });
-      if (isSupreme) {
-        await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
-      }
             return { groupId, inviteCode: code, state: await loadState(ctx, creator.id) };
     },
   }),
 
   joinByInvite: defineAction({
-    description: "Joins a private group using its invite code (a row of group_invites or the group's legacy primary code). The joining account gets its own member row in the group (with its display name) if it doesn't have one yet. Expired or exhausted invites are rejected; a temporary invite marks the member as temporary (expelled on voice disconnect while having no role other than VIP). A session is required — the invite alone grants nothing.",
+    description: "Joins a private group using its invite code (a row of group_invites or the group's legacy primary code). The joining account gets its own member row in the group (with its display name) if it doesn't have one yet. Expired or exhausted invites are rejected; a temporary invite marks the member as temporary (expelled on voice disconnect while having no role). A session is required — the invite alone grants nothing.",
     request: z.object({ code: z.string().trim().min(1).max(40), token: z.string().min(1).max(200) }),
     response: z.object({ groupId: z.string(), groupName: z.string(), temporary: z.boolean(), state: stateResponse }),
     async handler(ctx, args) {
@@ -7403,8 +7010,6 @@ export const Actions = {
           .set({ inviteCode: usedCode })
           .where(and(eq(schema.members.groupId, target.id), eq(schema.members.id, member.id)));
       }
-      // VIP para todos (1.0.14): quem entra já nasce com o cargo VIP.
-      await grantVipRole(target.id, member.id);
       if (temporary) {
         await db
           .update(schema.members)
@@ -7554,7 +7159,7 @@ export const Actions = {
   }),
 
   createInvite: defineAction({
-    description: "Creates a new invite for a group with Discord-style rules: expiry (30m/1h/6h/12h/1d/7d/never), max uses (1/5/10/25/50/100/unlimited) and temporary membership (joins with no role besides VIP are expelled on voice disconnect). Only the group admin or a member with the createInvite role permission can do it.",
+    description: "Creates a new invite for a group with Discord-style rules: expiry (30m/1h/6h/12h/1d/7d/never), max uses (1/5/10/25/50/100/unlimited) and temporary membership (joins with no role are expelled on voice disconnect). Only the group admin or a member with the createInvite role permission can do it.",
     request: z.object({
       groupId: z.string().min(1),
       expiresIn: z.enum(["30m", "1h", "6h", "12h", "1d", "7d", "never"]),
@@ -7713,31 +7318,12 @@ export const Actions = {
     },
   }),
 
-  upgradeSupreme: defineAction({
-    description: "Upgrades a group to Grupo Supremo for 2500 coins, activating all magics for its members. Only group members can do it.",
-    request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
-    response: z.object({ state: stateResponse }),
-    async handler(ctx, args) {
-            const user = await requireUser(ctx, args.token);
-      await requireGroupMember(user.id, args.groupId);
-      assertCoinsAvailable();
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      if (prof.coins < SUPREME_PRICE) throw new Error("Você precisa de 2.500 Coins para o Grupo Supremo.");
-      await db.update(schema.groups).set({ isSupreme: 1 }).where(eq(schema.groups.id, args.groupId));
-      await db.update(schema.profile).set({ coins: prof.coins - SUPREME_PRICE }).where(eq(schema.profile.id, 1));
-            return { state: await loadState(ctx, user.id) };
-    },
-  }),
-
   saveRoom: defineAction({
-    description: "Creates or edits a room (linked text + voice) with optional tag-restricted access. Only the group admin or a member with tag-edit permission can do it.",
+    description: "Creates or edits a room/channel. Private access is via permission overwrites (setRoomOverrides). Only the group admin or a member with manageChannels can do it.",
     request: z.object({
       groupId: z.string().min(1),
       roomId: z.string().nullable(),
       name: z.string().trim().min(1).max(60),
-      restricted: z.boolean(),
-      allowedTagIds: z.array(z.string()),
       token: z.string().min(1).max(200),
       // 1.0.16 (P0-15/P0-10/P1-7): tipo do canal, modo lento em
       // segundos (0–21600, 0 = desligado) e canal com spoiler. O tipo
@@ -7757,9 +7343,8 @@ export const Actions = {
       await requirePermission(user.id, args.groupId, "manageChannels", "criar ou editar salas");
       let roomId = args.roomId;
       if (roomId) {
-        const patch: { name: string; restricted: number; type?: RoomType; slowmodeSeconds?: number; isSpoiler?: number; topic?: string | null; isAgeRestricted?: number } = {
+        const patch: { name: string; type?: RoomType; slowmodeSeconds?: number; isSpoiler?: number; topic?: string | null; isAgeRestricted?: number } = {
           name: args.name,
-          restricted: args.restricted ? 1 : 0,
         };
         if (args.type !== undefined) patch.type = args.type;
         if (args.slowmodeSeconds !== undefined) patch.slowmodeSeconds = args.slowmodeSeconds;
@@ -7770,7 +7355,6 @@ export const Actions = {
           .update(schema.rooms)
           .set(patch)
           .where(eq(schema.rooms.id, roomId));
-        await db.delete(schema.roomTags).where(eq(schema.roomTags.roomId, roomId));
       } else {
         roomId = `room-${Date.now()}`;
         const existing = await db.select().from(schema.rooms).where(eq(schema.rooms.groupId, args.groupId));
@@ -7779,7 +7363,6 @@ export const Actions = {
           id: roomId,
           groupId: args.groupId,
           name: args.name,
-          restricted: args.restricted ? 1 : 0,
           sort: existing.length,
           type: roomType,
           slowmodeSeconds: args.slowmodeSeconds ?? 0,
@@ -7804,14 +7387,9 @@ export const Actions = {
           roomId,
           senderId: "me",
           senderName: "Sistema FinFo",
-          pawn: "✨",
-          magic: "neon",
           text: `Sala "${args.name}" criada com chat de texto e voz vinculados.`,
           createdAt: Date.now(),
         });
-      }
-      if (args.restricted && args.allowedTagIds.length > 0) {
-        await db.insert(schema.roomTags).values(args.allowedTagIds.map((tagId) => ({ roomId: roomId as string, tagId })));
       }
       // 1.0.16 (P0-2): criar/editar sala vai para o registro.
       await logAudit(args.groupId, user.id, args.roomId ? "channel_update" : "channel_create", roomId, null, {
@@ -7822,12 +7400,15 @@ export const Actions = {
         topic: args.topic ?? null,
         isAgeRestricted: args.isAgeRestricted ?? null,
       });
+            // Tempo real: os outros clientes recarregam o estado na hora
+            // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+            broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId, room_id: roomId });
             return { roomId, state: await loadState(ctx, user.id) };
     },
   }),
 
   deleteRoom: defineAction({
-    description: "Deletes a room and its messages; a group always keeps at least one room. Only the group admin or a member with tag-edit permission can do it.",
+    description: "Deletes a room and its messages; a group always keeps at least one room. Only the group admin or a member with manageChannels can do it.",
     request: z.object({ groupId: z.string().min(1), roomId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
@@ -7837,18 +7418,20 @@ export const Actions = {
       if (rooms.length <= 1) throw new Error("O grupo precisa de pelo menos uma sala.");
       const doomed = rooms.find((r) => r.id === args.roomId);
       await db.delete(schema.messages).where(eq(schema.messages.roomId, args.roomId));
-      await db.delete(schema.roomTags).where(eq(schema.roomTags.roomId, args.roomId));
       // 1.0.16 (P0-1): as sobrescritas do canal morrem com ele.
       await db.delete(schema.roomOverrides).where(eq(schema.roomOverrides.roomId, args.roomId));
       await db.delete(schema.rooms).where(eq(schema.rooms.id, args.roomId));
       // 1.0.16 (P0-2): apagar sala vai para o registro.
       await logAudit(args.groupId, user.id, "channel_delete", args.roomId, null, { name: doomed?.name ?? null });
+            // Tempo real: os outros clientes recarregam o estado na hora
+            // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+            broadcastToGroup(args.groupId, "CHANNEL_DELETE", { group_id: args.groupId, room_id: args.roomId });
             return { state: await loadState(ctx, user.id) };
     },
   }),
 
   deleteGroup: defineAction({
-    description: "Deletes a group and everything in it (rooms, messages, members, tags, invites, bots and dev data of the group). Only the group admin can do it.",
+    description: "Deletes a group and everything in it (rooms, messages, members, roles, invites, bots and dev data of the group). Only the group admin can do it.",
     request: z.object({ groupId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
@@ -7875,96 +7458,6 @@ export const Actions = {
   }),
 
   // -------------------------------------------------------------------------
-  // Tags (API antiga) — compat: desde a 1.0.9 as tags SÃO cargos (tabela
-  // `roles`). Estas actions continuam existindo para o cliente antigo e
-  // delegam para os cargos: a cor em nome vira hex, o id do cargo é o
-  // tagId devolvido. As actions novas (createRole etc.) são as canônicas.
-  // -------------------------------------------------------------------------
-  createTag: defineAction({
-    description: "Creates a new tag/role in a group. Only the group admin or a member with tag-edit permission can do it.",
-    request: z.object({
-      groupId: z.string().min(1),
-      name: z.string().trim().min(1).max(30),
-      color: z.enum(["emerald", "sky", "amber", "rose", "purple"]),
-      token: z.string().min(1).max(200),
-    }),
-    response: z.object({ tagId: z.string(), state: stateResponse }),
-    async handler(ctx, args) {
-            const user = await requireUser(ctx, args.token);
-      await requireTagEditor(user.id, args.groupId);
-      const tagId = await insertRoleRow(args.groupId, args.name, TAG_COLOR_TO_HEX[args.color]!, { id: `tag-${Date.now()}` });
-      // 1.0.16 (P0-2): a tag legada É um cargo — o log usa role_create.
-      await logAudit(args.groupId, user.id, "role_create", tagId, null, { name: args.name });
-            return { tagId, state: await loadState(ctx, user.id) };
-    },
-  }),
-
-  toggleMemberTag: defineAction({
-    description: "Assigns or removes a tag on a group member. Only the group admin or a member with tag-edit permission can do it; the Admin tag itself can only be assigned or removed by an admin.",
-    request: z.object({ groupId: z.string().min(1), memberId: z.string().min(1), tagId: z.string().min(1), token: z.string().min(1).max(200) }),
-    response: z.object({ state: stateResponse }),
-    async handler(ctx, args) {
-            const user = await requireUser(ctx, args.token);
-      await requireTagEditor(user.id, args.groupId);
-      await requireAdminForTag(user.id, args.groupId, args.tagId);
-      const existing = await db
-        .select()
-        .from(schema.memberRoles)
-        .where(
-          and(
-            eq(schema.memberRoles.groupId, args.groupId),
-            eq(schema.memberRoles.memberId, args.memberId),
-            eq(schema.memberRoles.roleId, args.tagId),
-          ),
-        );
-      if (existing.length > 0) {
-        await db
-          .delete(schema.memberRoles)
-          .where(
-            and(
-              eq(schema.memberRoles.groupId, args.groupId),
-              eq(schema.memberRoles.memberId, args.memberId),
-              eq(schema.memberRoles.roleId, args.tagId),
-            ),
-          );
-      } else {
-        await db.insert(schema.memberRoles).values({ groupId: args.groupId, memberId: args.memberId, roleId: args.tagId });
-      }
-      // 1.0.16 (P0-2): atribuir/remover tag (cargo) vai para o registro.
-      const tagged = (
-        await db
-          .select()
-          .from(schema.members)
-          .where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, args.memberId)))
-      )[0];
-      await logAudit(args.groupId, user.id, existing.length > 0 ? "role_remove" : "role_assign", tagged?.userId ?? null, null, {
-        memberId: args.memberId,
-        roleId: args.tagId,
-      });
-            return { state: await loadState(ctx, user.id) };
-    },
-  }),
-
-  deleteTag: defineAction({
-    description: "Deletes a tag from a group (and its assignments to members and rooms). Only the group admin or a member with tag-edit permission can do it; the Admin tag itself can never be deleted.",
-    request: z.object({ groupId: z.string().min(1), tagId: z.string().min(1), token: z.string().min(1).max(200) }),
-    response: z.object({ state: stateResponse }),
-    async handler(ctx, args) {
-            const user = await requireUser(ctx, args.token);
-      await requireTagEditor(user.id, args.groupId);
-      const tag = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.tagId))))[0];
-      if (!tag) throw new Error("Tag não encontrada.");
-      if (tag.name === "Admin") throw new Error("A tag Admin não pode ser apagada.");
-      await db.delete(schema.memberRoles).where(and(eq(schema.memberRoles.groupId, args.groupId), eq(schema.memberRoles.roleId, args.tagId)));
-      await db.delete(schema.roomTags).where(eq(schema.roomTags.tagId, args.tagId));
-      await db.delete(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.tagId)));
-      // 1.0.16 (P0-2): apagar tag (cargo) vai para o registro.
-      await logAudit(args.groupId, user.id, "role_delete", args.tagId, null, { name: tag.name });
-            return { state: await loadState(ctx, user.id) };
-    },
-  }),
-
-  // -------------------------------------------------------------------------
   // Cargos (1.0.9 — Tags viram Cargos, igual ao Discord): criar, editar,
   // apagar, reordenar (hierarquia), atribuir/tirar de membro e definir
   // permissões. Só o admin ou quem tem a permissão manageRoles num cargo.
@@ -7986,7 +7479,10 @@ export const Actions = {
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
-      if (args.name === "Admin") throw new Error("Já existe o cargo Admin neste grupo.");
+      if (args.name.toLowerCase() === "admin") throw new Error("Já existe o cargo Admin neste grupo.");
+      if (args.name.toLowerCase() === "@everyone") {
+        throw new Error('O nome "@everyone" é reservado às permissões padrão do servidor.');
+      }
       await requireNoAdminMint(user.id, args.groupId, args.permissions);
       const roleId = await insertRoleRow(args.groupId, args.name, args.color.toLowerCase(), {
         hoist: args.hoist ?? false,
@@ -7995,6 +7491,9 @@ export const Actions = {
       });
       // 1.0.16 (P0-2): criar cargo vai para o registro.
       await logAudit(args.groupId, user.id, "role_create", roleId, null, { name: args.name, color: args.color.toLowerCase() });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "GUILD_ROLE_CREATE", { group_id: args.groupId, role_id: roleId });
       return { roleId, state: await loadState(ctx, user.id) };
     },
   }),
@@ -8020,6 +7519,14 @@ export const Actions = {
       if (role.name === "Admin" && args.name !== undefined && args.name !== "Admin") {
         throw new Error("O cargo Admin não pode ser renomeado.");
       }
+      // Renomear outro cargo PARA "Admin" criaria um segundo admin do
+      // grupo (isGroupAdmin casa pelo nome) — proibido.
+      if (role.name !== "Admin" && args.name !== undefined && args.name.trim().toLowerCase() === "admin") {
+        throw new Error('O nome "Admin" é reservado ao cargo de administração do grupo.');
+      }
+      if (args.name !== undefined && args.name.trim().toLowerCase() === "@everyone") {
+        throw new Error('O nome "@everyone" é reservado às permissões padrão do servidor.');
+      }
       // Hierarquia (1.0.14): só abaixo do próprio cargo mais alto — vale
       // para o cargo atual e para a posição nova, se pedida.
       await requireRoleBelow(user.id, args.groupId, role, args.position);
@@ -8034,6 +7541,9 @@ export const Actions = {
       }
       // 1.0.16 (P0-2): editar cargo vai para o registro.
       await logAudit(args.groupId, user.id, "role_update", args.roleId, null, { name: role.name, fields: Object.keys(patch) });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "GUILD_ROLE_UPDATE", { group_id: args.groupId, role_id: args.roleId });
       return { state: await loadState(ctx, user.id) };
     },
   }),
@@ -8050,10 +7560,31 @@ export const Actions = {
       if (role.name === "Admin") throw new Error("O cargo Admin não pode ser apagado.");
       await requireRoleBelow(user.id, args.groupId, role);
       await db.delete(schema.memberRoles).where(and(eq(schema.memberRoles.groupId, args.groupId), eq(schema.memberRoles.roleId, args.roleId)));
-      await db.delete(schema.roomTags).where(eq(schema.roomTags.tagId, args.roleId));
+      // Overrides apontando para o cargo apagado travariam o save de
+      // permissões daquele canal — limpa junto.
+      await db
+        .delete(schema.roomOverrides)
+        .where(and(eq(schema.roomOverrides.targetType, "role"), eq(schema.roomOverrides.targetId, args.roleId)));
+      await db
+        .delete(schema.categoryOverrides)
+        .where(and(eq(schema.categoryOverrides.targetType, "role"), eq(schema.categoryOverrides.targetId, args.roleId)));
       await db.delete(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId)));
+      // Renumera posições (0..n-1): buraco quebrava a reordenação.
+      const remaining = await db
+        .select()
+        .from(schema.roles)
+        .where(eq(schema.roles.groupId, args.groupId))
+        .orderBy(asc(schema.roles.position));
+      for (let i = 0; i < remaining.length; i++) {
+        if (remaining[i]!.position !== i) {
+          await db.update(schema.roles).set({ position: i }).where(eq(schema.roles.id, remaining[i]!.id));
+        }
+      }
       // 1.0.16 (P0-2): apagar cargo vai para o registro.
       await logAudit(args.groupId, user.id, "role_delete", args.roleId, null, { name: role.name });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "GUILD_ROLE_DELETE", { group_id: args.groupId, role_id: args.roleId });
       return { state: await loadState(ctx, user.id) };
     },
   }),
@@ -8098,12 +7629,15 @@ export const Actions = {
       }
       // 1.0.16 (P0-2): reordenar cargos vai para o registro.
       await logAudit(args.groupId, user.id, "role_reorder", null, null, { roleIds: args.roleIds });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "GUILD_ROLE_UPDATE", { group_id: args.groupId });
       return { state: await loadState(ctx, user.id) };
     },
   }),
 
   assignRole: defineAction({
-    description: "Gives or removes a role on a group member (assign true/false; omitted toggles). Only the group admin or a member with the manageRoles role permission can do it, and only for roles below their highest role; the Admin role itself can only be assigned or removed by an admin. Giving any role other than the universal VIP to a temporary member makes them permanent.",
+    description: "Gives or removes a role on a group member (assign true/false; omitted toggles). Only the group admin or a member with the manageRoles role permission can do it, and only for roles below their highest role; the Admin role itself can only be assigned or removed by an admin. Giving any role to a temporary member makes them permanent.",
     request: z.object({
       groupId: z.string().min(1),
       memberId: z.string().min(1),
@@ -8115,7 +7649,7 @@ export const Actions = {
     async handler(ctx, args) {
       const user = await requireUser(ctx, args.token);
       await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
-      await requireAdminForTag(user.id, args.groupId, args.roleId);
+      await requireAdminForRole(user.id, args.groupId, args.roleId);
       const role = (await db.select().from(schema.roles).where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.id, args.roleId))))[0];
       if (!role) throw new Error("Cargo não encontrado.");
       // Hierarquia (1.0.14): só se atribui/remove cargo abaixo do
@@ -8139,8 +7673,18 @@ export const Actions = {
           ),
         );
       const shouldAssign = args.assign ?? existing.length === 0;
+      if (!shouldAssign && role.name === "Admin" && target.userId) {
+        const group = (await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId)))[0];
+        if (group && group.createdBy === target.userId) {
+          throw new Error("O dono do servidor não pode perder o cargo Admin. Transfira a propriedade antes.");
+        }
+      }
       if (shouldAssign && existing.length === 0) {
         await db.insert(schema.memberRoles).values({ groupId: args.groupId, memberId: args.memberId, roleId: args.roleId });
+        // Cargo em membro temporário o torna permanente.
+        if (target.temporary === 1) {
+          await db.update(schema.members).set({ temporary: 0 }).where(eq(schema.members.id, target.id));
+        }
       } else if (!shouldAssign && existing.length > 0) {
         await db
           .delete(schema.memberRoles)
@@ -8158,12 +7702,15 @@ export const Actions = {
         roleId: args.roleId,
         roleName: role.name,
       });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "GUILD_MEMBER_UPDATE", { group_id: args.groupId, member_id: args.memberId, role_id: args.roleId });
       return { state: await loadState(ctx, user.id) };
     },
   }),
 
   setRolePermissions: defineAction({
-    description: "Replaces a role's permissions (administrator, createInvite, manageRoles, manageChannels, kick, moveMembers, manageGroup, editTags). The Admin role always has all permissions. Only the group admin or a member with the manageRoles role permission can do it; only below their highest role, and only an administrator can grant administrator.",
+    description: "Replaces a role's permissions (administrator, createInvite, manageRoles, manageChannels, kick, moveMembers, manageGroup). The Admin role always has all permissions. Only the group admin or a member with the manageRoles role permission can do it; only below their highest role, and only an administrator can grant administrator.",
     request: z.object({
       groupId: z.string().min(1),
       roleId: z.string().min(1),
@@ -8190,40 +7737,31 @@ export const Actions = {
         roleName: role.name,
         permissions: args.permissions,
       });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "GUILD_ROLE_UPDATE", { group_id: args.groupId, role_id: args.roleId });
       return { state: await loadState(ctx, user.id) };
     },
   }),
 
-  setTagPermission: defineAction({
-    description: "Grants or revokes a member's permission to edit tags (create/delete/assign). Only the group admin can do it.",
-    request: z.object({ groupId: z.string().min(1), memberId: z.string().min(1), canEditTags: z.boolean(), token: z.string().min(1).max(200) }),
+  setEveryonePermissions: defineAction({
+    description: "Replaces the @everyone base permissions of a group (Discord 'Permissões padrão'). Administrator can never be granted to everyone. Only the group admin or a member with manageRoles can do it.",
+    request: z.object({
+      groupId: z.string().min(1),
+      permissions: z.array(z.string()).max(80),
+      token: z.string().min(1).max(200),
+    }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-            const user = await requireUser(ctx, args.token);
-      // 1.0.13: o admin do app concede a permissão em qualquer grupo,
-      // mesmo fantasma — mesmo bypass das demais checagens.
-      const isAppAdminUser = await isAppAdmin(user.id);
-      if (!isAppAdminUser) await requireGroupMember(user.id, args.groupId);
-      if (!(await isGroupAdmin(user.id, args.groupId)) && !isAppAdminUser) {
-        throw new Error("Só o admin do grupo pode conceder a permissão de editar tags.");
-      }
-      const target = (
-        await db
-          .select()
-          .from(schema.members)
-          .where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, args.memberId)))
-      )[0];
-      if (!target) throw new Error("Membro não encontrado neste grupo.");
-      await db
-        .update(schema.members)
-        .set({ canEditTags: args.canEditTags ? 1 : 0 })
-        .where(and(eq(schema.members.groupId, args.groupId), eq(schema.members.id, args.memberId)));
-      // 1.0.16 (P0-2): conceder/revogar "editar tags" vai para o registro.
-      await logAudit(args.groupId, user.id, "member_tag_permission", target.userId ?? null, null, {
-        memberId: args.memberId,
-        canEditTags: args.canEditTags,
-      });
-            return { state: await loadState(ctx, user.id) };
+      const user = await requireUser(ctx, args.token);
+      await requirePermission(user.id, args.groupId, "manageRoles", "gerenciar cargos");
+      const clean = [...new Set(args.permissions)].filter(
+        (k): k is RolePermission => (ROLE_PERMISSIONS as readonly string[]).includes(k) && k !== "administrator",
+      );
+      await db.update(schema.groups).set({ everyonePermissions: JSON.stringify(clean) }).where(eq(schema.groups.id, args.groupId));
+      await logAudit(args.groupId, user.id, "role_permissions", "@everyone", null, { permissions: clean });
+      broadcastToGroup(args.groupId, "GUILD_ROLE_UPDATE", { group_id: args.groupId, role_id: "@everyone" });
+      return { state: await loadState(ctx, user.id) };
     },
   }),
 
@@ -9505,261 +9043,61 @@ export const Actions = {
     },
   }),
 
-  getPowersCatalog: defineAction({
-    description: "Returns the full FinFo powers store catalog (xat powers validated on the official xat wiki, with combination rules and collection requirements) and its sources.",
-    request: z.object({}),
-    response: z.object({
-      powers: z.array(
-        z.object({
-          id: z.string(),
-          name: z.string(),
-          price: z.number(),
-          icon: z.string(),
-          desc: z.string(),
-          previewClass: z.string(),
-          category: z.string(),
-          limited: z.boolean(),
-          requires: z.array(z.string()),
-          combo: z.string(),
-        }),
-      ),
-      sources: z.array(z.object({ label: z.string(), url: z.string() })),
-    }),
-    async handler() {
-      return { powers: POWERS_CATALOG.map((m) => ({ ...m })), sources: POWER_SOURCES.map((x) => ({ ...x })) };
-    },
-  }),
-
-  buyMagic: defineAction({
-    description: "Buys a power from the FinFo store catalog with coins and equips it.",
-    request: z.object({ magicId: z.string().min(1), token: z.string().max(200).optional() }),
+  setCustomStatus: defineAction({
+    description: "Sets or clears my custom status text (shown under my name, Discord-style; free for everyone). Empty clears it.",
+    request: z.object({ statusText: z.string().trim().max(110), token: z.string().min(1).max(200) }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-      assertCoinsAvailable();
-      const magic = MAGICS_CATALOG.find((m) => m.id === args.magicId);
-      if (!magic) throw new Error("Power não encontrado na loja.");
-      const me = args.token ? await userForToken(ctx, args.token) : null;
-      const owned = await effectiveOwnedMagics(me?.id ?? null);
-      if (owned.has(magic.id)) throw new Error("Você já possui este Power.");
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      if (prof.coins < magic.price) throw new Error("Coins insuficientes!");
-      await db.insert(schema.ownedMagics).values({ magicId: magic.id });
-      await db
-        .update(schema.profile)
-        .set({ coins: prof.coins - magic.price, equippedMagic: magic.id })
-        .where(eq(schema.profile.id, 1));
-      return { state: await loadState(ctx, me?.id ?? null) };
-    },
-  }),
-
-  buyBanner: defineAction({
-    description: "Gets an animated banner from the FinFo store catalog for MY account (owned_banners). Since 1.0.14 all 85 banners are free for EVERY user (like the first-100 powers grant) — no Coins are charged and COINS_PAUSED never blocks it. Does not equip it — use setProfileBanner with \"banner:<id>\" to equip. Idempotent: getting a banner twice is not an error.",
-    request: z.object({ bannerId: z.string().min(1).max(80), token: z.string().max(200).optional() }),
-    response: z.object({ state: stateResponse }),
-    async handler(ctx, args) {
-      const fmtErr = validateBannerId(args.bannerId);
-      if (fmtErr) throw new Error(fmtErr);
       const me = await requireUser(ctx, args.token);
-      // 1.0.14: banners grátis para todos — sem bloqueio de
-      // COINS_PAUSED e sem débito de Coins para ninguém (nem admin,
-      // nem usuário comum). A posse é registrada como antes, para
-      // ficar igual para todos os usuários.
-      const already = (
-        await db
-          .select()
-          .from(schema.ownedBanners)
-          .where(
-            and(eq(schema.ownedBanners.userId, me.id), eq(schema.ownedBanners.bannerId, args.bannerId)),
-          )
-      )[0];
-      if (already) {
-        // Pegar de novo o mesmo banner não dá erro (idempotente).
-        return { state: await loadState(ctx, me.id) };
-      }
-      await db
-        .insert(schema.ownedBanners)
-        .values({ userId: me.id, bannerId: args.bannerId, boughtAt: Date.now() });
+      await db.update(schema.users).set({ statusText: args.statusText || null }).where(eq(schema.users.id, me.id));
       return { state: await loadState(ctx, me.id) };
     },
   }),
-
-  buyAllPowers: defineAction({
-    description: "Buys every power in the FinFo store catalog that the user does not own yet, in one purchase, deducting the combined price in coins.",
-    request: z.object({ token: z.string().max(200).optional() }),
-    response: z.object({ state: stateResponse, boughtCount: z.number(), totalSpent: z.number() }),
-    async handler(ctx, args) {
-      assertCoinsAvailable();
-      const meAll = args.token ? await userForToken(ctx, args.token) : null;
-      const ownedSet = await effectiveOwnedMagics(meAll?.id ?? null);
-      const missing = POWERS_CATALOG.filter((p) => !ownedSet.has(p.id));
-      if (missing.length === 0) throw new Error("Você já possui todos os powers da loja.");
-      const total = missing.reduce((sum, p) => sum + p.price, 0);
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      if (prof.coins < total) {
-        throw new Error(
-          `Coins insuficientes para comprar todos os powers: faltam ${missing.length} powers por ${total.toLocaleString("pt-BR")} Coins e seu saldo é ${prof.coins.toLocaleString("pt-BR")} Coins.`,
-        );
-      }
-      // STANDALONE (bun:sqlite): o driver não tem db.batch — insere em
-      // sequência. São poucos powers por compra; se falhar no meio, o
-      // usuário tenta de novo e só faltam os restantes.
-      for (const p of missing) {
-        await db.insert(schema.ownedMagics).values({ magicId: p.id });
-      }
-      await db.update(schema.profile).set({ coins: prof.coins - total }).where(eq(schema.profile.id, 1));
-      return { state: await loadState(ctx, meAll?.id ?? null), boughtCount: missing.length, totalSpent: total };
-    },
-  }),
-
-  equipMagic: defineAction({
-    description: "Equips an owned power so it styles the user's name in chat and member lists.",
-    request: z.object({ magicId: z.string().min(1), token: z.string().max(200).optional() }),
-    response: z.object({ state: stateResponse }),
-    async handler(ctx, args) {
-      const me = args.token ? await userForToken(ctx, args.token) : null;
-      const owned = await effectiveOwnedMagics(me?.id ?? null);
-      if (!owned.has(args.magicId)) throw new Error("Você não possui este Power.");
-      await db.update(schema.profile).set({ equippedMagic: args.magicId }).where(eq(schema.profile.id, 1));
-      return { state: await loadState(ctx, me?.id ?? null) };
-    },
-  }),
-
-  updateNickStyle: defineAction({
-    description: "Saves the user's xat-style nick combination (glow/namecolor/namegrad/namewave + hat codes), status text, pawn effect (Purple/Pink/Blueman/Gold/AllPowers/EveryPower) and avatar photo on the user's OWN account (users.nick_code / users.status_text / users.pawn_fx — per-user since migration 0035, never the global profile row), after validating every effect against the powers the user owns. Nameglow e Namecolor são gratuitos para todos desde a 1.0.19 (como os banners na 1.0.14) — só os demais efeitos do nick exigem o power. Avatar (foto, GIF animado ou avatar padrão) é gratuito para todos.",
+  setMyStatus: defineAction({
+    description: "Sets my presence status: online, idle (ausente), dnd (não perturbe) or invisible (aparece offline para os outros). Broadcasts PRESENCE_UPDATE to my groups.",
     request: z.object({
-      nickCode: z.string().trim().max(240),
-      statusText: z.string().trim().max(110),
-      pawnFx: z.enum(["none", "purple", "pink", "blueman", "gold", "allpowers", "everypower"]),
-      avatarUrl: z.string().trim().max(450000),
+      status: z.enum(["online", "idle", "dnd", "invisible"]),
+      token: z.string().min(1).max(200),
+    }),
+    response: z.object({ status: z.enum(["online", "idle", "dnd", "invisible"]), state: stateResponse }),
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      await db.update(schema.users).set({ status: args.status }).where(eq(schema.users.id, me.id));
+      const memberships = await db
+        .select({ groupId: schema.members.groupId })
+        .from(schema.members)
+        .where(eq(schema.members.userId, me.id));
+      for (const m of memberships) {
+        if (await isInvisibleAdminInGroup(me.id, m.groupId)) continue;
+        broadcastToGroup(m.groupId, "PRESENCE_UPDATE", {
+          user_id: me.id,
+          group_id: m.groupId,
+          status: args.status === "invisible" ? "offline" : args.status,
+        });
+      }
+      return { status: args.status, state: await loadState(ctx, me.id) };
+    },
+  }),
+  setAvatar: defineAction({
+    description: "Troca a foto de avatar do perfil: foto ou GIF animado de até 10 MB, ou avatar padrão (default:<id>), grátis para todos. Valor vazio limpa o avatar.",
+    request: z.object({
+      avatarUrl: z.string().trim().max(MAX_USER_PHOTO_INPUT_CHARS, "Foto muito grande: use uma foto ou GIF de até 10 MB."),
       token: z.string().max(200).optional(),
     }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
-      await seedIfEmpty(ctx);
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      // O nick é POR USUÁRIO (migração 0035): sem conta não há onde
-      // gravar — o caminho antigo sem token escrevia na linha global
-      // profile (quem salvava por último vencia para todo mundo).
       const me = await requireUser(ctx, args.token);
-      const owned = await effectiveOwnedMagics(me.id);
-      // 1.0.19: Nameglow e Namecolor são gratuitos para TODOS (como os
-      // banners na 1.0.14) — qualquer conta pode salvar brilho e cor do
-      // nome no Estúdio de Nick, sem o grant dos 100 primeiros e sem
-      // comprar os powers. Vale só para o nick: os demais efeitos
-      // (Namegrad, Namewave, Nameflag, Ruby, cores de letra, hats,
-      // Status e peões) continuam exigindo o power, e os códigos de
-      // chat continuam valendo só para quem possui o power.
-      const nickOwned = new Set(owned);
-      nickOwned.add("nameglow");
-      nickOwned.add("namecolor");
-      const nameOf = (id: string) => POWERS_CATALOG.find((p) => p.id === id)?.name ?? id;
-      if (args.nickCode) {
-        const reqs = nickRequirements(args.nickCode);
-        const missing = reqs.filter((r) => !requirementMet(r, nickOwned));
-        if (missing.length > 0) {
-          const labels = missing.map((r) =>
-            r === "allpowers" ? "AllPowers (conjunto completo)" : r === "everypower" ? "EveryPower (conjunto completo)" : r === "superfx" ? "Superfx (coleção completa)" : nameOf(r),
-          );
-          throw new Error(`Para usar essa combinação no nick você precisa de: ${labels.join(", ")}. Compre na Loja de Powers.`);
-        }
-      }
-      if (args.statusText && !owned.has("status")) {
-        throw new Error("Para mostrar um status abaixo do seu nome você precisa do power Status. Compre na Loja de Powers.");
-      }
-      // Status com cores, sintaxe do xat: TEXTO#GLOW#COR (e #fx:NOME para o
-      // Statusfx). O brilho exige Statusglow; a cor do texto exige
-      // Statuscolor; um efeito animado exige Statusfx.
-      if (args.statusText) {
-        const statusParts = args.statusText.split("#");
-        const fxMatch = /fx:([a-z-]+)/i.exec(args.statusText);
-        if (fxMatch && !owned.has("statusfx")) {
-          throw new Error("Status animado (efeito fx) precisa do power Statusfx. Compre na Loja de Powers ou remova o efeito.");
-        }
-        if (statusParts.length >= 2 && !owned.has("statusglow")) {
-          throw new Error("Status com brilho precisa do power Statusglow. Compre na Loja de Powers ou remova a cor do brilho.");
-        }
-        if (statusParts.length >= 3 && !owned.has("statuscolor")) {
-          throw new Error("Status com cor no texto precisa do power Statuscolor (que exige Status + Statusglow). Compre na Loja de Powers.");
-        }
-      }
-      // Pawn effects (the "bonequinho"): each one is gated by its power or set.
-      const PAWN_FX_REQS: Record<string, string> = {
-        purple: "purple",
-        pink: "pink",
-        blueman: "blueman",
-        gold: "goldpawn",
-        allpowers: "allpowers",
-        everypower: "everypower",
-      };
-      const pawnReq = PAWN_FX_REQS[args.pawnFx];
-      if (pawnReq && !requirementMet(pawnReq, owned)) {
-        const label =
-          pawnReq === "allpowers"
-            ? "o conjunto AllPowers completo"
-            : pawnReq === "everypower"
-              ? "o conjunto EveryPower completo"
-              : `o power ${nameOf(pawnReq)}`;
-        throw new Error(`Para usar esse efeito no seu peão você precisa de ${label}.`);
-      }
-      // Avatar: foto, GIF animado ou avatar padrão — tudo gratuito para
-      // todos desde a 1.0.2 (a exigência do power Animate para GIF caiu).
-      if (args.avatarUrl) {
-        const err = validateAvatarUrl(args.avatarUrl);
-        if (err) throw new Error(err);
-      }
-      // Cor/glow do nome, peão e status POR USUÁRIO (migração 0035):
-      // gravam na linha users da conta — nunca mais na linha global
-      // profile (quem salvava por último vencia para todo mundo). O
-      // avatar mantém o dual-write (global + users), como setAvatar.
-      await db
-        .update(schema.users)
-        .set({
-          nickCode: args.nickCode || null,
-          statusText: args.statusText || null,
-          pawnFx: args.pawnFx === "none" ? null : args.pawnFx,
-          avatarUrl: args.avatarUrl || null,
-        })
-        .where(eq(schema.users.id, me.id));
-      await db
-        .update(schema.profile)
-        .set({ avatarUrl: args.avatarUrl || null })
-        .where(eq(schema.profile.id, 1));
+      const err = validateAvatarUrl(args.avatarUrl);
+      if (err) throw new Error(err);
+      await db.update(schema.users).set({ avatarUrl: args.avatarUrl || null }).where(eq(schema.users.id, me.id));
             return { state: await loadState(ctx, me.id) };
     },
   }),
 
-  setAvatar: defineAction({
-    description: "Troca só a foto de avatar do perfil, sem mexer no nick: foto, GIF animado ou um avatar padrão (\"default:<id>\"). GIF animado é gratuito para todos — não precisa do power Animate. Valor vazio limpa o avatar.",
-    request: z.object({
-      avatarUrl: z.string().trim().max(450000),
-      token: z.string().max(200).optional(),
-    }),
-    response: z.object({ state: stateResponse }),
-    async handler(ctx, args) {
-            await seedIfEmpty(ctx);
-      const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      const err = validateAvatarUrl(args.avatarUrl);
-      if (err) throw new Error(err);
-      await db
-        .update(schema.profile)
-        .set({ avatarUrl: args.avatarUrl || null })
-        .where(eq(schema.profile.id, 1));
-      const me = args.token ? await userForToken(ctx, args.token) : null;
-      // Avatar por conta (1.0.15, migração 0025): grava também em
-      // users.avatar_url, para os outros usuários verem a foto.
-      if (me) await db.update(schema.users).set({ avatarUrl: args.avatarUrl || null }).where(eq(schema.users.id, me.id));
-            return { state: await loadState(ctx, me?.id ?? null) };
-    },
-  }),
-
   setProfileBanner: defineAction({
-    description: "Sets MY profile banner (card background): an image (GIF included, data URL or http(s) link) or a store banner id (\"banner:<id>\"). A store banner can only be equipped if I own it (owned_banners). Empty clears it. Per-user since migration 0022 — the global profile row is no longer written.",
+    description: "Sets MY profile banner (free): an image up to 10 MB (GIF included, data URL or http(s) link). Empty clears it.",
     request: z.object({
-      bannerUrl: z.string().trim().max(450000),
+      bannerUrl: z.string().trim().max(MAX_USER_PHOTO_INPUT_CHARS, "Banner muito grande: use uma imagem ou GIF de até 10 MB."),
       token: z.string().max(200).optional(),
     }),
     response: z.object({ state: stateResponse }),
@@ -9768,18 +9106,37 @@ export const Actions = {
       const me = await requireUser(ctx, args.token);
       const err = validateBannerUrl(args.bannerUrl);
       if (err) throw new Error(err);
-      // Banner do catálogo só equipa com posse (owned_banners) — desde
-      // a 1.0.14 TODOS os banners do catálogo são de todos (posse
-      // virtual, ver userOwnsBanner); URL direta / data URL continua
-      // livre (é imagem do próprio usuário).
-      if (args.bannerUrl.startsWith("banner:")) {
-        const bannerId = args.bannerUrl.slice("banner:".length);
-        if (!(await userOwnsBanner(me.id, bannerId))) throw new Error("Você ainda não possui este banner.");
-      }
       await db
         .update(schema.users)
         .set({ bannerUrl: args.bannerUrl || null })
         .where(eq(schema.users.id, me.id));
+      return { state: await loadState(ctx, me.id) };
+    },
+  }),
+
+  setNameStyle: defineAction({
+    description: "Sets MY nameglow (free for everyone): JSON {glow,color,grad,wave} with hex colors, or empty to clear and fall back to the role color.",
+    request: z.object({
+      nameStyle: z.string().trim().max(400),
+      token: z.string().optional(),
+    }),
+    response: z.object({ state: stateResponse }),
+    async handler(ctx, args) {
+      await seedIfEmpty(ctx);
+      const me = await requireUser(ctx, args.token);
+      let value: string | null = null;
+      if (args.nameStyle) {
+        let parsed: { glow?: unknown; color?: unknown; grad?: unknown; wave?: unknown };
+        try { parsed = JSON.parse(args.nameStyle); } catch { throw new Error("Nameglow inválido."); }
+        const hex = /^#[0-9a-f]{6}$/i;
+        const glow = typeof parsed.glow === "string" && hex.test(parsed.glow) ? parsed.glow : null;
+        const color = typeof parsed.color === "string" && hex.test(parsed.color) ? parsed.color : null;
+        const grad = Array.isArray(parsed.grad) && parsed.grad.length >= 2 && parsed.grad.length <= 6 &&
+          parsed.grad.every((c) => typeof c === "string" && hex.test(c)) ? parsed.grad : null;
+        if (!glow && !color && !grad) throw new Error("Nameglow inválido: escolha uma cor de brilho, cor do nome ou gradiente.");
+        value = JSON.stringify({ glow, color, grad, wave: !!parsed.wave });
+      }
+      await db.update(schema.users).set({ nameStyle: value }).where(eq(schema.users.id, me.id));
       return { state: await loadState(ctx, me.id) };
     },
   }),
@@ -9802,32 +9159,6 @@ export const Actions = {
     },
   }),
 
-  addCoins: defineAction({
-    description: "Adds coins to the user's balance (the prototype's +1000 test top-up).",
-    request: z.object({ amount: z.number().int().positive().max(100000) }),
-    response: z.object({ coins: z.number() }),
-    async handler(ctx, args) {
-            const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      const coins = prof.coins + args.amount;
-      await db.update(schema.profile).set({ coins }).where(eq(schema.profile.id, 1));
-            return { coins };
-    },
-  }),
-
-  toggleLifetime: defineAction({
-    description: "Toggles the lifetime pass status; while off, owned magics stop styling the user's name outside supreme groups.",
-    request: z.object({}),
-    response: z.object({ lifetimeActive: z.boolean() }),
-    async handler(ctx) {
-            const prof = await getProfileRow(ctx);
-      if (!prof) throw new Error("Perfil não encontrado.");
-      const next = prof.lifetimeActive === 1 ? 0 : 1;
-      await db.update(schema.profile).set({ lifetimeActive: next }).where(eq(schema.profile.id, 1));
-            return { lifetimeActive: next === 1 };
-    },
-  }),
-
   setTheme: defineAction({
     description: "Sets the app visual theme (dark, graphite or nebula).",
     request: z.object({ theme: z.enum(["dark", "graphite", "nebula"]) }),
@@ -9839,24 +9170,33 @@ export const Actions = {
   }),
 
   listPv: defineAction({
-    description: "Lists the private chat history with one member (prints, edits, replies and reactions included). With a session token, fromSelf is computed from the message author, so two accounts on the same server see the thread correctly.",
-    request: z.object({ peerId: z.string().min(1), token: z.string().max(200).optional() }),
+    description: "Lists MY private chat history with one user. Session required; only the two participants of the conversation can read it.",
+    request: z.object({ peerId: z.string().min(1), token: z.string().min(1).max(200) }),
     response: z.object({ messages: z.array(pvMessageShape) }),
     async handler(ctx, args) {
-      const me = args.token ? await userForToken(ctx, args.token) : null;
+      const me = await requireUser(ctx, args.token);
+      const otherId = await userIdForPvPeer(args.peerId);
+      if (!otherId) throw new Error("Conversa não encontrada.");
+      // A conversa é o PAR (autor, destinatário) — nunca só o peerId,
+      // senão mensagens de terceiros para o mesmo destinatário vazam.
       const rows = await db
         .select()
         .from(schema.pvMessages)
-        .where(eq(schema.pvMessages.peerId, args.peerId))
+        .where(
+          or(
+            and(eq(schema.pvMessages.authorId, me.id), eq(schema.pvMessages.recipientId, otherId)),
+            and(eq(schema.pvMessages.authorId, otherId), eq(schema.pvMessages.recipientId, me.id)),
+          ),
+        )
         .orderBy(asc(schema.pvMessages.id));
       const ids = rows.map((r) => r.id);
-      const reactions = await reactionsFor("pv", ids, me?.id ?? null);
+      const reactions = await reactionsFor("pv", ids, me.id);
       const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
-      const replies = await pvReplyPreviews(args.peerId, replyIds, me?.id ?? null);
+      const replies = await pvReplyPreviews(args.peerId, replyIds, me.id);
       return {
         messages: rows.map((r) => ({
           id: r.id,
-          fromSelf: r.authorId ? r.authorId === me?.id : r.fromSelf === 1,
+          fromSelf: r.authorId === me.id,
           text: r.text,
           image: r.image ?? null,
           authorId: r.authorId ?? null,
@@ -9864,7 +9204,6 @@ export const Actions = {
           replyTo: r.replyTo ?? null,
           reply: r.replyTo ? (replies.get(r.replyTo) ?? null) : null,
           reactions: reactions.get(r.id) ?? [],
-          usedPowers: parseUsedPowers(r.usedPowers),
           time: timeLabel(r.createdAt),
           createdAt: new Date(r.createdAt).toISOString(),
         })),
@@ -9873,13 +9212,13 @@ export const Actions = {
   }),
 
   sendPv: defineAction({
-    description: "Sends a private message to a member and persists the thread; power codes in the text take effect only for powers the sender owns. Accepts text, a print, or both, plus an optional reply.",
+    description: "Sends a private message (DM) and persists the thread. Accepts text, a print, or both, plus an optional reply. Broadcasts DM_CREATE on the gateway to the recipient.",
     request: z.object({
       peerId: z.string().min(1),
       text: z.string().trim().max(2000).default(""),
       image: z.string().max(MAX_IMAGE_DATA_URL).nullable().optional(),
       replyTo: z.number().int().positive().optional(),
-      token: z.string().max(200).optional(),
+      token: z.string().min(1).max(200),
     }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -9892,14 +9231,15 @@ export const Actions = {
       if (args.replyTo !== undefined) {
         const target = await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, args.replyTo));
         const t = target[0];
-        if (!t || t.peerId !== args.peerId) throw new Error("Mensagem respondida não encontrada nesta conversa.");
+        if (!t) throw new Error("Mensagem respondida não encontrada nesta conversa.");
         replyTo = t.id;
       }
-      const author = args.token ? await userForToken(ctx, args.token) : null;
+      const author = await requireUser(ctx, args.token);
+      const recipientUserId = await userIdForPvPeer(args.peerId);
+      if (!recipientUserId) throw new Error("Destinatário não encontrado.");
       // Bloqueio: quem foi bloqueado não consegue mandar PV.
       if (author) {
-        const recipientUserId = await userIdForPvPeer(args.peerId);
-        if (recipientUserId) await requireNotBlockedBy(recipientUserId, author.id);
+        await requireNotBlockedBy(recipientUserId, author.id);
         // 1.0.16 (Pacote 3 — art. 30): DMs pausadas entre membros de um
         // grupo que não são amigos barram a criação do PV.
         if (recipientUserId && recipientUserId !== author.id && !(await areFriends(author.id, recipientUserId))) {
@@ -9918,25 +9258,45 @@ export const Actions = {
           await requireRulesAcceptedForDm(author.id, recipientUserId);
         }
       }
-      const ownedRows = await db.select().from(schema.ownedMagics);
-      const usedPowers = resolveUsedPowers(args.text, new Set(ownedRows.map((o) => o.magicId)));
-      await db.insert(schema.pvMessages).values({
-        peerId: args.peerId,
-        fromSelf: 1,
-        text: args.text,
-        image,
-        authorId: author?.id ?? null,
-        edited: 0,
-        replyTo,
-        usedPowers: JSON.stringify(usedPowers),
-        createdAt: Date.now(),
-      });
+      if (replyTo !== null) {
+        const t = (await db.select().from(schema.pvMessages).where(eq(schema.pvMessages.id, replyTo)))[0];
+        const pairOk = t && ((t.authorId === author.id && t.recipientId === recipientUserId) || (t.authorId === recipientUserId && t.recipientId === author.id));
+        if (!pairOk) throw new Error("Mensagem respondida não encontrada nesta conversa.");
+      }
+      const dmNow = Date.now();
+      const dmInserted = await db
+        .insert(schema.pvMessages)
+        .values({
+          peerId: args.peerId,
+          fromSelf: 1,
+          text: args.text,
+          image,
+          authorId: author.id,
+          recipientId: recipientUserId,
+          edited: 0,
+          replyTo,
+          createdAt: dmNow,
+        })
+        .returning({ id: schema.pvMessages.id });
+      // Tempo real (gateway): DM_CREATE só para o destinatário.
+      if (author) {
+        if (recipientUserId !== author.id) {
+          broadcastToUser(recipientUserId, "DM_CREATE", {
+            id: dmInserted[0]?.id ?? null,
+            peer_id: await invitePvPeerId(author.id, recipientUserId),
+            author_id: author.id,
+            author_name: author.displayName,
+            text: args.text,
+            image,
+            created_at: new Date(dmNow).toISOString(),
+          });
+        }
+      }
       // 1.0.16 (Pacote 3 — art. 30): rajada de DMs entre não-amigos —
       // o alerta vai para o canal de alerta dos grupos compartilhados
       // (com dedup pela janela) quando dispara.
       if (author) {
-        const recipientUserId = await userIdForPvPeer(args.peerId);
-        if (recipientUserId && recipientUserId !== author.id && !(await areFriends(author.id, recipientUserId))) {
+        if (recipientUserId !== author.id && !(await areFriends(author.id, recipientUserId))) {
           for (const gid of await sharedGroupIds(author.id, recipientUserId)) {
             await maybePostDmBurstAlert(gid);
           }
@@ -10002,7 +9362,6 @@ export const Actions = {
           replyTo: row.replyTo ?? null,
           reply: row.replyTo ? (replies.get(row.replyTo) ?? null) : null,
           reactions: reactions.get(row.id) ?? [],
-          usedPowers: parseUsedPowers(row.usedPowers),
           time: timeLabel(now),
           createdAt: new Date(now).toISOString(),
         },
@@ -10011,35 +9370,33 @@ export const Actions = {
   }),
 
   listPvThreads: defineAction({
-    description: "Lists recent private conversations (one per peer): peer name, last message, last message id and time, newest first.",
-    request: z.object({}),
+    description: "Lists MY recent private conversations (one per other user). Session required; nobody sees other people's conversations.",
+    request: z.object({ token: z.string().min(1).max(200) }),
     response: z.object({
       threads: z.array(
         z.object({ peerId: z.string(), peerName: z.string(), lastText: z.string(), lastId: z.number(), lastAt: z.string(), count: z.number() }),
       ),
     }),
-    async handler(ctx) {
-      void ctx;
-      const [rows, memberRows, userRows] = await Promise.all([
-        db.select().from(schema.pvMessages).orderBy(asc(schema.pvMessages.id)),
-        db.select().from(schema.members),
-        db.select().from(schema.users),
-      ]);
-      const nameById = new Map<string, string>();
-      for (const m of memberRows) if (!nameById.has(m.id)) nameById.set(m.id, m.name);
-      // Conversas com amigos usam o id da conta como peerId.
-      for (const u of userRows) if (!nameById.has(u.id)) nameById.set(u.id, u.displayName);
-      const byPeer = new Map<string, typeof rows>();
+    async handler(ctx, args) {
+      const me = await requireUser(ctx, args.token);
+      const rows = await db
+        .select()
+        .from(schema.pvMessages)
+        .where(or(eq(schema.pvMessages.authorId, me.id), eq(schema.pvMessages.recipientId, me.id)))
+        .orderBy(asc(schema.pvMessages.id));
+      const otherIds = [...new Set(rows.map((r) => (r.authorId === me.id ? r.recipientId : r.authorId)).filter((x): x is string => Boolean(x)))];
+      const userRows = otherIds.length > 0 ? await db.select().from(schema.users).where(inArray(schema.users.id, otherIds)) : [];
+      const nameById = new Map(userRows.map((u) => [u.id, u.displayName]));
+      const byOther = new Map<string, typeof rows>();
       for (const r of rows) {
-        const list = byPeer.get(r.peerId) ?? [];
+        const other = r.authorId === me.id ? r.recipientId : r.authorId;
+        if (!other) continue;
+        const list = byOther.get(other) ?? [];
         list.push(r);
-        byPeer.set(r.peerId, list);
+        byOther.set(other, list);
       }
-      const threads = [...byPeer.entries()].map(([peerId, list]) => {
-        const last = list[list.length - 1];
-        if (!last) {
-          return { peerId, peerName: nameById.get(peerId) ?? peerId, lastText: "", lastId: 0, lastAt: new Date(0).toISOString(), count: 0 };
-        }
+      const threads = [...byOther.entries()].map(([peerId, list]) => {
+        const last = list[list.length - 1]!;
         return {
           peerId,
           peerName: nameById.get(peerId) ?? peerId,
@@ -10089,7 +9446,7 @@ export const Actions = {
     request: z.object({ token: z.string().min(1).max(200) }),
     response: z.object({
       friends: z.array(
-        z.object({ userId: z.string(), displayName: z.string(), username: z.string(), online: z.boolean(), inVoice: z.boolean(), avatarUrl: z.string().nullable() }),
+        z.object({ userId: z.string(), displayName: z.string(), username: z.string(), online: z.boolean(), status: z.enum(["online", "idle", "dnd", "offline"]), statusText: z.string().nullable(), inVoice: z.boolean(), avatarUrl: z.string().nullable(), bannerUrl: z.string().nullable(), nameStyle: z.string().nullable() }),
       ),
     }),
     async handler(ctx, args) {
@@ -10118,9 +9475,17 @@ export const Actions = {
           userId: u.id,
           displayName: u.displayName,
           username: u.username,
-          online: onlineIds.has(u.id),
+          online: onlineIds.has(u.id) && u.status !== "invisible",
+          status: (u.status === "invisible" || !onlineIds.has(u.id)
+            ? "offline"
+            : ["online", "idle", "dnd"].includes(u.status)
+              ? u.status
+              : "online") as "online" | "idle" | "dnd" | "offline",
+          statusText: u.statusText ?? null,
           inVoice: inVoiceNames.has(u.displayName),
           avatarUrl: u.avatarUrl ?? null,
+          bannerUrl: u.bannerUrl ?? null,
+          nameStyle: u.nameStyle ?? null,
         }));
       friends.sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName, "pt-BR"));
       return { friends };
@@ -10234,7 +9599,6 @@ export const Actions = {
       roomId: z.string().min(1),
       peerId: z.string().min(1).max(80),
       displayName: z.string().min(1).max(80),
-      pawn: z.string().min(1).max(8),
       token: z.string().min(1).max(200),
     }),
     // signalCursor: maior sinal que já existia para este peer antes de ele
@@ -10305,13 +9669,13 @@ export const Actions = {
         .where(and(eq(schema.voiceSignals.roomId, args.roomId), eq(schema.voiceSignals.toPeer, args.peerId)));
       await db
         .insert(schema.voiceParticipants)
-        .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, pawn: args.pawn, muted: 0, sharing: 0, video: 0, lastSeen: now, userId: user.id })
+        .values({ roomId: args.roomId, peerId: args.peerId, displayName: args.displayName, muted: 0, sharing: 0, video: 0, lastSeen: now, userId: user.id })
         .onConflictDoUpdate({
           target: [schema.voiceParticipants.roomId, schema.voiceParticipants.peerId],
           // Rejoin zera mudo/transmissão: a sessão anterior pode ter
           // crashado transmitindo e a flag fantasma ficava até o
           // primeiro heartbeat corrigir (até 4 s de selo errado).
-          set: { displayName: args.displayName, pawn: args.pawn, lastSeen: now, userId: user.id, muted: 0, sharing: 0, video: 0 },
+          set: { displayName: args.displayName, lastSeen: now, userId: user.id, muted: 0, sharing: 0, video: 0 },
         });
       // Início da sessão de voz (1.0.16 — Pacote 5): se a sala não
       // tinha participante fresco antes deste join, ESTE join abre a
@@ -11647,13 +11011,12 @@ export const Actions = {
         icon: "🛡️",
         unlocked: 1,
         inviteCode: code,
-        isSupreme: 0,
         sort: sortRows.length,
         createdAt: stamp,
         createdBy: me.id,
       });
       // Cargos do modelo (posições preservadas), com ids novos. Sem
-      // Admin/VIP no modelo, os padrões são criados como no createGroup.
+      // Sem Admin no modelo, o padrão é criado como no createGroup.
       const roleIdMap = new Map<string, string>();
       for (const r of snap.roles) {
         const newId = `role-${stamp}-${randomHex(3)}`;
@@ -11670,24 +11033,18 @@ export const Actions = {
         });
       }
       let adminRoleId = snap.roles.find((r) => r.name === "Admin") ? roleIdMap.get(snap.roles.find((r) => r.name === "Admin")!.id)! : null;
-      let vipRoleId = snap.roles.find((r) => r.name === "VIP") ? roleIdMap.get(snap.roles.find((r) => r.name === "VIP")!.id)! : null;
       if (!adminRoleId) {
-        adminRoleId = await insertRoleRow(groupId, "Admin", TAG_COLOR_TO_HEX.rose!, {
+        adminRoleId = await insertRoleRow(groupId, "Admin", "#f43f5e", {
           id: `tag-admin-${stamp}`,
           hoist: true,
-          permissions: Object.fromEntries(ROLE_PERMISSIONS.map((p) => [p, true])),
+          permissions: Object.fromEntries(ROLE_PERMISSIONS.map((perm) => [perm, true])),
         });
-      }
-      if (!vipRoleId) {
-        vipRoleId = await insertRoleRow(groupId, "VIP", TAG_COLOR_TO_HEX.amber!, { id: `tag-vip-${stamp}` });
       }
       const founderId = memberIdForUser(me.id);
       await db.insert(schema.members).values({
         groupId,
         id: founderId,
         name: me.displayName,
-        pawn: "👑",
-        magic: prof.equippedMagic,
         isSelf: 1,
         sort: 0,
         userId: me.id,
@@ -11695,10 +11052,7 @@ export const Actions = {
         lastSeenAt: stamp,
         inviteCode: code,
       });
-      await db.insert(schema.memberRoles).values([
-        { groupId, memberId: founderId, roleId: adminRoleId },
-        { groupId, memberId: founderId, roleId: vipRoleId },
-      ]);
+      await db.insert(schema.memberRoles).values({ groupId, memberId: founderId, roleId: adminRoleId });
       await db.insert(schema.groupInvites).values({
         id: `inv-${groupId}`,
         groupId,
@@ -11721,7 +11075,7 @@ export const Actions = {
       // Salas do modelo (categoria remapeada; sem sala, nasce a Sala
       // Principal para o grupo não ficar sem canal).
       const roomIdMap = new Map<string, string>();
-      const roomsToCreate = snap.rooms.length > 0 ? snap.rooms : [{ id: "none", name: "Sala Principal", type: "text", sort: 0, categoryId: null, restricted: 0, slowmodeSeconds: 0, isSpoiler: 0, topic: null, permissionsSynced: 1 }];
+      const roomsToCreate = snap.rooms.length > 0 ? snap.rooms : [{ id: "none", name: "Sala Principal", type: "text", sort: 0, categoryId: null, slowmodeSeconds: 0, isSpoiler: 0, topic: null, permissionsSynced: 1 }];
       let firstRoomId = "";
       for (const r of roomsToCreate) {
         const newId = `room-${stamp}-${randomHex(3)}`;
@@ -11731,8 +11085,7 @@ export const Actions = {
           id: newId,
           groupId,
           name: r.name,
-          restricted: r.restricted,
-          sort: r.sort,
+              sort: r.sort,
           categoryId: r.categoryId ? (catIdMap.get(r.categoryId) ?? null) : null,
           type: r.type,
           slowmodeSeconds: r.slowmodeSeconds,
@@ -11777,8 +11130,6 @@ export const Actions = {
         roomId: firstRoomId,
         senderId: "me",
         senderName: "Sistema FinFo",
-        pawn: "✨",
-        magic: "neon",
         text: `Grupo privado "${args.name}" criado a partir do modelo "${row.name}"! Chame seus amigos com o convite do grupo (veja o código atual no diálogo de convite).`,
         createdAt: stamp,
       });
@@ -12179,7 +11530,7 @@ export const Actions = {
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
       nickname: z.string().trim().max(32).nullable(),
-      avatarUrl: z.string().trim().max(450000).nullable(),
+      avatarUrl: z.string().trim().max(MAX_USER_PHOTO_INPUT_CHARS, "Foto muito grande: use uma foto ou GIF de até 10 MB.").nullable(),
     }),
     response: z.object({ state: stateResponse }),
     async handler(ctx, args) {
@@ -12202,7 +11553,7 @@ export const Actions = {
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
       name: z.string().trim().min(2).max(60).optional(),
-      icon: z.string().min(1).max(10000000).optional(),
+      icon: z.string().min(1).max(MAX_USER_PHOTO_INPUT_CHARS, "Ícone muito grande: use uma foto ou GIF de até 10 MB.").optional(),
       // 1.0.16 (P0-13): perfil do servidor — descrição (máx. 1024),
       // cor da faixa (hex #rrggbb ou null para limpar) e
       // características/tags (máx. 20, 30 chars cada). A UI vem em
@@ -12505,12 +11856,12 @@ export const Actions = {
           .where(and(eq(schema.roles.groupId, args.groupId), eq(schema.roles.name, "Admin")))
       )[0];
       if (!adminRole) {
-        const roleId = await insertRoleRow(args.groupId, "Admin", TAG_COLOR_TO_HEX.rose!, {
+        const roleId = await insertRoleRow(args.groupId, "Admin", "#f43f5e", {
           id: `tag-admin-${Date.now()}`,
           hoist: true,
           permissions: Object.fromEntries(ROLE_PERMISSIONS.map((p) => [p, true])),
         });
-        adminRole = { id: roleId, groupId: args.groupId, name: "Admin", color: TAG_COLOR_TO_HEX.rose!, position: 0, hoist: 1, mentionable: 0, permissions: ALL_PERMISSIONS_JSON };
+        adminRole = { id: roleId, groupId: args.groupId, name: "Admin", color: "#f43f5e", position: 0, hoist: 1, mentionable: 0, permissions: ALL_PERMISSIONS_JSON };
       }
       await db
         .delete(schema.memberRoles)
@@ -12525,6 +11876,10 @@ export const Actions = {
         .insert(schema.memberRoles)
         .values({ groupId: args.groupId, memberId: targetMember.id, roleId: adminRole.id })
         .onConflictDoNothing();
+      // A propriedade acompanha a transferência (proteções de dono
+      // passam a valer para o novo dono).
+      await db.update(schema.groups).set({ createdBy: args.targetUserId }).where(eq(schema.groups.id, args.groupId));
+      broadcastToGroup(args.groupId, "GUILD_MEMBER_UPDATE", { group_id: args.groupId });
       // 1.0.16 (P0-2): transferir o admin vai para o registro.
       await logAudit(args.groupId, me.id, "admin_transfer", args.targetUserId, null, { memberId: targetMember.id });
       return { state: await loadState(ctx, me.id) };
@@ -12553,6 +11908,9 @@ export const Actions = {
       });
       // 1.0.16 (P0-2): criar categoria vai para o registro.
       await logAudit(args.groupId, me.id, "category_create", categoryId, null, { name: args.name });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId });
       return { categoryId, state: await loadState(ctx, me.id) };
     },
   }),
@@ -12579,6 +11937,9 @@ export const Actions = {
       await db.update(schema.roomCategories).set({ name: args.name }).where(eq(schema.roomCategories.id, args.categoryId));
       // 1.0.16 (P0-2): renomear categoria vai para o registro.
       await logAudit(args.groupId, me.id, "category_rename", args.categoryId, null, { name: args.name });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId });
       return { state: await loadState(ctx, me.id) };
     },
   }),
@@ -12608,6 +11969,9 @@ export const Actions = {
       await db.delete(schema.roomCategories).where(eq(schema.roomCategories.id, args.categoryId));
       // 1.0.16 (P0-2): apagar categoria vai para o registro.
       await logAudit(args.groupId, me.id, "category_delete", args.categoryId, null, { name: category.name });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId });
       return { state: await loadState(ctx, me.id) };
     },
   }),
@@ -12644,13 +12008,28 @@ export const Actions = {
       // as permissões da categoria); sair dela desmarca a sincronização
       // e mantém as permissões que a sala tinha.
       if (args.categoryId !== null) {
-        await copyCategoryOverridesToRoom(args.categoryId, args.roomId);
+        // Só sincroniza (copia) se a categoria TEM permissões próprias.
+        // Categoria sem overrides não apaga as do canal — mover um
+        // canal privado para uma categoria comum não o torna público.
+        const catOverrides = await db
+          .select()
+          .from(schema.categoryOverrides)
+          .where(eq(schema.categoryOverrides.categoryId, args.categoryId));
+        if (catOverrides.length > 0) {
+          await copyCategoryOverridesToRoom(args.categoryId, args.roomId);
+        }
+        // Sincronizado sempre (mudanças futuras da categoria propagam,
+        // igual ao Discord), mas categoria vazia não apaga as
+        // permissões atuais do canal ao mover.
         await db.update(schema.rooms).set({ categoryId: args.categoryId, permissionsSynced: 1 }).where(eq(schema.rooms.id, args.roomId));
       } else {
         await db.update(schema.rooms).set({ categoryId: null, permissionsSynced: 0 }).where(eq(schema.rooms.id, args.roomId));
       }
       // 1.0.16 (P0-2): mover sala de categoria vai para o registro.
       await logAudit(args.groupId, me.id, "channel_category", args.roomId, null, { categoryId: args.categoryId });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId, room_id: args.roomId });
       return { state: await loadState(ctx, me.id) };
     },
   }),
@@ -12705,6 +12084,9 @@ export const Actions = {
       const rows = await db.select().from(schema.roomOverrides).where(eq(schema.roomOverrides.roomId, args.roomId));
       // 1.0.16 (P0-2): mudar as permissões do canal vai para o registro.
       await logAudit(args.groupId, me.id, "channel_permissions", args.roomId, null, { overrides: args.overrides.length });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId, room_id: args.roomId });
       return { overrides: overrideRowsToJson(rows), state: await loadState(ctx, me.id) };
     },
   }),
@@ -12789,6 +12171,9 @@ export const Actions = {
       const rows = await db.select().from(schema.categoryOverrides).where(eq(schema.categoryOverrides.categoryId, args.categoryId));
       // 1.0.16 (P0-2): mudar as permissões da categoria vai para o registro.
       await logAudit(args.groupId, me.id, "category_permissions", args.categoryId, null, { overrides: args.overrides.length });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId });
       return { overrides: overrideRowsToJson(rows), state: await loadState(ctx, me.id) };
     },
   }),
@@ -12839,6 +12224,9 @@ export const Actions = {
       await db.update(schema.rooms).set({ permissionsSynced: 1 }).where(eq(schema.rooms.id, args.roomId));
       // 1.0.16 (P0-2): sincronizar o canal com a categoria vai para o registro.
       await logAudit(args.groupId, me.id, "channel_permissions_sync", args.roomId, null, { categoryId: room.categoryId });
+      // Tempo real: os outros clientes recarregam o estado na hora
+      // (sem isto, cargo/canal novo só aparecia no polling de 30s).
+      broadcastToGroup(args.groupId, "CHANNEL_UPDATE", { group_id: args.groupId, room_id: args.roomId });
       return { state: await loadState(ctx, me.id) };
     },
   }),
@@ -13641,7 +13029,6 @@ export const Actions = {
           roomId: args.toRoomId,
           peerId: current.peerId,
           displayName: current.displayName,
-          pawn: current.pawn,
           muted: current.muted,
           sharing: 0,
           lastSeen: Date.now(),
@@ -13678,7 +13065,7 @@ export const Actions = {
       if (!group) throw new Error("Grupo não encontrado.");
       const link = `${publicOrigin()}/invite/${group.inviteCode}`;
       const peerId = await invitePvPeerId(me.id, target.id);
-      await sendServerPv(me.id, peerId, `Entra no meu grupo "${group.name}": ${link}`);
+      await sendServerPv(me.id, peerId, target.id, `Entra no meu grupo "${group.name}": ${link}`);
       return { ok: true as const };
     },
   }),
@@ -13750,9 +13137,9 @@ export const Actions = {
       for (const c of args.defaultChannels) {
         if (!textRoomIds.has(c)) throw new Error("Canal padrão inválido: precisa ser uma sala de texto deste grupo.");
       }
-      const roleIds = new Set(
-        (await db.select({ id: schema.roles.id }).from(schema.roles).where(eq(schema.roles.groupId, args.groupId))).map((r) => r.id),
-      );
+      const groupRoles = await db.select().from(schema.roles).where(eq(schema.roles.groupId, args.groupId));
+      const roleIds = new Set(groupRoles.map((r) => r.id));
+      const roleByIdOnb = new Map(groupRoles.map((r) => [r.id, r]));
       for (const q of args.questions) {
         for (const a of q.answers) {
           for (const c of a.channelIds) {
@@ -13760,6 +13147,11 @@ export const Actions = {
           }
           for (const r of a.roleIds) {
             if (!roleIds.has(r)) throw new Error(`Resposta "${a.label}": cargo inválido neste grupo.`);
+            const role = roleByIdOnb.get(r)!;
+            if (role.name === "Admin") {
+              throw new Error(`Resposta "${a.label}": o cargo Admin não pode ser concedido pelo onboarding.`);
+            }
+            await requireRoleBelow(me.id, args.groupId, role);
           }
           if (a.channelIds.length === 0 && a.roleIds.length === 0) {
             throw new Error(`Resposta "${a.label}": precisa atribuir ao menos um canal ou um cargo.`);
@@ -14619,7 +14011,7 @@ export const Actions = {
   }),
 
   reviewJoinRequest: defineAction({
-    description: "Approves or rejects a pending join request. Approving adds the user as a member (with VIP, system + welcome messages) and notifies them; rejecting notifies them too. Admin or Kick permission only.",
+    description: "Approves or rejects a pending join request. Approving adds the user as a member (with system + welcome messages) and notifies them; rejecting notifies them too. Admin or Kick permission only.",
     request: z.object({
       token: z.string().min(1).max(200),
       groupId: z.string().min(1),
@@ -14654,7 +14046,6 @@ export const Actions = {
       const target = (await db.select().from(schema.users).where(eq(schema.users.id, row.userId)))[0];
       if (args.approve && target && group) {
         const member = await ensureMemberRowForUserInGroup(target, args.groupId, false);
-        await grantVipRole(args.groupId, member.id);
         await syncIdentityGroups({ kind: "user", userId: target.id, username: target.username, displayName: target.displayName, bot: false });
         broadcastToGroup(args.groupId, "GROUP_MEMBER_ADD", { group_id: args.groupId, user_id: target.id, member_id: member.id, name: member.name });
         await postSystemMessage(args.groupId, group.systemChannelId ?? null, `${target.displayName} entrou no grupo.`);
