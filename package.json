@@ -37,5 +37,5 @@
     "typecheck": "bun x tsc --noEmit -p server/tsconfig.json && bun x tsc --noEmit -p client/tsconfig.json"
   },
   "type": "module",
-  "version": "1.1.6"
+  "version": "1.1.7"
 }
