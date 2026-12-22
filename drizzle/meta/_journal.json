@@ -246,6 +246,41 @@
       "when": 1796745600020,
       "tag": "0035_users_nick_code_pawn_fx_status_text",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1796745600021,
+      "tag": "0036_discord_cleanup_remove_powers_coins",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1796745600022,
+      "tag": "0037_dm_recipient_privacy",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1796745600023,
+      "tag": "0038_remove_tags_legacy",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1796745600024,
+      "tag": "0039_everyone_permissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1796745600025,
+      "tag": "0040_users_name_style",
+      "breakpoints": true
     }
   ]
 }
