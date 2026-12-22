@@ -1,4 +1,7 @@
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&display=swap');
+/* A fonte do Discord (gg sans) é proprietária; a Noto Sans é a que o
+   próprio Discord usa quando ela não está disponível. */
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700;800&display=swap');
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
@@ -19,26 +22,34 @@
 
 :root {
   color-scheme: dark;
-  /* Discord dark: chat #313338, sidebar #2b2d31, coluna de servidores
-     #1e1f22, blurple #5865f2. Estrutura: servidores 72px, canais
-     240px, chat flexível, membros 240px. */
-  --bg: #313338;
-  --surface: #2b2d31;
+  /* Paleta do tema escuro do Discord. Trilho e campos no tom mais escuro,
+     barras laterais no do meio, conversa no mais claro. O blurple é a
+     ação principal; o verde só marca voz, quem fala e quem está online. */
+  --rail: #1e1f22;
+  --bg: #1e1f22;
+  --panel: #232428;
+  --surface: #313338;
   --surface-2: #2b2d31;
-  --surface-3: #1e1f22;
-  --chat-bg: #313338;
-  --sidebar-bg: #2b2d31;
-  --guilds-bg: #1e1f22;
+  --surface-3: #383a40;
+  --hover: #35373c;
+  --selected: #404249;
   --text: #dbdee1;
+  --heading: #f2f3f5;
   --dim: #b5bac1;
   --muted: #949ba4;
-  --border: #1e1f22;
-  --border-strong: #232428;
+  --border: #3f4147;
+  --border-strong: #4e5058;
   --accent: #5865f2;
+  --accent-hover: #4752c4;
   --accent-ink: #ffffff;
+  --accent-soft: #c9cdfb;
   --accent-subtle: rgba(88, 101, 242, 0.16);
-  --live: #23a55a;
+  --link: #00a8fc;
+  --ok: #23a55a;
+  --live: #f23f43;
   --danger: #f23f43;
+  --danger-hover: #da373c;
+  --danger-soft: #fa777c;
   --radius: 8px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-2);
@@ -46,6 +57,9 @@
   --space-border: var(--border);
   --space-accent: var(--accent);
 }
+
+/* Só existe o tema escuro. Contas com um tema antigo salvo caem no
+   :root acima. */
 
 .mono {
   font-family: "JetBrains Mono", ui-monospace, monospace;
@@ -61,12 +75,13 @@
   filter: none;
 }
 
-@keyframes pulseSpeaking {
-  0%, 100% { box-shadow: 0 0 0 2px #23a55a; }
-  50% { box-shadow: 0 0 0 3px #23a55a, 0 0 10px rgba(35, 165, 90, 0.55); }
-}
+/* Quem está falando: anel verde fixo, sem pulsar (o anel já aparece e some
+   com a voz, uma animação por cima só atrapalharia a leitura). */
 .speaking-ring {
-  animation: pulseSpeaking 1.2s infinite ease-in-out;
+  box-shadow: 0 0 0 2px var(--surface-2), 0 0 0 4px var(--ok);
+}
+.speaking-ring-sm {
+  box-shadow: 0 0 0 2px var(--ok);
 }
 
 @keyframes floatUp {
@@ -78,12 +93,14 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .speaking-ring, .reaction-float { animation: none; }
+  .reaction-float { animation: none; }
 }
 
 .custom-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
 .custom-scroll::-webkit-scrollbar-track { background: transparent; }
-.custom-scroll::-webkit-scrollbar-thumb { background: #1a1b1e; border-radius: 99px; }
+.custom-scroll::-webkit-scrollbar-thumb { background: #1a1b1e; border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
+.no-scrollbar { scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
 
 @layer base {
   body {
@@ -95,6 +112,10 @@
   }
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2.25rem;
+  }
+  /* Chave liga/desliga tem altura própria (h-6). */
+  button[role="switch"].w-11 {
+    min-height: 0;
   }
 }
 
