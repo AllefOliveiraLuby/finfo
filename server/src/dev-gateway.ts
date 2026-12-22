@@ -66,6 +66,8 @@ interface RingEntry {
   onlyUserId?: string;
   /** Só estas contas (ex.: quem tem viewChannel num canal privado). */
   onlyUserIds?: string[];
+  /** Só estes bots/aplicações (bots instalados que veem o canal). */
+  onlyAppIds?: string[];
 }
 
 export const GATEWAY_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -302,7 +304,10 @@ export async function handleGatewayMessage(ws: GatewaySocket, raw: string | Buff
     for (const entry of ring) {
       if (entry.s <= seq) continue;
       if (entry.onlyUserId && !(conn.identity.kind === "user" && conn.identity.userId === entry.onlyUserId)) continue;
-      if (entry.onlyUserIds && !(conn.identity.kind === "user" && entry.onlyUserIds.includes(conn.identity.userId))) continue;
+      if ((entry.onlyUserIds || entry.onlyAppIds) && !(
+        (conn.identity.kind === "user" && (entry.onlyUserIds ?? []).includes(conn.identity.userId)) ||
+        (conn.identity.kind === "bot" && (entry.onlyAppIds ?? []).includes(conn.identity.appId))
+      )) continue;
       if (entry.groupId && !conn.groupIds.has(entry.groupId)) continue;
       if (entry.appId && !(conn.identity.kind === "bot" && conn.identity.appId === entry.appId)) continue;
       send(ws, { op: 0, t: entry.t, s: entry.s, d: entry.d });
@@ -326,18 +331,22 @@ interface EmitOptions {
   /** Só conexões desta conta recebem (respostas efêmeras). */
   onlyUserId?: string;
   onlyUserIds?: string[];
+  onlyAppIds?: string[];
 }
 
 function emit(t: string, d: unknown, opts: EmitOptions): void {
   globalSeq += 1;
   const envelope = { op: 0, t, s: globalSeq, d };
-  ring.push({ s: globalSeq, t, d, groupId: opts.groupId, appId: opts.appId, onlyUserId: opts.onlyUserId, onlyUserIds: opts.onlyUserIds });
+  ring.push({ s: globalSeq, t, d, groupId: opts.groupId, appId: opts.appId, onlyUserId: opts.onlyUserId, onlyUserIds: opts.onlyUserIds, onlyAppIds: opts.onlyAppIds });
   if (ring.length > RING_MAX) ring.splice(0, ring.length - RING_MAX);
   for (const conn of [...connections.values()]) {
     if (opts.onlyUserId !== undefined) {
       if (conn.identity.kind !== "user" || conn.identity.userId !== opts.onlyUserId) continue;
-    } else if (opts.onlyUserIds !== undefined) {
-      if (conn.identity.kind !== "user" || !opts.onlyUserIds.includes(conn.identity.userId)) continue;
+    } else if (opts.onlyUserIds !== undefined || opts.onlyAppIds !== undefined) {
+      const allowed =
+        (conn.identity.kind === "user" && (opts.onlyUserIds ?? []).includes(conn.identity.userId)) ||
+        (conn.identity.kind === "bot" && (opts.onlyAppIds ?? []).includes(conn.identity.appId));
+      if (!allowed) continue;
       if (opts.groupId !== undefined && !conn.groupIds.has(opts.groupId)) continue;
     } else if (opts.groupId !== undefined) {
       if (!conn.groupIds.has(opts.groupId)) continue;
@@ -356,9 +365,9 @@ export function broadcastToGroup(
   groupId: string,
   eventName: string,
   data: unknown,
-  opts: { onlyUserId?: string; onlyUserIds?: string[] } = {},
+  opts: { onlyUserId?: string; onlyUserIds?: string[]; onlyAppIds?: string[] } = {},
 ): void {
-  emit(eventName, data, { groupId, onlyUserId: opts.onlyUserId, onlyUserIds: opts.onlyUserIds });
+  emit(eventName, data, { groupId, onlyUserId: opts.onlyUserId, onlyUserIds: opts.onlyUserIds, onlyAppIds: opts.onlyAppIds });
 }
 
 /** Um evento para uma aplicação: só as conexões do bot dela recebem. */

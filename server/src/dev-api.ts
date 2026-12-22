@@ -47,7 +47,7 @@ import {
   type DevScope,
   type ValidOAuthToken,
 } from "./dev-platform";
-import { channelViewerUserIds, inviteCode, validChatImage, validateGroupIcon } from "./actions";
+import { broadcastChannelMessage, inviteCode, validChatImage, validateGroupIcon } from "./actions";
 
 type UserRow = typeof schema.users.$inferSelect;
 type GroupRow = typeof schema.groups.$inferSelect;
@@ -569,7 +569,7 @@ async function handleSendMessage(ident: Identity, roomId: string, req: Request):
   if (!saved) throw new ApiError(500, "Falha ao salvar a mensagem.");
   // Gateway (Fase 3): a mensagem chega em tempo real a quem está
   // conectado no grupo.
-  broadcastToGroup(group.id, "MESSAGE_CREATE", gatewayMessagePayload(saved, group.id), { onlyUserIds: await channelViewerUserIds(group.id, room.id) });
+  await broadcastChannelMessage(group.id, room.id, "MESSAGE_CREATE", gatewayMessagePayload(saved, group.id));
   return apiJson(publicMessage(saved), 201);
 }
 
@@ -595,7 +595,7 @@ async function handleDeleteMessage(ident: Identity, roomId: string, messageIdRaw
     throw new ApiError(403, "Tokens de aplicação não podem apagar mensagens.");
   }
   await db.delete(schema.messages).where(eq(schema.messages.id, messageId));
-  broadcastToGroup(room.groupId, "MESSAGE_DELETE", { id: messageId, room_id: room.id, group_id: room.groupId }, { onlyUserIds: await channelViewerUserIds(room.groupId, room.id) });
+  await broadcastChannelMessage(room.groupId, room.id, "MESSAGE_DELETE", { id: messageId, room_id: room.id, group_id: room.groupId });
   return apiJson({ ok: true });
 }
 
@@ -807,7 +807,7 @@ async function handleInteractionCallback(ident: Identity, interactionId: string,
       onlyUserId: interaction.userId,
     });
   } else {
-    broadcastToGroup(interaction.groupId, "MESSAGE_CREATE", gatewayMessagePayload(saved, interaction.groupId), { onlyUserIds: await channelViewerUserIds(interaction.groupId, saved.roomId) });
+    await broadcastChannelMessage(interaction.groupId, saved.roomId, "MESSAGE_CREATE", gatewayMessagePayload(saved, interaction.groupId));
   }
   return apiJson({ ok: true, message: publicMessage(saved) });
 }

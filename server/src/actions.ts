@@ -176,14 +176,17 @@ async function invitePvPeerId(fromUserId: string, targetUserId: string): Promise
 
 // Envia uma mensagem PV do servidor (convite de grupo): mesma tabela do
 // sendPv, com authorId de quem envia — o outro lado vê fromSelf false.
-async function sendServerPv(fromUserId: string, peerId: string, text: string): Promise<void> {
+async function sendServerPv(fromUserId: string, peerId: string, recipientUserId: string, text: string): Promise<void> {
   await db.insert(schema.pvMessages).values({
     peerId,
     fromSelf: 1,
     text,
     image: null,
     authorId: fromUserId,
-    recipientId: await userIdForPvPeer(peerId),
+    // O destinatário é o convidado (account id), nunca quem o peerId
+    // resolve: peerId é a chave da conversa do lado de quem recebe
+    // (linha de membro de quem envia) e resolvia para o remetente.
+    recipientId: recipientUserId,
     edited: 0,
     replyTo: null,
     createdAt: Date.now(),
@@ -859,18 +862,29 @@ async function pvReplyPreviews(peerId: string, ids: number[], viewerId?: string 
   const out = new Map<number, ReplyPreview>();
   const uniq = [...new Set(ids.filter((n) => Number.isFinite(n)))];
   if (uniq.length === 0) return out;
-  const [rows, memberRows] = await Promise.all([
+  const [rows, memberRows, peerUserRows] = await Promise.all([
     db.select().from(schema.pvMessages).where(inArray(schema.pvMessages.id, uniq)),
     db.select().from(schema.members).where(eq(schema.members.id, peerId)),
+    db.select({ displayName: schema.users.displayName }).from(schema.users).where(eq(schema.users.id, peerId)),
   ]);
   // 1.0.16 (correção do print): a linha de membro legada pode trazer
   // "(Fundador)" — o nome do outro lado do PV sai limpo.
-  const peerName = memberRows[0]?.name ? stripRoleSuffix(memberRows[0].name) : peerId;
+  // 1.1.6: DM é endereçada por account id; sem linha de membro com esse
+  // id, o nome vem da conta (antes caía no próprio id).
+  const peerName = memberRows[0]?.name
+    ? stripRoleSuffix(memberRows[0].name)
+    : (peerUserRows[0]?.displayName ?? peerId);
+  // Nome do autor de cada citação pela conta, quando houver authorId.
+  const authorIds = [...new Set(rows.map((r) => r.authorId).filter((x): x is string => Boolean(x)))];
+  const authorRows = authorIds.length > 0
+    ? await db.select({ id: schema.users.id, displayName: schema.users.displayName }).from(schema.users).where(inArray(schema.users.id, authorIds))
+    : [];
+  const authorNameById = new Map(authorRows.map((u) => [u.id, u.displayName]));
   for (const r of rows) {
     // Só citações da própria conversa do espectador (par autor/destinatário).
     if (!viewerId || !isPvParticipant(r, viewerId)) continue;
     const fromViewer = r.authorId ? r.authorId === viewerId : r.fromSelf === 1;
-    out.set(r.id, { id: r.id, senderName: fromViewer ? "Você" : peerName, text: r.text, image: r.image ?? null });
+    out.set(r.id, { id: r.id, senderName: fromViewer ? "Você" : ((r.authorId && authorNameById.get(r.authorId)) || peerName), text: r.text, image: r.image ?? null });
   }
   return out;
 }
@@ -2014,10 +2028,22 @@ function everyonePermissionsOf(raw: string | null | undefined): RolePermission[]
 }
 
 async function memberPermissions(userId: string, groupId: string): Promise<Set<RolePermission>> {
+  const member = (
+    await db
+      .select({ id: schema.members.id })
+      .from(schema.members)
+      .where(and(eq(schema.members.groupId, groupId), eq(schema.members.userId, userId)))
+  )[0];
+  return memberPermissionsByMemberId(member?.id ?? null, groupId);
+}
+
+// Permissões do servidor por LINHA de membro (humanos e bots — bot tem
+// linha `bot-<appId>` sem conta). memberId null = só o @everyone.
+async function memberPermissionsByMemberId(memberId: string | null, groupId: string): Promise<Set<RolePermission>> {
   const out = new Set<RolePermission>();
   const groupRow = (await db.select({ everyonePermissions: schema.groups.everyonePermissions }).from(schema.groups).where(eq(schema.groups.id, groupId)))[0];
   for (const perm of everyonePermissionsOf(groupRow?.everyonePermissions)) out.add(perm);
-  const roleIds = await memberRoleIds(userId, groupId);
+  const roleIds = memberId ? await roleIdsOfMember(groupId, memberId) : [];
   if (roleIds.length === 0) return out;
   const roles = await db
     .select()
@@ -3544,9 +3570,35 @@ export async function channelViewerUserIds(groupId: string, roomId: string): Pro
   return out;
 }
 
-async function broadcastChannelMessage(groupId: string, roomId: string, event: string, payload: unknown): Promise<void> {
-  const viewers = await channelViewerUserIds(groupId, roomId);
-  broadcastToGroup(groupId, event, payload, { onlyUserIds: viewers });
+// Bots instalados no grupo que podem VER o canal (viewChannel resolvido
+// pela linha de membro do bot: @everyone + cargos do bot + sobrescritas
+// do canal). Canal privado continua privado para bot sem acesso.
+export async function channelViewerAppIds(groupId: string, roomId: string): Promise<string[]> {
+  const memberships = await db
+    .select({ appId: schema.botMemberships.appId })
+    .from(schema.botMemberships)
+    .where(eq(schema.botMemberships.groupId, groupId));
+  if (memberships.length === 0) return [];
+  const roomRows = await db.select().from(schema.roomOverrides).where(eq(schema.roomOverrides.roomId, roomId));
+  const out: string[] = [];
+  for (const { appId } of memberships) {
+    const memberId = botMemberId(appId);
+    const perms = await memberPermissionsByMemberId(memberId, groupId);
+    if (!perms.has("administrator")) {
+      const roleIds = await roleIdsOfMember(groupId, memberId);
+      applyChannelOverrides(perms, roomRows, roleIds, memberId);
+    }
+    if (perms.has("administrator") || perms.has("viewChannel")) out.push(appId);
+  }
+  return out;
+}
+
+export async function broadcastChannelMessage(groupId: string, roomId: string, event: string, payload: unknown): Promise<void> {
+  const [viewers, appViewers] = await Promise.all([
+    channelViewerUserIds(groupId, roomId),
+    channelViewerAppIds(groupId, roomId),
+  ]);
+  broadcastToGroup(groupId, event, payload, { onlyUserIds: viewers, onlyAppIds: appViewers });
 }
 
 // Acesso a um tópico de canal (1.0.16 — PACOTE 8): membro do grupo
@@ -12834,7 +12886,7 @@ export const Actions = {
       if (!group) throw new Error("Grupo não encontrado.");
       const link = `${publicOrigin()}/invite/${group.inviteCode}`;
       const peerId = await invitePvPeerId(me.id, target.id);
-      await sendServerPv(me.id, peerId, `Entra no meu grupo "${group.name}": ${link}`);
+      await sendServerPv(me.id, peerId, target.id, `Entra no meu grupo "${group.name}": ${link}`);
       return { ok: true as const };
     },
   }),
