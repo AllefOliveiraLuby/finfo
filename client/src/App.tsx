@@ -65,6 +65,14 @@ import { MemberName, NameGlowEditor, highestRoleColor, nameStyleCss, parseNameSt
 import { BannerPicker, ProfileBanner } from "./profile-banner";
 import { startKbpsFor, withVideoStartBitrate } from "./sdp";
 import { SpeakingStore, WhileSpeaking } from "./speaking";
+import {
+  IconActivity, IconApps, IconBell, IconBellOff, IconCalendar, IconChat, IconCheck, IconChevronDown, IconChevronRight, IconClose, IconCode,
+  IconCompass, IconCopy, IconDots, IconDownload, IconExpand, IconEye, IconFocus, IconFolder, IconForward, IconFriends, IconGear, IconGif,
+  IconGift, IconGrid, IconHangup, IconHash, IconHeadphones, IconHeadphonesOff, IconHelp, IconHome, IconInbox, IconLock, IconMic, IconMicOff, IconNoise,
+  IconNoiseOff, IconPencil, IconPin, IconPlus, IconPlusCircle, IconPopout, IconReply, IconScreen, IconScreenStop, IconSearch, IconSend, IconShield,
+  IconSmile, IconSpeaker, IconSpeakerOff, IconStage, IconSticker, IconSwap, IconTag, IconThread, IconTrash, IconUserPlus, IconVideo, IconVideoOff,
+} from "./icons";
+import { CallGrid, StreamVideo } from "./call-view";
 
 // Sons de entrada/saída da voz que o usuário pode escolher em
 // Configurações do sistema → Voz e Vídeo. "none" = sem som.
@@ -151,8 +159,9 @@ function MessageText({ text, memberNames, selfBaseName }: { text: string; member
 
 const EMOJI_PICKER = ["😀","😂","🥰","😎","🤔","😴","😭","😡","👍","👎","👏","🙏","🔥","❤️","💯","🎉","🎮","🎵","⚽","🍕","☕","🌙","⭐","✨","💎","👑","🚀","🐱","🐶","🌸"];
 
-function AvatarBadge({ avatarUrl, userId, big, round, status }: { avatarUrl?: string | null; userId?: string | null; big?: boolean; round?: boolean; status?: string | null }) {
-  const size = big ? "w-14 h-14 text-3xl" : "w-8 h-8 text-base";
+function AvatarBadge({ avatarUrl, userId, big, round: roundProp, chat, status }: { avatarUrl?: string | null; userId?: string | null; big?: boolean; round?: boolean; chat?: boolean; status?: string | null }) {
+  const size = big ? "w-14 h-14 text-3xl" : chat ? "w-10 h-10 text-xl" : "w-8 h-8 text-base";
+  const round = roundProp || chat;
   const src = resolveAvatarUrl(avatarUrl) ?? (userId ? defaultAvatarUrlForUser(userId) : null);
   const rounding = round ? "rounded-full" : "rounded-xl";
   const imgRounding = round ? "rounded-full" : "rounded-[10px]";
@@ -181,40 +190,6 @@ function StatusDot({ status, className, size }: { status: string; className?: st
   );
 }
 
-function MicIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={className}>
-      <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-      <line x1="12" y1="19" x2="12" y2="23" />
-      <line x1="8" y1="23" x2="16" y2="23" />
-    </svg>
-  );
-}
-
-function MicOffIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={className}>
-      <line x1="1" y1="1" x2="23" y2="23" />
-      <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
-      <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
-      <line x1="12" y1="19" x2="12" y2="23" />
-      <line x1="8" y1="23" x2="16" y2="23" />
-    </svg>
-  );
-}
-
-// Alto-falante do canal de voz (1.0.16 — Pacote 5, layout Discord):
-// verde quando há chamada ativa na sala, cinza quando vazia.
-function SpeakerIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={className}>
-      <path d="M3 9v6h4l5 5V4L7 9H3z" />
-      <path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />
-    </svg>
-  );
-}
-
 // Cronômetro verde ao vivo da chamada (1.0.16 — Pacote 5): conta a
 // partir do início REAL da sessão de voz (startedAt do servidor). Sem
 // startedAt não renderiza nada — nunca inventa tempo.
@@ -230,7 +205,7 @@ function VoiceCallTimer({ startedAt }: { startedAt: number }) {
   const sec = s % 60;
   const label = h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
   return (
-    <span className="text-[11px] font-semibold text-[#3BA55D] tabular-nums shrink-0" title="Tempo da chamada">
+    <span className="text-[11px] font-semibold text-[var(--ok)] tabular-nums shrink-0" title="Tempo da chamada">
       {label}
     </span>
   );
@@ -353,7 +328,7 @@ function AvatarPicker({
           <p className="text-[11px] text-[var(--dim)] mt-0.5 leading-relaxed">
             Aparece no lugar do peão no chat, na lista de membros e no seu perfil. Foto ou GIF animado de até 10 MB — os dois são gratuitos.
           </p>
-          {chosenDefault && <p className="text-[11px] text-[#c9cdfb] mt-0.5">Avatar padrão escolhido: {chosenDefault}.</p>}
+          {chosenDefault && <p className="text-[11px] text-[var(--accent-soft)] mt-0.5">Avatar padrão escolhido: {chosenDefault}.</p>}
         </div>
       </div>
 
@@ -556,7 +531,7 @@ function renderPlainChat(text: string, memberNames: string[] | undefined, selfBa
           }
           const isSelf = selfBaseName !== undefined && hit.toLowerCase() === selfBaseName.toLowerCase();
           segs.push(
-            <span key={k++} className={isSelf ? "bg-[var(--accent)]/30 text-[#c9cdfb] rounded px-0.5 font-semibold" : "bg-white/10 text-zinc-100 rounded px-0.5 font-semibold"}>
+            <span key={k++} className={isSelf ? "bg-[var(--accent)]/30 text-[var(--accent-soft)] rounded px-0.5 font-semibold" : "bg-white/10 text-zinc-100 rounded px-0.5 font-semibold"}>
               @{hit}
             </span>,
           );
@@ -672,7 +647,6 @@ function myPeerId(): string {
 // ---------------------------------------------------------------------------
 // Real voice: WebRTC mesh + server presence/signaling
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
 // Screen share quality ladder: adaptive, lightweight, low-latency.
 // Capture starts light (720p30) and steps up/down from real connection stats
 // (RTT, packet loss, available bandwidth, encoder quality limitation).
@@ -759,7 +733,14 @@ function liveSourceLabel(kind: "window" | "screen" | null | undefined): string {
 // "720p/30" para o selo do tile da transmissão (o Discord mostra
 // "720p/30" no tile e "720p/30fps" na linha do topo).
 function liveQualityShort(resolution: StreamResolution, fps: number): string {
-  return `${resolution === "source" ? "Fonte" : resolution}/${fps}`;
+  return `${resolution === "source" ? "Fonte" : resolution.toUpperCase()} ${fps} FPS`;
+}
+
+// Cor de fundo do bloco de quem está sem câmera: fixa por pessoa.
+function callTileColor(id: string): string {
+  let h = 0;
+  for (const c of id) h = (Math.imul(h ^ c.charCodeAt(0), 16777619) + 2654435761) >>> 0;
+  return `hsl(${h % 360} 28% 34%)`;
 }
 
 // Go Live — menu da engrenagem da transmissão (qualidade no meio da
@@ -847,7 +828,7 @@ function ShareGearMenuPortal(props: {
             type="button"
             onClick={() => props.onChangeQuality({ ...q, resolution: r.id })}
             aria-pressed={q.resolution === r.id}
-            className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.resolution === r.id ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#c9cdfb]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+            className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.resolution === r.id ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent-soft)]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
           >
             {r.label}
           </button>
@@ -860,7 +841,7 @@ function ShareGearMenuPortal(props: {
             type="button"
             onClick={() => props.onChangeQuality({ ...q, fps: f })}
             aria-pressed={q.fps === f}
-            className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.fps === f ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#c9cdfb]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+            className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${q.fps === f ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent-soft)]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
           >
             {f} fps
           </button>
@@ -876,7 +857,7 @@ function ShareGearMenuPortal(props: {
               title={o.hint}
               onClick={() => props.onChangeQuality({ ...q, focus: o.id })}
               aria-pressed={on}
-              className={`flex-1 px-2 py-1 rounded-lg border text-[11px] font-bold ${on ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#c9cdfb]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+              className={`flex-1 px-2 py-1 rounded-lg border text-[11px] font-bold ${on ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent-soft)]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
             >
               {o.label}
             </button>
@@ -903,7 +884,7 @@ function ShareGearMenuPortal(props: {
             props.onClose();
             props.onEnd();
           }}
-          className="px-2 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-medium text-left"
+          className="px-2 py-1.5 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-xs font-medium text-left"
         >
           ⏹ Encerrar transmissão
         </button>
@@ -5326,24 +5307,17 @@ function FriendsCenter({
     (f) => !centerSearch.trim() || f.displayName.toLowerCase().includes(centerSearch.trim().toLowerCase()) || f.username.toLowerCase().includes(centerSearch.trim().toLowerCase()),
   );
   return (
-    <section className="bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0 flex-1 min-w-0" aria-label="Amigos">
-      <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0">
-        <div className="flex items-center gap-2 flex-wrap">
-          <h2 className="font-bold text-base flex-1">👥 Amigos</h2>
-          <button type="button" onClick={() => onTab("add")} className={btnPrimary}>
-            Adicionar amigo
-          </button>
-          <button type="button" onClick={onNewGroupDm} className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-semibold">
-            Novo grupo privado
-          </button>
-        </div>
-        <p className="text-xs text-[var(--dim)] mt-1">Adicione amigos pelo nome de usuário e converse no privado com um clique.</p>
-        <div className="flex gap-1.5 mt-2.5 flex-wrap" role="tablist" aria-label="Listas de amigos">
+    <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 flex-1 min-w-0" aria-label="Amigos">
+      <header className="h-12 shrink-0 px-4 border-b border-[var(--rail)] shadow-sm flex items-center gap-2">
+        <IconFriends className="w-6 h-6 text-[var(--muted)]" />
+        <h2 className="font-semibold text-base text-[var(--heading)]">Amigos</h2>
+        <span className="w-px h-6 bg-[var(--border)] mx-2" aria-hidden="true" />
+        <div className="flex items-center gap-2" role="tablist" aria-label="Listas de amigos">
           {(
             [
               ["online", "Disponível"],
               ["all", "Todos"],
-              ["pending", `Pendente${incoming.length > 0 ? ` (${incoming.length})` : ""}`],
+              ["pending", "Pendente"],
             ] as const
           ).map(([tab, label]) => (
             <button
@@ -5352,38 +5326,39 @@ function FriendsCenter({
               role="tab"
               aria-selected={friendsTab === tab}
               onClick={() => onTab(tab)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-                friendsTab === tab ? "bg-[var(--border)] text-white border-[var(--border)]" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"
-              }`}
+              className={`h-6 min-h-0 px-2 rounded text-[15px] font-medium flex items-center gap-1.5 ${friendsTab === tab ? "bg-[var(--selected)] text-white" : "text-[var(--dim)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}
             >
               {label}
+              {tab === "pending" && incoming.length > 0 && <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--danger)] text-white text-[11px] font-bold leading-4 text-center">{incoming.length}</span>}
             </button>
           ))}
+          <button type="button" role="tab" aria-selected={friendsTab === "add"} onClick={() => onTab("add")} className={`h-6 min-h-0 px-2 rounded text-[15px] font-medium ${friendsTab === "add" ? "text-[var(--ok)]" : "bg-[#248046] hover:bg-[#1a6334] text-white"}`}>
+            Adicionar amigo
+          </button>
         </div>
-        <input
-          value={centerSearch}
-          onChange={(e) => setCenterSearch(e.target.value)}
-          type="text"
-          placeholder="Buscar"
-          aria-label="Buscar amigos"
-          className={`${inputCls} mt-2.5`}
-        />
+        <button type="button" onClick={onNewGroupDm} title="Novo grupo privado" aria-label="Novo grupo privado" className="ml-auto w-8 h-8 min-h-0 flex items-center justify-center text-[var(--dim)] hover:text-[var(--text)]">
+          <IconUserPlus />
+        </button>
+      </header>
+      <div className="flex-1 overflow-y-auto custom-scroll px-6 py-4 min-h-0">
         {(friendsTab === "all" || friendsTab === "online") && (
-          <p className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] mt-3">
-            {friendsTab === "online" ? `Online — ${onlineCount}` : `Todos — ${friends.length}`}
-          </p>
+          <>
+            <div className="relative">
+              <input value={centerSearch} onChange={(e) => setCenterSearch(e.target.value)} type="text" placeholder="Buscar" aria-label="Buscar amigos" className={`${inputCls} pr-9`} />
+              <IconSearch className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--muted)]" />
+            </div>
+            <p className="text-xs font-semibold text-[var(--muted)] mt-5 mb-2">{friendsTab === "online" ? `Disponível (${onlineCount})` : `Todos os amigos (${friends.length})`}</p>
+          </>
         )}
-      </div>
-      <div className="flex-1 overflow-y-auto custom-scroll p-4 space-y-2 min-h-0">
         {friendsTab === "add" && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
               onAddFriend();
             }}
-            className="rounded-xl border border-[var(--border)] bg-black/30 p-3.5 space-y-2.5 max-w-md"
+            className="space-y-2.5 max-w-2xl"
           >
-            <label htmlFor="add-friend-username" className="block text-xs font-semibold">
+            <label htmlFor="add-friend-username" className="block text-base font-semibold text-[var(--heading)]">
               Nome de usuário do amigo
             </label>
             <div className="flex gap-2">
@@ -5406,12 +5381,12 @@ function FriendsCenter({
         )}
         {friendsTab === "pending" && (
           <>
-            <p className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Pedidos recebidos</p>
+            <p className="text-xs font-semibold text-[var(--muted)] mb-2">Pedidos recebidos</p>
             {incoming.length === 0 ? (
               <p className="text-xs text-[var(--dim)]">Nenhum pedido recebido.</p>
             ) : (
               incoming.map((r) => (
-                <div key={r.fromUserId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
+                <div key={r.fromUserId} className="h-[62px] px-2.5 -mx-2.5 border-t border-[var(--border)] rounded-lg flex items-center gap-3 hover:bg-[var(--hover)]">
                   <span className="w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center font-bold shrink-0">
                     {r.fromDisplayName.charAt(0).toUpperCase()}
                   </span>
@@ -5428,18 +5403,18 @@ function FriendsCenter({
                 </div>
               ))
             )}
-            <p className="text-xs font-bold uppercase tracking-wider text-[var(--dim)] pt-2">Pedidos enviados</p>
+            <p className="text-xs font-semibold text-[var(--muted)] mt-6 mb-2">Pedidos enviados</p>
             {outgoing.length === 0 ? (
               <p className="text-xs text-[var(--dim)]">Nenhum pedido enviado.</p>
             ) : (
               outgoing.map((r) => (
-                <div key={r.toUserId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
+                <div key={r.toUserId} className="h-[62px] px-2.5 -mx-2.5 border-t border-[var(--border)] rounded-lg flex items-center gap-3 hover:bg-[var(--hover)]">
                   <span className="w-9 h-9 rounded-full bg-[var(--surface-3)] flex items-center justify-center font-bold shrink-0">
                     {r.toDisplayName.charAt(0).toUpperCase()}
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-bold truncate">{r.toDisplayName}</p>
-                    <p className="text-[11px] text-[var(--dim)] truncate">@{r.toUsername} · aguardando resposta…</p>
+                    <p className="text-[11px] text-[var(--dim)] truncate">@{r.toUsername}, aguardando resposta</p>
                   </div>
                 </div>
               ))
@@ -5454,7 +5429,7 @@ function FriendsCenter({
               </p>
             ) : (
               list.map((f) => (
-                <div key={f.userId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center gap-2.5">
+                <div key={f.userId} className="h-[62px] px-2.5 -mx-2.5 border-t border-[var(--border)] rounded-lg flex items-center gap-3 hover:bg-[var(--hover)]">
                   <span className="relative w-9 h-9 rounded-full shrink-0">
                     {(() => {
                       // Foto do amigo (1.0.15, listFriends.avatarUrl),
@@ -5468,16 +5443,16 @@ function FriendsCenter({
                         </span>
                       );
                     })()}
-                    <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] ${f.online ? "bg-[var(--accent)]" : "bg-zinc-600"}`} title={f.online ? "Online" : "Offline"} />
+                    <span className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] ${f.online ? "bg-[var(--ok)]" : "bg-[#80848e]"}`} title={f.online ? "Online" : "Offline"} />
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-bold truncate">{f.displayName}</p>
                     <p className="text-[11px] text-[var(--dim)] truncate">
-                      @{f.username} · {f.inVoice ? "🎙️ Na voz agora" : f.online ? "Online" : "Offline"}
+                      {f.inVoice ? "Em um canal de voz" : f.online ? "Disponível" : "Offline"}
                     </p>
                   </div>
-                  <button type="button" onClick={() => onOpenPv(f)} className={`${btnPrimary} text-xs px-3 py-1.5`}>
-                    💬 Mensagem
+                  <button type="button" onClick={() => onOpenPv(f)} title="Mandar mensagem" aria-label={`Mandar mensagem para ${f.displayName}`} className="w-9 h-9 rounded-full bg-[var(--surface-2)] text-[var(--dim)] hover:text-white flex items-center justify-center">
+                    <IconChat />
                   </button>
                   <span className="relative">
                     <button
@@ -5486,9 +5461,9 @@ function FriendsCenter({
                       title="Mais opções"
                       aria-label={`Mais opções de ${f.displayName}`}
                       aria-expanded={moreFor === f.userId}
-                      className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs"
+                      className="w-9 h-9 rounded-full bg-[var(--surface-2)] text-[var(--dim)] hover:text-white flex items-center justify-center"
                     >
-                      ⋮
+                      <IconDots />
                     </button>
                     {moreFor === f.userId && (
                       <>
@@ -5496,7 +5471,7 @@ function FriendsCenter({
                         <div className="absolute right-0 top-full mt-1 z-50 w-44 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5">
                           {confirmingRemoveFriend === f.userId ? (
                             <span className="flex items-center gap-1 px-1 py-1">
-                              <button type="button" onClick={() => { onRemove(f.userId); setMoreFor(null); }} className="px-2.5 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
+                              <button type="button" onClick={() => { onRemove(f.userId); setMoreFor(null); }} className="px-2.5 py-1.5 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-xs font-semibold">
                                 Remover?
                               </button>
                               <button type="button" onClick={() => onConfirmRemove(null)} className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
@@ -5527,12 +5502,12 @@ function FriendsCenter({
 // ---------------------------------------------------------------------------
 function Modal({ title, onClose, children, wide, xwide }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean; xwide?: boolean }) {
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true">
-      <div className={`bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full ${xwide ? "max-w-4xl" : wide ? "max-w-2xl" : "max-w-md"} p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl`}>
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-6" role="dialog" aria-modal="true">
+      <div className={`bg-[var(--surface)] rounded-lg w-full ${xwide ? "max-w-4xl" : wide ? "max-w-2xl" : "max-w-md"} p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl`}>
         <div className="flex items-center justify-between gap-3">
           <h3 className="font-bold text-base text-[var(--text)]">{title}</h3>
-          <button type="button" onClick={onClose} aria-label="Fechar" className="text-[var(--dim)] hover:text-white text-lg px-2">
-            ✕
+          <button type="button" onClick={onClose} aria-label="Fechar" className="text-[var(--dim)] hover:text-white px-2">
+            <IconClose />
           </button>
         </div>
         {children}
@@ -5542,11 +5517,11 @@ function Modal({ title, onClose, children, wide, xwide }: { title: ReactNode; on
 }
 
 const inputCls =
-  "w-full bg-[#09090b]/60 border border-[var(--border)] focus:border-[var(--border-strong)] rounded-xl px-3 py-2 text-sm text-[var(--text)] placeholder-zinc-500 outline-none";
+  "w-full bg-[var(--rail)] border border-[var(--rail)] focus:border-[var(--link)] rounded-md px-3 py-2 text-sm text-[var(--text)] placeholder:text-[var(--muted)] outline-none";
 const btnPrimary =
-  "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold rounded-xl px-4 py-2 text-sm hover:opacity-90 active:scale-[0.98] transition disabled:opacity-40";
+  "bg-[var(--accent)] text-[var(--accent-ink)] font-medium rounded-md px-4 py-2 text-sm hover:bg-[var(--accent-hover)] transition-colors disabled:opacity-40";
 const btnGhost =
-  "bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-3)] rounded-xl px-3 py-2 text-sm transition";
+  "bg-[var(--surface-3)] text-[var(--text)] hover:bg-[var(--border-strong)] rounded-md px-3 py-2 text-sm font-medium transition-colors";
 
 // ---------------------------------------------------------------------------
 // Portal do Desenvolvedor (Fase 1 da Plataforma de Desenvolvedores):
@@ -6167,11 +6142,11 @@ function VoicePingMeter({ ping }: { ping: VoicePing | null }) {
   const color = band === "good" ? "#23A55A" : band === "ok" ? "#F0B232" : band === "bad" ? "#F23F43" : "#80848E";
   const filled = ms === null ? 0 : ms < 60 ? 4 : ms < 100 ? 3 : ms <= 200 ? 2 : 1;
   const title = ping
-    ? `Ping da voz: ${ping.ms} ms${ping.peers > 1 ? ` (pior de ${ping.peers} peers)` : ""} · ${ping.viaRelay === true ? "via relay (TURN)" : ping.viaRelay === false ? "direto (P2P)" : "caminho desconhecido"}${ping.jitterMs !== null ? ` · buffer de jitter ~${ping.jitterMs} ms` : ""}`
+    ? `Ping da voz: ${ping.ms} ms${ping.peers > 1 ? ` (pior de ${ping.peers} pessoas)` : ""}, ${ping.viaRelay === true ? "via relay (TURN)" : ping.viaRelay === false ? "direto (P2P)" : "caminho desconhecido"}${ping.jitterMs !== null ? `, buffer de jitter ~${ping.jitterMs} ms` : ""}`
     : "Ping da voz: sem peers conectados para medir";
   return (
     <div
-      className="shrink-0 flex flex-col items-center gap-0.5 w-11"
+      className="shrink-0"
       title={title}
       aria-label={ping ? `Ping da voz: ${ping.ms} milissegundos` : "Ping da voz: sem peers conectados"}
       data-voice-ping=""
@@ -6187,9 +6162,6 @@ function VoicePingMeter({ ping }: { ping: VoicePing | null }) {
             style={{ height: h, background: i < filled ? color : "rgba(255,255,255,0.18)" }}
           />
         ))}
-      </span>
-      <span className="text-[10px] font-bold leading-none" style={{ color }}>
-        {ping ? `${ping.ms} ms` : "— ms"}
       </span>
     </div>
   );
@@ -6532,6 +6504,7 @@ export function App() {
   // direita. Aberta pela engrenagem ⚙️ do trilho esquerdo (e pelo nome
   // da conta). A aba lembrada na sessão é a que reabre.
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [newRoomType, setNewRoomType] = useState<"text" | "voice">("text");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
   const openSettings = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
@@ -6693,15 +6666,21 @@ export function App() {
   // Painel "Gerenciar perfil e status" (1.0.15, item 5): abre ao clicar
   // no avatar/nome no painel do usuário.
   const [manageOwnOpen, setManageOwnOpen] = useState(false);
-  const [stageExpanded, setStageExpanded] = useState(false);
-  // Palco minimizado: a tela vira um PiP flutuante no canto do chat, e o
-  // chat volta a ocupar a tela toda. Lembra? Não — é por sessão, volta ao
-  // palco normal ao trocar de sala.
-  const [stageMinimized, setStageMinimized] = useState(false);
-  // PiP na view de voz em grade (1.0.20, imagem de referência): o PiP
-  // fica visível enquanto transmito, mesmo sem minimizar — fechar (✕)
-  // esconde só o PiP até a próxima transmissão.
+  // Fora da tela da chamada, a transmissão vira um mini-player flutuante
+  // (igual ao Discord; ver `stageMinimized`). Fechar o mini-player da MINHA
+  // transmissão esconde só a prévia, até a próxima transmissão.
   const [voicePipClosed, setVoicePipClosed] = useState(false);
+  // Pessoa ampliada na visualização focada; null = a transmissão no palco.
+  const [focusPeerId, setFocusPeerId] = useState<string | null>(null);
+  const [voiceMembersOpen, setVoiceMembersOpen] = useState(false);
+  // Controles do palco: aparecem com o mouse e somem depois de 2,5 s parado.
+  const [stageHot, setStageHot] = useState(false);
+  const stageHotTimerRef = useRef<number | null>(null);
+  const wakeStage = useCallback(() => {
+    setStageHot(true);
+    if (stageHotTimerRef.current) window.clearTimeout(stageHotTimerRef.current);
+    stageHotTimerRef.current = window.setTimeout(() => setStageHot(false), 2500);
+  }, []);
   // PiP flutuante (1.0.12, mockup Clean): ancorado no canto da janela por
   // padrão e arrastável pelo cabeçalho — nunca dockado sobre o texto.
   // null = canto inferior direito; ao arrastar, vira posição fixa.
@@ -6761,6 +6740,9 @@ export function App() {
   // botão para se posicionar fora do .pip-box/.stage-box.
   const pipGearBtnRef = useRef<HTMLButtonElement | null>(null);
   const stageGearBtnRef = useRef<HTMLButtonElement | null>(null);
+  // A mesma engrenagem na barra da chamada (serve a grade também).
+  const barGearBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [barMenuOpen, setBarMenuOpen] = useState(false);
   // Go Live — prévia do PiP pausada quando o jogo está em foco (só
   // transmitindo JANELA: o FinFo perde o foco para o jogo).
   const [pipPreviewPaused, setPipPreviewPaused] = useState(false);
@@ -6982,7 +6964,6 @@ export function App() {
   const [eventKind, setEventKind] = useState<"voice" | "external">("voice");
   const [eventLocation, setEventLocation] = useState("");
   const [eventCover, setEventCover] = useState("");
-  const [friendsSearch, setFriendsSearch] = useState("");
   const [dmCreateOpen, setDmCreateOpen] = useState(false);
   const [newGroupDmOpen, setNewGroupDmOpen] = useState(false);
   const [ctxSubmenu, setCtxSubmenu] = useState<"forward" | "reminder" | "apps" | null>(null);
@@ -7026,10 +7007,6 @@ export function App() {
   const [pvEditText, setPvEditText] = useState("");
   const [pvConfirmingDeleteId, setPvConfirmingDeleteId] = useState<number | null>(null);
   const [pvReactPickerFor, setPvReactPickerFor] = useState<number | null>(null);
-  const [dmListOpen, setDmListOpen] = useState(() => {
-    try { const v = localStorage.getItem("finfo_dm_open"); return v === null ? false : v === "1"; } catch { return false; }
-  });
-  // Seções da coluna esquerda recolhíveis, com o estado lembrado (Task 3).
   const [roomsOpen, setRoomsOpen] = useState(() => {
     try { const v = localStorage.getItem("finfo_rooms_open"); return v === null ? true : v === "1"; } catch { return true; }
   });
@@ -7047,7 +7024,6 @@ export function App() {
     try { const v = localStorage.getItem("finfo_friends_dm_open"); return v === null ? true : v === "1"; } catch { return true; }
   });
   useEffect(() => { try { localStorage.setItem("finfo_rooms_open", roomsOpen ? "1" : "0"); } catch { /* ignore */ } }, [roomsOpen]);
-  useEffect(() => { try { localStorage.setItem("finfo_dm_open", dmListOpen ? "1" : "0"); } catch { /* ignore */ } }, [dmListOpen]);
   useEffect(() => { try { localStorage.setItem("finfo_friends_dm_open", friendsDmOpen ? "1" : "0"); } catch { /* ignore */ } }, [friendsDmOpen]);
   const [pvSeen, setPvSeen] = useState<Record<string, number>>(() => {
     try {
@@ -7056,8 +7032,6 @@ export function App() {
       return {};
     }
   });
-  // Task 8 — popover de volume aberto (nome de exibição do participante).
-  const [volumeFor, setVolumeFor] = useState<string | null>(null);
   // Task 10 — navegação estilo Discord: Amigos x grupo.
   const [navMode, setNavMode] = useState<"group" | "friends">("group");
   const [friendsTab, setFriendsTab] = useState<"all" | "online" | "pending" | "add">("all");
@@ -7071,12 +7045,6 @@ export function App() {
   const [chatHasNewBelow, setChatHasNewBelow] = useState(false);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
-  // Layout da tela de voz (1.0.20): o vídeo do tile da transmissão na
-  // grade (modo Grade) — mesma fonte do palco (tela remota exibida ou
-  // minha prévia local). O efeito que liga o srcObject fica junto aos
-  // efeitos do palco, abaixo.
-  const gridStreamVideoRef = useRef<HTMLVideoElement | null>(null);
-
   const groups = state?.groups ?? [];
   const group: Group | undefined =
     groups.find((g) => g.id === activeGroupId && g.unlocked) ?? groups.find((g) => g.unlocked) ?? groups[0];
@@ -7230,7 +7198,6 @@ export function App() {
     voiceRef.current = voice;
   });
   const inThisRoomVoice = Boolean(room) && voice.voiceRoomId === room?.id;
-  const inOtherRoomVoice = Boolean(voice.voiceRoomId) && Boolean(room) && voice.voiceRoomId !== room?.id;
   // Sessões de compartilhamento sem voz da sala de voz atual (1.0.12):
   // Estes hooks ficam ANTES dos early returns abaixo (React #310: um
   // hook depois de um return condicional quebra a ordem dos hooks entre
@@ -7238,7 +7205,9 @@ export function App() {
   // quem transmite sem entrar na voz aparece na grade da view de voz.
   // 1.0.13: a sala é a da voz, senão a assistida, senão a de texto —
   // trocar de sala de texto não muda de qual sala vêm as sessões.
-  const shareRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? room?.id ?? null;
+  // Sem voz, vale o canal aberto na tela da chamada.
+  const openVoiceRoomId = view === "voice" && group?.rooms.some((r) => r.id === selectedVoiceRoomId) ? selectedVoiceRoomId : null;
+  const shareRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? openVoiceRoomId ?? room?.id ?? null;
   const [shareSessions, setShareSessions] = useState<{ sessionId: string; peerId: string; displayName: string; kind: string; userId: string }[]>([]);
   useEffect(() => {
     if (!shareRoomId || !sessionToken) return;
@@ -7532,7 +7501,8 @@ export function App() {
   // individuais, n são linkadas") — trocar de sala de texto NÃO muda
   // quem está na voz, quem transmite nem o palco: a presença, os
   // transmissores e a live fechada "só para mim" seguem a sala DA VOZ.
-  const voiceContextRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? room?.id ?? null;
+  const voiceContextRoomId = shareRoomId;
+  const stageMinimized = view !== "voice" || (openVoiceRoomId !== null && openVoiceRoomId !== voiceContextRoomId);
   // Alguém entrou, saiu ou começou a transmitir em qualquer canal do grupo:
   // atualiza a lista de canais na hora, sem esperar o ciclo de 8 s.
   const watchedGroupId = group?.unlocked ? group.id : null;
@@ -7590,21 +7560,20 @@ export function App() {
     if (!sharerId) return;
     // 1.0.13: a live fechada é registrada na sala DA VOZ/assistida, não
     // na de texto — trocar de sala de texto não a faz reaparecer.
-    setClosedScreen({ peerId: sharerId, roomId: voice.voiceRoomId ?? voice.spectateRoomId ?? room.id });
-    setStageMinimized(false);
+    setClosedScreen({ peerId: sharerId, roomId: voiceContextRoomId ?? room.id });
     if (voice.spectating) voice.stopWatching();
-  }, [voice.sharing, voice.spectating, voice.stopWatching, voice.voiceRoomId, voice.spectateRoomId, displayedRemoteScreen, remoteSharer, room]);
+  }, [voice.sharing, voice.spectating, voice.stopWatching, voiceContextRoomId, displayedRemoteScreen, remoteSharer, room]);
 
   // Voltar a assistir: na voz a tela já está fluindo pela conexão (o
   // palco só remonta e o vídeo/áudio voltam); fora da voz, abre a
   // conexão de espectador de novo — na sala assistida (ou na sala da
   // live fechada, se já parei de assistir), não na de texto.
   const watchScreenAgain = useCallback(() => {
-    const targetRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? closedScreen?.roomId ?? room?.id;
+    const targetRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? closedScreen?.roomId ?? voiceContextRoomId;
     if (!targetRoomId) return;
     setClosedScreen(null);
     if (!voice.voiceRoomId) void voice.watchScreen(targetRoomId);
-  }, [room, voice.voiceRoomId, voice.spectateRoomId, voice.watchScreen, closedScreen]);
+  }, [voiceContextRoomId, voice.voiceRoomId, voice.spectateRoomId, voice.watchScreen, closedScreen]);
 
   // A live que eu fechei acabou: esquece o registro, para a próxima live
   // aparecer sozinha (como no Discord). Só quando o transmissor fechado
@@ -7734,17 +7703,13 @@ export function App() {
   // volta o palco; fora da voz, abre a conexão de espectador.
   const watchMemberScreen = useCallback(
     (peerIdArg: string) => {
-      if (voice.voiceRoomId) {
-        voice.selectRemoteScreen(peerIdArg);
-        setClosedScreen(null);
-        setStageMinimized(false);
-        return;
-      }
-      if (voiceContextRoomId) {
-        setClosedScreen(null);
-        void voice.watchScreen(voiceContextRoomId);
-        voice.selectRemoteScreen(peerIdArg);
-      }
+      setClosedScreen(null);
+      setFocusPeerId(null);
+      setVoiceViewMode("focused");
+      if (voiceContextRoomId) setSelectedVoiceRoomId(voiceContextRoomId);
+      setView("voice");
+      if (!voice.voiceRoomId && voiceContextRoomId) void voice.watchScreen(voiceContextRoomId);
+      voice.selectRemoteScreen(peerIdArg);
     },
     [voice, voiceContextRoomId],
   );
@@ -7818,17 +7783,9 @@ export function App() {
   // O teatro morre junto com o palco/PiP (minimizou, fechou a live):
   // sem isso, o estado ficaria preso e o próximo ⛶ só desligaria o
   // teatro invisível em vez de abrir a tela cheia.
-  // BUG 1.0.20 (2026-12-11): o palco expandido também morre aqui.
-  // stageExpanded só existia dentro do palco (botão ⤢/⤡ no cabeçalho
-  // do stage) — se a live terminasse (ou minimizasse) com o palco
-  // expandido, o botão sumia junto com o palco e o estado ficava
-  // preso em true para sempre, escondendo a lista de membros até
-  // recarregar o app ("ao transmitir tela os usuarios do lado
-  // direito somem e n voltam para tela").
   useEffect(() => {
     if (stageMinimized || !stageActive) {
       setTheaterMode(null);
-      setStageExpanded(false);
     }
   }, [stageMinimized, stageActive]);
 
@@ -7881,7 +7838,7 @@ export function App() {
     // srcObject — preto ao "maximizar" a transmissão. O efeito é
     // idempotente (reaplica srcObject + play), então rodar a mais não
     // custa nada.
-  }, [voice.localScreenStream, stageActive, stageMinimized, view, voiceViewMode]);
+  }, [voice.localScreenStream, stageActive, stageMinimized, view, voiceViewMode, focusPeerId, selectedVoiceRoomId]);
 
   useEffect(() => {
     if (remoteVideoRef.current && displayedRemoteScreen) {
@@ -7899,7 +7856,7 @@ export function App() {
     // BUG 1.0.21 (2026-12-11): mesmo motivo do vídeo local acima — o
     // palco do espectador também remonta sem trocar de stream
     // (grade→focada, chat↔voz) e ficava preto ao maximizar.
-  }, [displayedRemoteScreen, stageActive, stageMinimized, view, voiceViewMode]);
+  }, [displayedRemoteScreen, stageActive, stageMinimized, view, voiceViewMode, focusPeerId, selectedVoiceRoomId]);
 
   // O PiP usa o próprio <video>: o mesmo MediaStream pode alimentar os
   // dois elementos — minimizado, o palco desmonta e o PiP assume.
@@ -7913,25 +7870,12 @@ export function App() {
     if (stream) void el.play().then(() => setScreenBlocked(false)).catch((e) => {
       if ((e as { name?: string } | null)?.name === "NotAllowedError") setScreenBlocked(true);
     });
-  }, [voice.localScreenStream, displayedRemoteScreen, voice.sharing, stageMinimized, voiceViewMode, view, voicePipClosed]);
+  }, [voice.localScreenStream, displayedRemoteScreen, voice.sharing, stageMinimized, stageActive, voicePipClosed]);
 
   // Reabre o PiP da grade quando (re)começo a transmitir.
   useEffect(() => {
     if (voice.sharing) setVoicePipClosed(false);
   }, [voice.sharing]);
-
-  // Layout da tela de voz (1.0.20): o tile da transmissão na grade usa o
-  // próprio <video> — mesma fonte do palco/PiP (tela remota exibida ou
-  // minha prévia local). O tile só existe no modo Grade com palco ativo
-  // e sem minimizar (minimizado, o PiP assume) — as dependências incluem
-  // o modo e a view para ligar o srcObject quando o tile monta.
-  useEffect(() => {
-    const el = gridStreamVideoRef.current;
-    if (!el) return;
-    const stream = displayedRemoteScreen?.stream ?? (voice.sharing ? voice.localScreenStream : null);
-    if (el.srcObject !== stream) el.srcObject = stream;
-    if (stream) void el.play().catch(() => undefined);
-  }, [voice.localScreenStream, displayedRemoteScreen, voice.sharing, voiceViewMode, view, stageActive, stageMinimized]);
 
   // 1.0.7.1b: vídeo da tela bloqueado por autoplay — mesmo padrão do
   // áudio da voz (audioBlocked): o próximo gesto do usuário (ou o botão
@@ -7970,7 +7914,7 @@ export function App() {
       el.muted = voice.sharing && !displayedRemoteScreen;
       voice.applyOutputSink(el);
     }
-  }, [screenVolume, screenMuted, displayedRemoteScreen, voice.applyOutputSink, voice.deafened, voice.selectedOutputId, voice.sharing, stageMinimized, stageActive]);
+  }, [screenVolume, screenMuted, displayedRemoteScreen, voice.applyOutputSink, voice.deafened, voice.selectedOutputId, voice.sharing, stageMinimized, stageActive, voiceViewMode, focusPeerId, selectedVoiceRoomId, voicePipClosed]);
 
   // Tela cheia do palco ou do PiP (⛶): o container inteiro vai para
   // fullscreen — cabeçalho e botões continuam visíveis. Esc sai (o
@@ -8797,7 +8741,11 @@ export function App() {
   useEffect(() => {
     const msgs = pvQuery.data?.messages ?? [];
     const last = msgs[msgs.length - 1];
-    if (pvTarget && last) markPvSeen(pvTarget.id, last.id);
+    if (!pvTarget || !last) return;
+    markPvSeen(pvTarget.id, last.id);
+    // A lista de conversas usa o id da conta; quem abre pela lista de
+    // membros traz o id do membro.
+    if (pvTarget.userId) markPvSeen(pvTarget.userId, last.id);
   }, [pvTarget, pvQuery.data, markPvSeen]);
 
   // Abre o PV com um membro do grupo ou com um amigo (conta). Para amigos,
@@ -9259,7 +9207,7 @@ export function App() {
       return;
     }
     setActiveGroupId(g.id);
-    setActiveRoomId(g.rooms[0]?.id ?? null);
+    setActiveRoomId((g.rooms.find((r) => r.type !== "voice") ?? g.rooms[0])?.id ?? null);
   };
 
   // Ver servidor como um cargo (1.0.16 — Pacote 6, P0-11): busca as
@@ -9369,6 +9317,14 @@ export function App() {
     const url = `${window.location.origin}/invite/${group.inviteCode}`;
     const ok = await copyToClipboard(url);
     notify(ok ? "Link de convite copiado" : "Não consegui copiar — selecione o link e copie manualmente.");
+  };
+
+  const openVoiceView = (roomId: string) => {
+    const owner = groups.find((g) => g.rooms.some((r) => r.id === roomId));
+    if (owner && owner.id !== group?.id) selectGroup(owner);
+    setNavMode("group");
+    setSelectedVoiceRoomId(roomId);
+    setView("voice");
   };
 
   const triggerReaction = (emoji: string) => {
@@ -9736,11 +9692,18 @@ export function App() {
   // assistida, senão a sala de texto atual; participantes = voz ao vivo
   // ou retrato do servidor. 1.0.13: assistindo sem voz, a view é da sala
   // assistida — trocar a sala de texto não muda a view.
-  const voiceViewRoomId = voice.voiceRoomId ?? voice.spectateRoomId ?? selectedVoiceRoomId ?? room?.id ?? "";
-  const voiceGridParticipants = voice.voiceRoomId
-    ? voice.participants
-    : (group.rooms.find((r) => r.id === voiceViewRoomId)?.voice ?? []);
-  const gridShareOnly = shareSessions.filter((ss) => !voiceGridParticipants.some((pp) => pp.peerId === ss.peerId));
+  const voiceViewRoomId = openVoiceRoomId ?? voiceContextRoomId ?? "";
+  const voiceViewRoom = groups.flatMap((g) => g.rooms).find((r) => r.id === voiceViewRoomId) ?? null;
+  const voiceViewAllowed = voiceViewRoom ? voiceViewRoom.myPermissions.includes("connect") : false;
+  // Conectado ao canal que está na tela (na voz, assistindo, ou só
+  // transmitindo). Fora isso, a tela mostra quem está lá e o botão de entrar.
+  const voiceViewLive = voice.voiceRoomId
+    ? voice.voiceRoomId === voiceViewRoomId
+    : voice.spectating
+      ? voice.spectateRoomId === voiceViewRoomId
+      : voice.sharing || voice.videoOn;
+  const voiceGridParticipants: Participant[] = voiceViewRoomId === voiceContextRoomId ? roomParticipants : (voiceViewRoom?.voice ?? []);
+  const gridShareOnly = (voiceViewRoomId === voiceContextRoomId ? shareSessions : []).filter((ss) => !voiceGridParticipants.some((pp) => pp.peerId === ss.peerId));
   // Quem está transmitindo agora (mockup Clean: "Tela do Magri ao vivo"
   // no cabeçalho da view de voz) — na voz ou só compartilhando.
   const liveSharer = voiceGridParticipants.find((pp) => pp.sharing) ?? null;
@@ -9758,58 +9721,33 @@ export function App() {
     if (!sharer && !shareOnly) return null;
     const peerId = sharer?.peerId ?? shareOnly?.peerId ?? "";
     const isMe = peerId === voice.peerId;
-    const sharerMember = sharer ? memberForParticipant(sharer) : null;
-    const fullName = sharer
-      ? (sharerMember ? displayNameOf(sharerMember) : sharer.displayName)
-      : (shareOnly?.displayName ?? "Alguém");
-    const firstName = fullName.split(" ")[0] || fullName;
     const meta = !isMe ? voice.remoteStreamMeta[peerId] : undefined;
-    const quality = isMe
-      ? voice.shareQualityChoice
-      : (meta?.resolution ? { resolution: meta.resolution, fps: meta.fps ?? 30 } : null);
     const sourceKind = isMe ? voice.shareSourceKind : (meta?.sourceKind ?? null);
     const audio = isMe
       ? (voice.localScreenStream ? voice.localScreenStream.getAudioTracks().length > 0 : undefined)
       : meta?.audio;
-    const parts = [`${firstName} está ao vivo`];
+    const parts: string[] = [];
     if (sourceKind) parts.push(liveSourceLabel(sourceKind));
-    if (quality) parts.push(`${quality.resolution === "source" ? "Fonte" : quality.resolution}/${quality.fps}fps`);
     if (audio !== undefined) parts.push(audio ? "com áudio" : "sem áudio");
-    return parts.join(" · ");
+    return parts.join(", ") || null;
   };
-  // Qualidade curta do selo do tile da transmissão ("720p/30"): para mim,
-  // a escolhida; para os outros, a da meta (SFU) — sem meta, sem selo.
-  const liveTileQuality = (): string | null => {
-    const sharer = liveSharer ?? remoteSharer ?? null;
-    const shareOnly = !sharer ? liveShareOnly : null;
-    if (!sharer && !shareOnly) return null;
-    const peerId = sharer?.peerId ?? shareOnly?.peerId ?? "";
+  const liveLine = liveStatusText();
+  // Transmissões no ar agora, uma por bloco da grade: a minha (prévia) e a
+  // de cada pessoa. `displayedSharerPeerId` é a que está no palco/mini-player
+  // e a única que toca o áudio.
+  const screenTiles: { peerId: string; stream: MediaStream | null; mine: boolean; name: string }[] = [
+    ...(voice.sharing ? [{ peerId: voice.peerId, stream: voice.localScreenStream, mine: true, name: account.displayName }] : []),
+    ...visibleRemoteScreens.map((s) => ({ peerId: s.peerId, stream: s.stream, mine: false, name: sharerName(s.peerId) })),
+  ];
+  const displayedSharerPeerId = displayedRemoteScreen?.peerId ?? (voice.sharing ? voice.peerId : null);
+  const streamQualityOf = (peerId: string): string | null => {
     if (peerId === voice.peerId) return liveQualityShort(voice.shareQualityChoice.resolution, voice.shareQualityChoice.fps);
     const meta = voice.remoteStreamMeta[peerId];
     return meta?.resolution ? liveQualityShort(meta.resolution, meta.fps ?? 30) : null;
   };
-  const liveLine = liveStatusText();
-  const liveTileQ = liveTileQuality();
-  // Layout da tela de voz (1.0.20): o tile da transmissão na grade (modo
-  // Grade) mostra a tela remota exibida ou a minha prévia local — mesma
-  // fonte do palco/PiP. Sem tela ainda (conectando), o tile vira
-  // placeholder com o nome de quem transmite.
-  const gridStream = displayedRemoteScreen?.stream ?? (voice.sharing ? voice.localScreenStream : null);
-  // Layout da tela de voz (1.0.20, imagem de referência): quem está
-  // transmitindo NÃO tem tile de avatar separado na grade — a transmissão
-  // dele É o tile dele (o tile da transmissão é o primeiro da grade).
-  // Sem isso, o transmissor aparecia duas vezes ("Você — Transmitindo
-  // tela" ao lado do tile da transmissão, como no PNG rejeitado).
-  const displayedSharerPeerId = displayedRemoteScreen?.peerId ?? (voice.sharing ? voice.peerId : null);
-  const gridStreamName = displayedRemoteScreen
-    ? sharerName(displayedRemoteScreen.peerId)
-    : voice.sharing
-      ? account.displayName
-      : (remoteSharer?.displayName ?? "Alguém");
-  const gridStreamFirstName = gridStreamName.split(" ")[0] || gridStreamName;
-  const gridStreamHeld = displayedRemoteScreen
-    ? Boolean(voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.held || voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.heldLocal)
-    : voice.shareHeld;
+  const streamViewersOf = (peerId: string): number => (peerId === voice.peerId ? voice.shareViewers : (voice.remoteStreamMeta[peerId]?.viewers ?? 0));
+  const streamHeldOf = (peerId: string): boolean =>
+    peerId === voice.peerId ? voice.shareHeld : Boolean(voice.remoteStreamMeta[peerId]?.held || voice.remoteStreamMeta[peerId]?.heldLocal);
 
   const memberBaseNames = group.members.map((m) => baseMemberName(m.name));
   const selfBase = baseMemberName(account.displayName);
@@ -9836,8 +9774,9 @@ export function App() {
   const activityMembers = [...group.members].sort(byName).filter((m) => Boolean(m.presence));
   // 1.0.12 (12b): o próprio usuário está sempre online enquanto usa o
   // app — ele nunca aparece como Offline na própria lista.
-  const onlineMembers = [...group.members].sort(byName).filter((m) => !m.presence && (memberInVoice(m) || m.isSelf));
-  const offlineMembers = [...group.members].sort(byName).filter((m) => !m.presence && !memberInVoice(m) && !m.isSelf);
+  const memberOnline = (m: (typeof group.members)[number]) => m.isSelf || memberInVoice(m) || m.status !== "offline";
+  const onlineMembers = [...group.members].sort(byName).filter((m) => !m.presence && memberOnline(m));
+  const offlineMembers = [...group.members].sort(byName).filter((m) => !m.presence && !memberOnline(m));
   // Agrupamento por cargo com hoist (1.0.9, estilo Discord): cargo mais
   // alto = primeiro cargo do membro na ordem de group.roles (position
   // menor = mais alto, já ordenado pelo servidor). Cargos com hoist
@@ -9931,7 +9870,7 @@ export function App() {
                   legado (atividade de app/bot) continua como "Jogando X". */}
               {m.presence && (
                 <>
-                  <span className="block text-[11px] text-[#c9cdfb]/90 truncate" title={m.presence.game ? `Jogando ${m.presence.game}` : m.presence.music ? `Ouvindo ${m.presence.music}` : `Jogando ${m.presence.name}`}>
+                  <span className="block text-[11px] text-[var(--accent-soft)]/90 truncate" title={m.presence.game ? `Jogando ${m.presence.game}` : m.presence.music ? `Ouvindo ${m.presence.music}` : `Jogando ${m.presence.name}`}>
                     {m.presence.game
                       ? `🎮 Jogando ${m.presence.game}`
                       : m.presence.music
@@ -9948,7 +9887,7 @@ export function App() {
         {/* Responder à atividade (1.0.16 — Pacote 10, P1-19): abre a
             DM com o membro, como no Discord. */}
         {m.presence && (m.presence.game || m.presence.music) && !m.isSelf && (
-          <button type="button" onClick={() => openPv(m)} className="text-[11px] text-[var(--accent)] hover:underline px-2.5 pt-0.5" title={`Responder a ${baseMemberName(m.name)} na DM`}>
+          <button type="button" onClick={() => openPv(m)} className="text-[11px] text-[var(--link)] hover:underline px-2.5 pt-0.5" title={`Responder a ${baseMemberName(m.name)} na DM`}>
             💬 Responder
           </button>
         )}
@@ -9959,6 +9898,7 @@ export function App() {
   // tags, PV) aparecem no hover/foco, não o tempo todo.
   const renderMemberRow = (m: (typeof group.members)[number], inVoice: boolean) => {
     const mDisplay = displayNameOf(m);
+    const online = memberOnline(m) || Boolean(m.presence);
     // Banner equipado do usuário: o próprio usa profile.bannerUrl (URL
     // direta ou "banner:<id>"); os outros trazem bannerUrl no loadState
     // (1.0.9, users.banner_url da conta dona da linha).
@@ -9986,7 +9926,7 @@ export function App() {
     return (
       <div
         key={m.id}
-        className="group relative px-2 py-1.5 rounded-lg hover:bg-white/5 overflow-hidden"
+        className="group relative px-2 min-h-[42px] py-1 flex flex-col justify-center rounded hover:bg-[var(--hover)] overflow-hidden"
         onMouseEnter={(e) => scheduleHoverCard(m, e.currentTarget)}
         onMouseLeave={() => scheduleHoverClose()}
         onContextMenu={(e) => {
@@ -10005,16 +9945,16 @@ export function App() {
         {m.bannerUrl && (
           <ProfileBanner bannerId={m.bannerUrl} className="absolute inset-0 w-full h-full object-cover opacity-45 pointer-events-none" />
         )}
-        <div className="relative flex items-center gap-2">
+        <div className="relative flex items-center gap-3">
         {/* Avatar redondo (1.0.15, igual ao Discord) com a bolinha de
             status sobreposta no canto inferior direito. Validado no
             Discord ao vivo: offline NÃO tem ponto; online/na voz tem
             ponto verde. Membro offline fica com o nome apagado e o
             avatar dessaturado. */}
-        <span className={`relative shrink-0 ${!inVoice && !m.isSelf && !m.presence ? "grayscale" : ""}`}>
+        <span className={`relative shrink-0 ${!online ? "grayscale" : ""}`}>
           <AvatarBadge avatarUrl={m.avatarUrl} userId={m.userId} round status={m.status} />
         </span>
-        <div className={`min-w-0 flex-1 ${!inVoice && !m.isSelf && !m.presence ? "opacity-60" : ""}`}>
+        <div className={`min-w-0 flex-1 ${!online ? "opacity-40" : ""}`}>
           {/* flex-wrap: com Admin + VIP + AO VIVO + 👁 + microfone, o
               nome (flex-1, basis 0) era espremido até sumir — no PNG de
               prova a linha da Ana mostrava só os selos, sem "Ana Live".
@@ -10055,7 +9995,7 @@ export function App() {
                   // barra atrás do nome. NameplateFrame sem banner renderiza
                   // só o nome, sem wrapper.
                 }}
-                className="block text-xs font-bold truncate"
+                className="block text-[15px] font-medium leading-5 truncate"
               />
             </button>
             {/* Tag do servidor (1.0.16 — Pacote 7): ao lado do nome, como
@@ -10097,19 +10037,19 @@ export function App() {
                 no Discord. */}
             {sharingParticipant && (
               <span className="shrink-0 flex items-center gap-1">
-                <span className="px-1 py-px rounded bg-[#E5484D] text-white text-[9px] font-bold leading-none" title={sharingViewers > 0 ? `${sharingViewers} espectador${sharingViewers === 1 ? "" : "es"} assistindo (limite: 50) — duplo clique para assistir` : "Transmitindo agora — duplo clique para assistir"}>
+                <span className="px-1 py-px rounded bg-[var(--danger)] text-white text-[9px] font-bold leading-none" title={sharingViewers > 0 ? `${sharingViewers} espectador${sharingViewers === 1 ? "" : "es"} assistindo (limite: 50) — duplo clique para assistir` : "Transmitindo agora — duplo clique para assistir"}>
                   AO VIVO
                 </span>
                 {sharingViewers > 0 && (
                   <span className="text-[10px] text-[var(--dim)]" title={`${sharingViewers} espectador${sharingViewers === 1 ? "" : "es"} assistindo (limite: 50)`}>
-                    👁 {sharingViewers}
+                    <span className="inline-flex items-center gap-0.5"><IconEye className="w-3 h-3" />{sharingViewers}</span>
                   </span>
                 )}
               </span>
             )}
             {inVoice && (
-              <span className="shrink-0 inline-flex items-center justify-center text-[var(--accent)]" title="Na voz">
-                <MicIcon className="w-3 h-3" />
+              <span className="shrink-0 inline-flex items-center justify-center text-[var(--ok)]" title="Na voz">
+                <IconSpeaker className="w-3.5 h-3.5" />
               </span>
             )}
           </div>
@@ -10117,24 +10057,24 @@ export function App() {
               transmite mostra "transmitindo" + fonte no lugar do
               "Na voz — {sala}"; quem só está na voz mantém o texto. */}
           {inVoice && sharingParticipant && (
-            <p className="text-[11px] text-[#FF9A9E] font-semibold truncate" title="Transmitindo agora">
-              transmitindo{!m.presence && sharingSourceKind ? ` · ${liveSourceLabel(sharingSourceKind)}` : ""}
+            <p className="text-[11px] text-[var(--danger-soft)] font-semibold truncate" title="Transmitindo agora">
+              Transmitindo{!m.presence && sharingSourceKind ? `: ${liveSourceLabel(sharingSourceKind).toLowerCase()}` : ""}
             </p>
           )}
           {inVoice && !sharingParticipant && (
-            <p className="text-[11px] text-[#c9cdfb]/90 truncate" title={`Na voz — ${stageRoomName}`}>
-              Na voz — {stageRoomName}
+            <p className="text-xs text-[var(--dim)] truncate" title={`Na voz em ${stageRoomName}`}>
+              Em {stageRoomName}
             </p>
           )}
-          {!inVoice && !m.statusText && m.status !== "offline" && (
-            <p className="text-[11px] text-[var(--dim)] truncate">{m.status === "idle" ? "Ausente" : m.status === "dnd" ? "Não perturbe" : "Online"}</p>
+          {!inVoice && !m.statusText && (m.status === "idle" || m.status === "dnd") && (
+            <p className="text-xs text-[var(--dim)] truncate">{m.status === "idle" ? "Ausente" : "Não perturbe"}</p>
           )}
-          {m.statusText && <p className="text-[11px] text-[var(--dim)] truncate" title={m.statusText}><StyledStatus raw={m.statusText} /></p>}
+          {m.statusText && <p className="text-xs text-[var(--dim)] truncate" title={m.statusText}><StyledStatus raw={m.statusText} /></p>}
           {/* Presença rica (1.0.16 — Pacote 10, P1-19): jogo e música em
               campo livre, que o usuário escolhe compartilhar. O `name`
               legado (atividade de app/bot) continua como "Jogando X". */}
           {m.presence && (
-            <p className="text-[11px] text-[#c9cdfb]/90 truncate" title={m.presence.game ? `Jogando ${m.presence.game}` : m.presence.music ? `Ouvindo ${m.presence.music}` : `Jogando ${m.presence.name}`}>
+            <p className="text-xs text-[var(--dim)] truncate" title={m.presence.game ? `Jogando ${m.presence.game}` : m.presence.music ? `Ouvindo ${m.presence.music}` : `Jogando ${m.presence.name}`}>
               {m.presence.game
                 ? `🎮 Jogando ${m.presence.game}`
                 : m.presence.music
@@ -10147,7 +10087,7 @@ export function App() {
           {/* Responder à atividade (1.0.16 — Pacote 10, P1-19): abre a
               DM com o membro, como no Discord. */}
           {m.presence && (m.presence.game || m.presence.music) && !m.isSelf && (
-            <button type="button" onClick={() => openPv(m)} className="text-[11px] text-[var(--accent)] hover:underline" title={`Responder a ${baseMemberName(m.name)} na DM`}>
+            <button type="button" onClick={() => openPv(m)} className="text-[11px] text-[var(--link)] hover:underline" title={`Responder a ${baseMemberName(m.name)} na DM`}>
               💬 Responder
             </button>
           )}
@@ -10161,8 +10101,8 @@ export function App() {
             como no Discord. */}
         <div className="absolute right-1 top-1/2 -translate-y-1/2 z-20 flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           {m.isSelf && (
-            <button type="button" onClick={() => openSettings("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
-              ✏️
+            <button type="button" onClick={() => openSettings("account")} title="Alterar nome de exibição" aria-label="Alterar seu nome de exibição" className="w-7 h-7 min-h-0 rounded flex items-center justify-center bg-[var(--surface-3)] text-[var(--dim)] hover:text-white disabled:opacity-50">
+              <IconPencil className="w-4 h-4" />
             </button>
           )}
           {!m.isSelf && (
@@ -10176,13 +10116,13 @@ export function App() {
                   disabled={sendFriendRequestByIdMut.isPending}
                   title={`Adicionar ${baseMemberName(m.name)} como amigo`}
                   aria-label={`Adicionar ${baseMemberName(m.name)} como amigo`}
-                  className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10 disabled:opacity-50"
+                  className="w-7 h-7 min-h-0 rounded flex items-center justify-center bg-[var(--surface-3)] text-[var(--dim)] hover:text-white disabled:opacity-50"
                 >
-                  ➕
+                  <IconUserPlus className="w-4 h-4" />
                 </button>
               )}
-              <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${baseMemberName(m.name)}`} className="bg-[var(--surface-3)] border border-[var(--border)] px-1.5 py-1 rounded text-[11px] hover:bg-white/10">
-                💬
+              <button type="button" onClick={() => openPv(m)} title="Chat Privado (PV)" aria-label={`Chat privado com ${baseMemberName(m.name)}`} className="w-7 h-7 min-h-0 rounded flex items-center justify-center bg-[var(--surface-3)] text-[var(--dim)] hover:text-white disabled:opacity-50">
+                <IconChat className="w-4 h-4" />
               </button>
             </>
           )}
@@ -10191,35 +10131,52 @@ export function App() {
       </div>
     );
   };
+  // Nome e foto de uma conversa: apelido de amigo quando existe, senão o
+  // nome da conta; sem foto, o avatar padrão da pessoa.
+  const dmThreadInfo = (t: (typeof dmThreads)[number]) => {
+    const member = groups.flatMap((g) => g.members).find((m) => m.id === t.peerId || m.userId === t.peerId) ?? null;
+    const friend = friendsQuery.data?.friends.find((f) => f.userId === t.peerId || (member?.userId && f.userId === member.userId)) ?? null;
+    return {
+      name: member ? displayNameOf(member) : (friend?.displayName ?? t.peerName),
+      src: resolveAvatarUrl(member?.avatarUrl ?? friend?.avatarUrl ?? null) ?? defaultAvatarUrlForUser(member?.userId ?? t.peerId) ?? "",
+      status: friend ? (friend.online ? (friend.status ?? "online") : "offline") : (member?.status ?? "offline"),
+      nameStyle: member?.nameStyle ?? friend?.nameStyle ?? null,
+    };
+  };
+  const pvAvatar = (mine: boolean) =>
+    (mine
+      ? (resolveAvatarUrl(profile.avatarUrl) ?? defaultAvatarUrlForUser(account.id))
+      : (resolveAvatarUrl(pvTarget?.avatarUrl ?? null) ?? defaultAvatarUrlForUser(pvTarget?.userId ?? pvTarget?.id ?? "0"))) ?? "";
+  const shownDmThreads = dmThreads.filter((t) => !hiddenDmThreads.includes(t.peerId));
+  const unreadDms = dmThreads.filter((t) => t.lastId > (pvSeen[t.peerId] ?? 0) && pvTarget?.id !== t.peerId && pvTarget?.userId !== t.peerId);
   const renderDmThread = (t: (typeof dmThreads)[number]) => {
-    const unread = t.lastId > (pvSeen[t.peerId] ?? 0);
-    // Nome exibido (1.0.6): apelido de amigo quando há linha de membro
-    // com ele, senão o nome do amigo/conta.
-    const threadMember = groups.flatMap((g) => g.members).find((m) => m.id === t.peerId || m.userId === t.peerId) ?? null;
-    const threadFriend = friendsQuery.data?.friends.find((f) => f.userId === t.peerId) ?? null;
-    const threadName = threadMember ? displayNameOf(threadMember) : (threadFriend?.displayName ?? t.peerName);
+    const unread = unreadDms.includes(t);
+    const info = dmThreadInfo(t);
+    const open = Boolean(pvTarget) && (pvTarget?.id === t.peerId || pvTarget?.userId === t.peerId);
     return (
-      <div key={t.peerId} className="group relative">
+      <div key={t.peerId} className="group/dm relative">
       <button
         type="button"
-        onClick={() => openPv(memberForPeer(t.peerId, t.peerName))}
-        className={`w-full text-left px-2.5 py-2 rounded-lg border hover:bg-white/5 ${pvTarget && (pvTarget.userId ?? pvTarget.id) === t.peerId ? "bg-[var(--border)] border-[var(--border)]" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
+        onClick={() => {
+          setView("arena");
+          openPv(memberForPeer(t.peerId, t.peerName));
+        }}
+        title={`${info.name}, ${formatMessageTime(t.lastAt, "")}`}
+        className={`w-full h-11 min-h-0 px-2 rounded flex items-center gap-3 text-left ${open ? "bg-[var(--selected)] text-white" : unread ? "text-white hover:bg-[var(--hover)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}
       >
-        <span className="flex items-center gap-2">
-          <span className="w-6 h-6 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-xs shrink-0">💬</span>
-          <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-1.5 text-xs font-bold truncate">
-              {threadName}
-              {unread && <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" title="Mensagem nova" />}
-            </span>
-            <span className="block text-[11px] text-[var(--dim)] truncate">{t.lastText}</span>
-          </span>
-          <span className="text-[10px] text-[var(--muted)] mono shrink-0">{formatMessageTime(t.lastAt, "")}</span>
+        <span className="relative shrink-0">
+          <img src={info.src} alt="" className="w-8 h-8 rounded-full object-cover" />
+          {info.status !== "offline" && <StatusDot status={info.status} className="absolute -right-0.5 -bottom-0.5" />}
         </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[15px] font-medium leading-5 truncate" style={nameStyleCss(parseNameStyle(info.nameStyle))}>{info.name}</span>
+          <span className="block text-xs leading-4 truncate opacity-80">{t.lastText}</span>
+        </span>
+        {unread && <span className="w-2 h-2 rounded-full bg-white shrink-0 group-hover/dm:invisible" title="Mensagem nova" />}
       </button>
       <button
         type="button"
-        aria-label={`Fechar conversa com ${threadName}`}
+        aria-label={`Fechar conversa com ${info.name}`}
         title="Fechar conversa"
         onClick={() => {
           setHiddenDmThreads((cur) => {
@@ -10227,693 +10184,1009 @@ export function App() {
             try { localStorage.setItem("finfo_hidden_dms", JSON.stringify(next)); } catch { /* ignore */ }
             return next;
           });
-          if (pvTarget && (pvTarget.userId ?? pvTarget.id) === t.peerId) setPvTarget(null);
+          if (open) setPvTarget(null);
         }}
-        className="absolute right-1 top-1 w-5 h-5 rounded text-[11px] text-[var(--dim)] hover:text-white hover:bg-white/10 opacity-0 group-hover:opacity-100"
+        className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 min-h-0 flex items-center justify-center text-[var(--muted)] hover:text-white opacity-0 group-hover/dm:opacity-100 focus-visible:opacity-100"
       >
-        ✕
+        <IconClose className="w-4 h-4" />
       </button>
       </div>
     );
   };
 
-  // Botão de grupo no trilho (1.0.6): bolinha de não lido, selo de
-  // silenciado e botão direito para o menu do servidor.
+  // Item do trilho de servidores: quadrado que arredonda menos quando
+  // selecionado, com a marca branca na esquerda (aberto, mouse em cima ou
+  // não lido), como no Discord.
+  const railItem = (o: { key?: string; active?: boolean; unread?: boolean; badge?: number; children: ReactNode }) => (
+    <div key={o.key} className="group/rail relative w-full flex justify-center">
+      <span
+        aria-hidden="true"
+        className={`absolute left-0 top-1/2 -translate-y-1/2 w-1 rounded-r-full bg-white transition-[height,opacity] duration-150 ${
+          o.active ? "h-10" : o.unread ? "h-2 group-hover/rail:h-5" : "h-0 opacity-0 group-hover/rail:h-5 group-hover/rail:opacity-100"
+        }`}
+      />
+      {o.children}
+      {(o.badge ?? 0) > 0 && (
+        <span className="absolute right-2 -bottom-0.5 min-w-4 h-4 px-1 rounded-full bg-[var(--danger)] text-white text-[11px] font-bold leading-4 text-center ring-4 ring-[var(--rail)] pointer-events-none">{o.badge}</span>
+      )}
+    </div>
+  );
+  const railBtn = (active: boolean, tone: "accent" | "ok" = "accent") =>
+    `w-12 h-12 flex items-center justify-center overflow-hidden transition-[border-radius,background-color,color] duration-150 ${
+      active
+        ? "rounded-2xl bg-[var(--accent)] text-white"
+        : `rounded-3xl bg-[var(--surface)] hover:rounded-2xl hover:text-white ${tone === "ok" ? "text-[var(--ok)] hover:bg-[var(--ok)]" : "text-[var(--text)] hover:bg-[var(--accent)]"}`
+    }`;
+
+  // Botão de grupo no trilho: não lido, silenciado e botão direito para o
+  // menu do servidor.
   const renderRailGroupButton = (g: Group) => {
     const unread = groupHasUnread(g);
-    const muted = isGroupMuted(g);
-    return (
-      <button
-        key={g.id}
-        type="button"
-        draggable
-        onDragStart={(e) => {
-          e.dataTransfer.setData("text/plain", g.id);
-          e.dataTransfer.effectAllowed = "move";
-          setDragGroupId(g.id);
-        }}
-        onDragEnd={() => setDragGroupId(null)}
-        onClick={() => {
-          setNavMode("group");
-          selectGroup(g);
-          setView("arena");
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setGroupMenu({ x: e.clientX, y: e.clientY, group: g });
-        }}
-        title={g.name}
-        aria-label={`Abrir grupo ${g.name}`}
-        className={`relative w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
-          g.id === group.id ? "bg-white text-zinc-950 font-bold rounded-xl ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] hover:bg-white/10"
-        }`}
-      >
-        <GroupIcon icon={g.icon} imgClassName="w-9 h-9 rounded-xl object-cover" />
-        {unread && <span className="absolute -left-1 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-black/60" title="Mensagens não lidas" />}
-        {muted && <span className="absolute -bottom-0.5 -right-0.5 text-[10px] leading-none" title="Servidor silenciado">🔇</span>}
-      </button>
-    );
+    const active = navMode === "group" && g.id === group.id;
+    const calling = g.rooms.some((r) => r.id === voice.voiceRoomId);
+    return railItem({
+      key: g.id,
+      active,
+      unread,
+      children: (
+        <span className="relative">
+          <button
+            type="button"
+            draggable
+            onDragStart={(e) => {
+              e.dataTransfer.setData("text/plain", g.id);
+              e.dataTransfer.effectAllowed = "move";
+              setDragGroupId(g.id);
+            }}
+            onDragEnd={() => setDragGroupId(null)}
+            onClick={() => {
+              setNavMode("group");
+              if (g.id !== group.id) selectGroup(g);
+              setView("arena");
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setGroupMenu({ x: e.clientX, y: e.clientY, group: g });
+            }}
+            title={g.name}
+            aria-label={`Abrir grupo ${g.name}${unread ? " (não lido)" : ""}`}
+            aria-current={active ? "true" : undefined}
+            className={`${railBtn(active)} text-xl font-semibold`}
+          >
+            <GroupIcon icon={g.icon} imgClassName="w-12 h-12 object-cover" />
+          </button>
+          {calling && (
+            <span className="absolute -right-1 -top-1 w-5 h-5 rounded-full bg-[var(--ok)] text-white flex items-center justify-center ring-4 ring-[var(--rail)] pointer-events-none" title="Você está na voz aqui">
+              <IconSpeaker className="w-3 h-3" />
+            </span>
+          )}
+          {isGroupMuted(g) && !calling && (
+            <span className="absolute -right-1 -bottom-1 w-5 h-5 rounded-full bg-[var(--rail)] text-[var(--muted)] flex items-center justify-center pointer-events-none" title="Servidor silenciado">
+              <IconBellOff className="w-3.5 h-3.5" />
+            </span>
+          )}
+        </span>
+      ),
+    });
   };
 
-  // Botão de sala de texto (1.0.6): bolinha de não lido (some em sala
-  // silenciada), botão direito para o menu da sala, marcar como lida
-  // ao abrir a sala.
+  // ---------------------------------------------------------------------
+  // Lista de canais. Canal de voz tem lista própria; as salas de texto só
+  // aparecem também como voz quando o servidor não tem nenhum canal de voz
+  // dedicado (grupos antigos) ou quando alguém está conectado nelas.
+  // ---------------------------------------------------------------------
+  const upcomingEvents = (group.events ?? []).filter((e) => e.startsAt >= Date.now() - 60_000);
+  const isVoiceRoom = (r: Group["rooms"][number]) => r.type === "voice" || r.type === "stage";
+  const hasVoiceRooms = group.rooms.some(isVoiceRoom);
+  const roomVisible = (r: Group["rooms"][number]) =>
+    (!preview || preview.groupId !== group.id || preview.visibleRoomIds.has(r.id)) &&
+    !((group.mySettings?.hideMutedChannels ?? false) && r.muted) &&
+    (roomSearch.trim() === "" || r.name.toLowerCase().includes(roomSearch.trim().toLowerCase()));
+  const visibleRooms = group.rooms.filter(roomVisible);
+  const categoryIds = new Set((group.categories ?? []).map((c) => c.id));
+  const uncategorized = (r: Group["rooms"][number]) => !r.categoryId || !categoryIds.has(r.categoryId);
+  const looseText = visibleRooms.filter((r) => !isVoiceRoom(r) && uncategorized(r));
+  const looseVoice = visibleRooms.filter((r) => (isVoiceRoom(r) ? uncategorized(r) : !hasVoiceRooms || r.voice.length > 0 || voice.voiceRoomId === r.id));
+  const canCreateRoom = (isAdminOf(group) || myServerPerms(group).has("manageChannels")) && (!preview || preview.groupId !== group.id);
+
+  const channelRow = "group/ch w-full min-h-0 h-8 px-2 rounded flex items-center gap-1.5 text-left text-[15px] font-medium transition-colors";
+  const channelIcon = "w-5 h-5 text-[var(--muted)]";
+
+  const openRoomMenu = (e: ReactMouseEvent, r: Group["rooms"][number]) => {
+    e.preventDefault();
+    // Na visualização "ver como cargo" não há gestão de sala.
+    if (preview) return;
+    setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
+  };
+
+  const renderChannelHeader = (o: { label: string; voice?: boolean; open: boolean; onToggle: () => void; onMenu?: (e: ReactMouseEvent) => void }) => (
+    <div className="group/cat flex items-center h-7 mt-4 first:mt-1 pr-1" onContextMenu={o.onMenu}>
+      <button type="button" onClick={o.onToggle} aria-expanded={o.open} className="min-h-0 h-full flex-1 min-w-0 px-0.5 flex items-center gap-0.5 text-left text-xs font-semibold text-[var(--muted)] hover:text-[var(--text)]">
+        {o.open ? <IconChevronDown className="w-3 h-3" /> : <IconChevronRight className="w-3 h-3" />}
+        <span className="truncate">{o.label}</span>
+      </button>
+      {canCreateRoom && (
+        <button type="button" onClick={() => { setNewRoomType(o.voice ? "voice" : "text"); setEditingRoomId(null); setModal("room"); }} title="Criar canal" aria-label={`Criar canal em ${o.label}`} className="min-h-0 w-6 h-6 flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)]">
+          <IconPlus className="w-4 h-4" />
+        </button>
+      )}
+    </div>
+  );
+
   const renderTextRoomButton = (r: Group["rooms"][number]) => {
-    const isCurrent = r.id === room.id;
-    const unread = Boolean(r.unread && !r.muted);
+    const isCurrent = view === "arena" && r.id === room.id;
+    const unread = Boolean(r.unread && !r.muted) && !isCurrent;
+    return (
+      <div key={r.id} className="relative">
+        {unread && <span className="absolute -left-2 top-1/2 -translate-y-1/2 w-1 h-2 rounded-r-full bg-white" title="Mensagens não lidas" />}
+        <button
+          type="button"
+          onClick={() => {
+            setActiveRoomId(r.id);
+            setView("arena");
+            if (r.unread) markRoomReadMut.mutate({ roomId: r.id });
+          }}
+          onContextMenu={(e) => openRoomMenu(e, r)}
+          aria-current={isCurrent ? "true" : undefined}
+          className={`${channelRow} ${isCurrent ? "bg-[var(--selected)] text-white" : unread ? "text-[var(--heading)] hover:bg-[var(--hover)]" : r.muted ? "text-[var(--border-strong)] hover:bg-[var(--hover)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}
+        >
+          {r.isPrivate ? <span title="Canal privado"><IconLock className={channelIcon} /></span> : <IconHash className={channelIcon} />}
+          <span className="truncate flex-1">{r.name}</span>
+          {r.muted && <span title="Canal silenciado"><IconBellOff className="w-3.5 h-3.5" /></span>}
+        </button>
+      </div>
+    );
+  };
+
+  const renderVoiceRoomButton = (r: Group["rooms"][number]) => {
+    const rAllowed = r.myPermissions.includes("connect");
+    const isCurrentVoice = voice.voiceRoomId === r.id;
+    const occupants: Participant[] = isCurrentVoice || (!voice.voiceRoomId && voiceContextRoomId === r.id) ? roomParticipants : r.voice;
+    const isOpen = view === "voice" && voiceViewRoomId === r.id;
+    // Cronômetro da chamada: só com o início real vindo do servidor.
+    const callStartedAt = isCurrentVoice ? voice.voiceStartedAt : (r.voiceStartedAt ?? null);
+    return (
+      <div key={r.id}>
+        <div className="group/vc relative">
+          <button
+            type="button"
+            disabled={!rAllowed}
+            onClick={() => {
+              // Palco tem o painel de oradores no chat da sala.
+              if (r.type === "stage" && !isCurrentVoice) {
+                setSelectedVoiceRoomId(r.id);
+                setActiveRoomId(r.id);
+                setView("arena");
+                return;
+              }
+              // Um clique entra na voz e abre a tela da chamada. Quem já
+              // está no canal só abre a tela.
+              openVoiceView(r.id);
+              if (!isCurrentVoice) joinVoiceRoom(r.id);
+            }}
+            onContextMenu={(e) => openRoomMenu(e, r)}
+            title={rAllowed ? (isCurrentVoice ? "Você está neste canal" : "Clique para entrar") : "Sem permissão para conectar neste canal"}
+            aria-label={`Canal de voz ${r.name}${occupants.length > 0 ? `, ${occupants.length} na voz` : ""}`}
+            className={`${channelRow} disabled:opacity-50 ${isOpen ? "bg-[var(--selected)] text-white" : isCurrentVoice ? "text-white hover:bg-[var(--hover)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}
+          >
+            {r.isPrivate && occupants.length === 0 ? <IconLock className={channelIcon} /> : r.type === "stage" ? <IconStage className={occupants.length > 0 ? "w-5 h-5 text-[var(--ok)]" : channelIcon} /> : <IconSpeaker className={occupants.length > 0 ? "w-5 h-5 text-[var(--ok)]" : channelIcon} />}
+            <span className="truncate flex-1">{r.name}</span>
+            {callStartedAt !== null && occupants.length > 0 && <span className="group-hover/vc:invisible"><VoiceCallTimer startedAt={callStartedAt} /></span>}
+          </button>
+          {rAllowed && (
+            <button
+              type="button"
+              onClick={() => { setActiveRoomId(r.id); setView("arena"); }}
+              title="Abrir o chat do canal"
+              aria-label={`Abrir o chat de ${r.name}`}
+              className="absolute right-1 top-1 w-6 h-6 min-h-0 flex items-center justify-center text-[var(--muted)] hover:text-white opacity-0 group-hover/vc:opacity-100 focus-visible:opacity-100"
+            >
+              <IconChat className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+        {occupants.length > 0 && (
+          <div className="ml-7 pb-1.5" role="list" aria-label={`Na voz em ${r.name}`}>
+            {occupants.map((p) => {
+              const isMe = isCurrentVoice && p.peerId === voice.peerId;
+              const muted = isMe ? voice.muted : p.muted;
+              const deafened = isMe ? voice.deafened : Boolean(p.deafened);
+              const member = memberForParticipant(p);
+              const name = member ? displayNameOf(member) : p.displayName;
+              const src = voiceAvatarSrc(isMe ? profile.avatarUrl : (member?.avatarUrl ?? null), member?.userId ?? p.userId ?? p.peerId);
+              const conn = isCurrentVoice && !isMe ? voice.peerConnStates[p.peerId] : undefined;
+              return (
+                <WhileSpeaking key={p.peerId} store={voice.speaking} id={isCurrentVoice && !muted ? p.peerId : null}>{(speakingNow) => (
+                <div
+                  role="listitem"
+                  data-voice-user={name}
+                  data-speaking={speakingNow ? "1" : "0"}
+                  className={`h-8 px-2 rounded flex items-center gap-2 text-sm hover:bg-[var(--hover)] ${speakingNow ? "text-white" : "text-[var(--muted)] hover:text-[var(--text)]"} [--icon-cut:var(--surface-2)]`}
+                  onDoubleClick={isCurrentVoice && p.sharing ? () => watchMemberScreen(p.peerId) : undefined}
+                  title={p.sharing ? "Ao vivo: dois cliques para assistir" : conn ? peerConnLabel(conn) : undefined}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    if (member) openUserMenu(member, e.clientX, e.clientY, group.id);
+                  }}
+                >
+                  {src ? (
+                    <img src={src} alt="" className={`w-6 h-6 rounded-full object-cover shrink-0 ${speakingNow ? "speaking-ring-sm" : ""}`} />
+                  ) : (
+                    <span className={`w-6 h-6 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-xs shrink-0 ${speakingNow ? "speaking-ring-sm" : ""}`}>{p.displayName.charAt(0).toUpperCase()}</span>
+                  )}
+                  <span className="truncate flex-1">{name}</span>
+                  {conn && conn.connection !== "connected" && <span className={`w-2 h-2 rounded-full shrink-0 ${peerConnDotClass(conn)}`} />}
+                  {p.video && <span title="Câmera ligada"><IconVideo className="w-4 h-4" /></span>}
+                  {muted && <span title="Microfone silenciado"><IconMicOff className="w-4 h-4" /></span>}
+                  {deafened && <span title="Áudio desativado"><IconHeadphonesOff className="w-4 h-4" /></span>}
+                  {p.sharing && <span className="px-1.5 h-4 rounded-full bg-[var(--danger)] text-white text-[10px] font-bold leading-4 shrink-0">AO VIVO</span>}
+                </div>
+                )}</WhileSpeaking>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderChannelList = () => (
+    <section className="px-2 pb-4 flex flex-col min-h-0 flex-1 overflow-y-auto custom-scroll" aria-label="Canais do grupo">
+      <div className="py-2 border-b border-[var(--border)] space-y-0.5">
+        <button type="button" onClick={() => setEventsOpen((v) => !v)} aria-expanded={eventsOpen} className={`${channelRow} text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]`}>
+          <IconCalendar className={channelIcon} />
+          <span className="flex-1">Eventos</span>
+          {upcomingEvents.length > 0 && <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--danger)] text-white text-[11px] font-bold leading-4 text-center">{upcomingEvents.length}</span>}
+        </button>
+        {eventsOpen && renderEventsSection()}
+      </div>
+      {(group.rooms.length > 12 || roomSearch !== "") && (
+        <div className="relative mt-2 shrink-0">
+          <IconSearch className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--muted)]" />
+          <input type="text" value={roomSearch} onChange={(e) => setRoomSearch(e.target.value)} placeholder="Buscar canal" aria-label="Buscar canal" className="w-full min-h-0 h-7 bg-[var(--rail)] rounded pl-7 pr-2 text-sm placeholder:text-[var(--muted)] outline-none" />
+        </div>
+      )}
+      {(looseText.length > 0 || canCreateRoom) && renderChannelHeader({ label: "Canais de texto", open: roomsOpen, onToggle: () => setRoomsOpen((v) => !v) })}
+      {roomsOpen ? <div className="space-y-0.5">{looseText.map(renderTextRoomButton)}</div> : looseText.filter((r) => r.id === room.id).map(renderTextRoomButton)}
+      {looseVoice.length > 0 && renderChannelHeader({ label: "Canais de voz", voice: true, open: voiceRoomsOpen, onToggle: () => setVoiceRoomsOpen((v) => !v) })}
+      <div className="space-y-0.5">{(voiceRoomsOpen ? looseVoice : looseVoice.filter((r) => r.voice.length > 0 || r.id === voice.voiceRoomId)).map(renderVoiceRoomButton)}</div>
+      {(group.categories ?? []).map((c) => {
+        const open = categoriesOpen[c.id] ?? true;
+        // Canal de voz dedicado fica na categoria dele; categoria vazia
+        // também aparece, senão parece que a criação falhou.
+        const inside = visibleRooms.filter((r) => r.categoryId === c.id);
+        const text = inside.filter((r) => !isVoiceRoom(r));
+        const voices = inside.filter(isVoiceRoom);
+        return (
+          <div key={c.id}>
+            {renderChannelHeader({
+              label: c.name,
+              open,
+              onToggle: () => {
+                setCategoriesOpen((prev) => ({ ...prev, [c.id]: !open }));
+                // Colapso sincronizado: os outros aparelhos veem o mesmo.
+                setCategoryCollapsedMut.mutate({ groupId: group.id, categoryId: c.id, collapsed: open });
+              },
+              onMenu: (e) => {
+                e.preventDefault();
+                if (canManageChannelsOf(group)) setCategoryMenu({ x: e.clientX, y: e.clientY, groupId: group.id, categoryId: c.id, categoryName: c.name });
+              },
+            })}
+            <div className="space-y-0.5">
+              {(open ? text : text.filter((r) => r.unread && !r.muted)).map(renderTextRoomButton)}
+              {(open ? voices : voices.filter((r) => r.voice.length > 0 || r.id === voice.voiceRoomId)).map(renderVoiceRoomButton)}
+            </div>
+          </div>
+        );
+      })}
+    </section>
+  );
+
+  const serverMenuItem = "w-full min-h-0 h-8 px-2 rounded-sm flex items-center justify-between gap-2 text-left text-sm font-medium text-[var(--dim)] hover:bg-[var(--accent)] hover:text-white";
+
+  // Painel do rodapé: voz conectada e a barra do usuário.
+  const footBtn = (o: { label: string; title?: string; onClick: () => void; icon: ReactNode; red?: boolean }) => (
+    <button
+      type="button"
+      onClick={o.onClick}
+      title={o.title ?? o.label}
+      aria-label={o.label}
+      className={`w-8 h-8 min-h-0 rounded flex items-center justify-center hover:bg-[var(--hover)] ${o.red ? "text-[var(--danger)]" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
+    >
+      {o.icon}
+    </button>
+  );
+  const renderVoicePanel = () => {
+    if (!voice.voiceRoomId) return null;
+    const inPrivateCall = !voicePanelRoom;
+    const place = voicePanelRoom ? `${voicePanelRoom.roomName} / ${voicePanelRoom.groupName}` : "Chamada privada";
+    const quick = "flex-1 h-8 min-h-0 rounded flex items-center justify-center transition-colors";
+    const ms = voice.voicePing?.ms ?? null;
+    return (
+      <div className="bg-[var(--panel)] border-b border-[var(--border)] p-2 space-y-2 [--icon-cut:var(--panel)]" aria-label="Voz conectada">
+        <div className="flex items-center gap-1">
+          <button type="button" onClick={() => { if (!inPrivateCall && voice.voiceRoomId) openVoiceView(voice.voiceRoomId); }} title={place} className="min-w-0 flex-1 min-h-0 text-left px-1 group/vp">
+            <span className="flex items-center gap-1.5 text-sm font-semibold text-[var(--ok)] leading-5 whitespace-nowrap">
+              <VoicePingMeter ping={voice.voicePing} />
+              Voz conectada
+            </span>
+            <span className="block text-xs text-[var(--dim)] truncate group-hover/vp:underline">{place}{ms !== null ? `, ${ms} ms` : ""}</span>
+          </button>
+          {footBtn({
+            label: voice.noiseMode === "off" ? "Ligar supressão de ruído" : "Desligar supressão de ruído",
+            title: voice.noiseMode === "rnnoise" ? "Supressão de ruído ligada (RNNoise)" : voice.noiseMode === "webrtc" ? "Supressão de ruído ligada (padrão do navegador)" : "Supressão de ruído desligada",
+            onClick: voice.toggleNoiseReduction,
+            icon: voice.noiseMode === "off" ? <IconNoiseOff /> : <IconNoise />,
+          })}
+          {footBtn({ label: "Desconectar da voz", title: "Desconectar", onClick: () => void voice.leave(), icon: <IconHangup /> })}
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => void voice.toggleVideo()}
+            title={voice.videoOn ? "Desligar a câmera" : "Ligar a câmera"}
+            aria-label={voice.videoOn ? "Desligar câmera no painel" : "Ligar câmera no painel"}
+            aria-pressed={voice.videoOn}
+            className={`${quick} ${voice.videoOn ? "bg-[var(--ok)] text-white" : "bg-[var(--surface-3)] hover:bg-[var(--border-strong)] [--icon-cut:var(--surface-3)]"}`}
+          >
+            {voice.videoOn ? <IconVideo /> : <IconVideoOff />}
+          </button>
+          <button
+            type="button"
+            onClick={() => void voice.toggleShare()}
+            title={voice.sharing ? "Parar de transmitir" : "Compartilhar sua tela (Ctrl+Shift+S)"}
+            aria-label={voice.sharing ? "Encerrar transmissão no painel" : "Transmitir tela no painel"}
+            aria-pressed={voice.sharing}
+            className={`${quick} ${voice.sharing ? "bg-[var(--ok)] text-white" : "bg-[var(--surface-3)] hover:bg-[var(--border-strong)]"}`}
+          >
+            {voice.sharing ? <IconScreenStop /> : <IconScreen />}
+          </button>
+        </div>
+      </div>
+    );
+  };
+  const renderUserPanel = () => {
+    const src = resolveAvatarUrl(profile.avatarUrl) ?? defaultAvatarUrlForUser(account.id);
+    return (
+      <div className="h-[52px] bg-[var(--panel)] px-2 flex items-center gap-1 [--icon-cut:var(--panel)]">
+        <button type="button" onClick={openOwnProfile} title="Seu perfil e status" aria-label="Ver seu perfil" className="min-w-0 flex-1 h-10 min-h-0 px-0.5 rounded flex items-center gap-2 text-left hover:bg-[var(--hover)]">
+          <span className="relative shrink-0">
+            {src ? (
+              <WhileSpeaking store={voice.speaking} id={voice.voiceRoomId && !voice.muted ? voice.peerId : null}>
+                {(on) => <img src={src} alt="" className={`w-8 h-8 rounded-full object-cover ${on ? "speaking-ring-sm" : ""}`} />}
+              </WhileSpeaking>
+            ) : (
+              <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-white flex items-center justify-center text-sm font-semibold">{account.displayName.charAt(0).toUpperCase()}</span>
+            )}
+            <span className="absolute -right-0.5 -bottom-0.5 [--surface-2:var(--panel)] leading-none"><StatusDot status={profile.status} /></span>
+          </span>
+          <span className="min-w-0">
+            <span className="block text-sm font-semibold text-[var(--heading)] leading-[18px] truncate" style={nameStyleCss(parseNameStyle(profile.nameStyle))}>{account.displayName}</span>
+            <span className="block text-xs text-[var(--dim)] leading-4 truncate" title={profile.statusText ?? undefined}>{voice.voiceRoomId ? "Em voz" : profile.statusText || (profile.status === "idle" ? "Ausente" : profile.status === "dnd" ? "Não perturbe" : profile.status === "invisible" ? "Invisível" : "Online")}</span>
+          </span>
+        </button>
+        {footBtn({ label: voice.muted ? "Ativar microfone no painel" : "Silenciar microfone no painel", title: voice.muted ? "Ativar microfone (Ctrl+M)" : "Silenciar (Ctrl+M)", onClick: voice.toggleMute, icon: voice.muted ? <IconMicOff /> : <IconMic />, red: voice.muted })}
+        {footBtn({ label: voice.deafened ? "Voltar a ouvir no painel" : "Ensurdecer no painel", title: voice.deafened ? "Ativar áudio" : "Desativar áudio", onClick: voice.toggleDeafen, icon: voice.deafened ? <IconHeadphonesOff /> : <IconHeadphones />, red: voice.deafened })}
+        {footBtn({ label: "Configurações do sistema", title: "Configurações de usuário", onClick: () => openSettings(isDesktopApp() ? "general" : "account"), icon: <IconGear /> })}
+      </div>
+    );
+  };
+
+  // ---------------------------------------------------------------------
+  // Tela da chamada: palco (transmissão ampliada), blocos da grade e a barra
+  // de controles. Tudo em cima de fundo preto, como no Discord.
+  // ---------------------------------------------------------------------
+  const watchTile = (peerId: string) => {
+    voice.selectRemoteScreen(peerId === voice.peerId ? null : peerId);
+    setFocusPeerId(null);
+    setVoiceViewMode("focused");
+  };
+  const screenOut = voice.deafened || screenMuted ? 0 : screenVolume / 100;
+  const callBadge = "h-6 px-1.5 rounded flex items-center gap-1 text-xs font-semibold leading-none shrink-0";
+  const renderLiveBadges = (peerId: string) => {
+    const viewers = streamViewersOf(peerId);
+    const quality = streamQualityOf(peerId);
+    return (
+      <span className="flex items-center gap-1">
+        {quality && <span className={`${callBadge} bg-black/60 text-white`}>{quality}</span>}
+        {viewers > 0 && (
+          <span className={`${callBadge} bg-black/60 text-white tabular-nums`} title={`${viewers} ${viewers === 1 ? "pessoa assistindo" : "pessoas assistindo"} (limite: 50)`}>
+            <IconEye className="w-3.5 h-3.5" /> {viewers}
+          </span>
+        )}
+        <span className={`${callBadge} bg-[var(--danger)] text-white`}>AO VIVO</span>
+      </span>
+    );
+  };
+
+  // Bloco de uma transmissão. Só a que está selecionada toca o áudio.
+  const renderScreenTile = (s: (typeof screenTiles)[number], size: string) => {
+    const main = s.peerId === displayedSharerPeerId;
+    const first = s.name.split(" ")[0] || s.name;
     return (
       <button
-        key={r.id}
+        key={`screen-${s.peerId}`}
         type="button"
-        onClick={() => {
-          setActiveRoomId(r.id);
-          setView("arena");
-          if (r.unread) markRoomReadMut.mutate({ roomId: r.id });
-        }}
+        onClick={() => watchTile(s.peerId)}
         onContextMenu={(e) => {
+          if (s.mine || !main) return;
           e.preventDefault();
-          // Na visualização "ver como cargo" não há gestão de sala.
-          if (preview) return;
-          setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
+          setScreenCtxMenu({ x: e.clientX, y: e.clientY });
         }}
-        className={`w-full text-left px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded text-base flex items-center gap-1.5 transition ${isCurrent ? "bg-[#404249] text-white font-medium" : "text-[#949ba4] hover:bg-[#35373c] hover:text-[#dbdee1]"}`}
+        title="Ampliar a transmissão"
+        aria-label={s.mine ? "Ampliar a sua transmissão" : `Ampliar a transmissão de ${first}`}
+        data-call-tile="screen"
+        className={`relative aspect-video rounded-lg overflow-hidden bg-[#1e1f22] text-left ${size}`}
       >
-        <span className="text-[var(--dim)]">{r.isPrivate ? "🔒" : "#"}</span>
-        <span className="truncate flex-1">{r.name}</span>
-        {r.muted && <span className="text-[10px] shrink-0" title="Sala silenciada">🔇</span>}
-        {unread && <span className="w-2 h-2 rounded-full shrink-0 bg-[var(--accent)]" title="Mensagens não lidas" />}
+        <StreamVideo
+          stream={s.stream}
+          muted={s.mine || !main}
+          volume={screenOut}
+          paused={!s.mine && streamHeldOf(s.peerId)}
+          applySink={voice.applyOutputSink}
+          className="w-full h-full object-contain"
+          label={s.mine ? "Sua transmissão de tela" : `Transmissão de ${first}`}
+        />
+        <span className="absolute right-2 top-2">{renderLiveBadges(s.peerId)}</span>
+        <span className="absolute left-2 bottom-2 max-w-[calc(100%-16px)] h-7 px-2 rounded bg-black/60 text-white text-sm font-medium flex items-center gap-1.5">
+          <IconScreen className="w-4 h-4" />
+          <span className="truncate">{s.mine ? "Sua tela" : first}</span>
+        </span>
+        {streamHeldOf(s.peerId) && (
+          <span className="absolute inset-x-0 top-0 px-2 py-1.5 bg-black/70 text-xs text-amber-200">
+            {s.mine ? "Janela minimizada: quem assiste vê o último quadro" : "Transmissão pausada, a janela foi minimizada"}
+          </span>
+        )}
       </button>
     );
   };
 
-  // Faixa de voz (1.0.12): usada no chat e na view "Voz & Tela". `labeled`
-  // mostra os botões com texto (Mudo / Ensurdecer / Compartilhar tela /
-  // Vídeo / Sair da voz), como no mockup Clean. O botão "Transmitir tela"
-  // aparece rotulado ANTES de entrar na voz e transmite sem voz (sessão
-  // de compartilhamento) quando o SFU está configurado.
-  const renderVoiceBar = (vRoomId: string, labeled: boolean) => {
-    const vInVoice = voice.voiceRoomId === vRoomId;
-    const vParticipants = vInVoice
-      ? voice.participants
-      : (group.rooms.find((r) => r.id === vRoomId)?.voice ?? []);
+  // Bloco de uma pessoa: câmera ou avatar, anel verde quando fala, nome
+  // embaixo com microfone e fone.
+  const renderPersonTile = (pp: Participant, size: string, big = false) => {
+    const isMe = pp.peerId === voice.peerId;
+    const live = voiceViewLive && Boolean(voice.voiceRoomId);
+    const muted = isMe ? voice.muted : pp.muted;
+    const deafened = isMe ? voice.deafened : Boolean(pp.deafened);
+    const cam = isMe ? (voice.videoOn ? voice.localVideoStream : null) : (voice.remoteCameras.find((c) => c.peerId === pp.peerId)?.stream ?? null);
+    const pm = memberForParticipant(pp);
+    const pName = isMe ? account.displayName : pm ? displayNameOf(pm) : pp.displayName;
+    const src = voiceAvatarSrc(isMe ? profile.avatarUrl : (pm?.avatarUrl ?? null), isMe ? account.id : (pm?.userId ?? pp.userId ?? pp.peerId));
+    const conn = isMe || !live ? undefined : voice.peerConnStates[pp.peerId];
+    const hiddenScreen = pp.sharing && !isMe && !screenTiles.some((s) => s.peerId === pp.peerId);
     return (
-      <>
-              {/* Linked voice bar */}
-              {allowed && (
-                <div className="rounded-xl p-2.5 border border-[var(--border)] bg-black/40 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${vInVoice ? "bg-[var(--accent)] animate-pulse" : "bg-zinc-500"}`} title={vInVoice ? "Você está na voz desta sala" : "Voz desta sala"} />
-                    <div className="flex items-center gap-2 flex-wrap">
-                      {vParticipants.length === 0 ? (
-                        <span className="text-xs text-[var(--muted)]">Ninguém na chamada ainda</span>
-                      ) : (
-                        vParticipants.map((p) => {
-                          const isMe = p.peerId === voice.peerId;
-                          const pMember = isMe ? null : memberForParticipant(p);
-                          const pName = pMember ? displayNameOf(pMember) : p.displayName;
-                          return (
-                            <div
-                              key={p.peerId}
-                              className="relative flex items-center gap-1.5 px-2 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-xs"
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                if (pMember) openUserMenu(pMember, e.clientX, e.clientY, group.id);
-                              }}
-                            >
-                              {(() => {
-                                // Miniatura da voz (1.0.15): foto do membro
-                                // ou própria, senão avatar padrão por id
-                                // quando o peão é o fallback 👤.
-                                const vSrc = voiceAvatarSrc(isMe ? profile.avatarUrl : (pMember?.avatarUrl ?? null), isMe ? account.id : (pMember?.userId ?? p.userId ?? p.peerId));
-                                return (
-                                  <WhileSpeaking store={voice.speaking} id={vInVoice && !p.muted ? p.peerId : null}>
-                                    {(speakingNow) => vSrc ? (
-                                      <img src={vSrc} alt="" className={`w-5 h-5 rounded-full object-cover shrink-0 ${speakingNow ? "speaking-ring" : ""}`} />
-                                    ) : (
-                                      <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] ${speakingNow ? "speaking-ring" : ""}`}>👤</span>
-                                    )}
-                                  </WhileSpeaking>
-                                );
-                              })()}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  // Go Live — duplo clique em quem transmite
-                                  // ASSISTE à transmissão; clique simples
-                                  // abre o perfil (com atraso de 220 ms
-                                  // para o duplo não abrir o perfil).
-                                  if (p.sharing) {
-                                    if (memberClickTimerRef.current) {
-                                      window.clearTimeout(memberClickTimerRef.current);
-                                      memberClickTimerRef.current = null;
-                                      watchMemberScreen(p.peerId);
-                                      return;
-                                    }
-                                    memberClickTimerRef.current = window.setTimeout(() => {
-                                      memberClickTimerRef.current = null;
-                                      if (pMember) setProfileMember(pMember);
-                                    }, 220);
-                                    return;
-                                  }
-                                  if (pMember) setProfileMember(pMember);
-                                }}
-                                title={p.sharing ? `Ver perfil de ${pName} (duplo clique assiste à transmissão)` : `Ver perfil de ${pName}`}
-                                className="font-medium hover:underline underline-offset-2"
-                              >
-                                {isMe ? "Você" : pName.split(" ")[0]}
-                              </button>
-                              {p.sharing && (
-                                <span className="text-[10px] text-[#c9cdfb]">
-                                  🖥️ ao vivo
-                                  {(() => {
-                                    const viewers = isMe
-                                      ? voice.shareViewers
-                                      : (voice.remoteStreamMeta[p.peerId]?.viewers ?? 0);
-                                    return viewers > 0 ? ` · 👁 ${viewers}` : "";
-                                  })()}
-                                </span>
-                              )}
-                              {/* Fechei a live só para mim: o transmissor
-                                  continua ao vivo — este botão volta a
-                                  assistir (na voz o palco remonta; fora
-                                  dela, abre a conexão de espectador). */}
-                              {p.sharing && closedScreen?.peerId === p.peerId && (
-                                <button
-                                  type="button"
-                                  onClick={watchScreenAgain}
-                                  title="Voltar a assistir à transmissão desta pessoa"
-                                  aria-label="Assistir transmissão"
-                                  className="px-1.5 py-0.5 rounded bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-[10px] font-bold shrink-0"
-                                >
-                                  ▶ Assistir transmissão
-                                </button>
-                              )}
-                              {p.muted && (
-                                <span className="shrink-0 inline-flex items-center justify-center text-rose-400" title="Microfone mutado">
-                                  <MicOffIcon className="w-3 h-3" />
-                                </span>
-                              )}
-                              {!isMe && vInVoice && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => setVolumeFor(volumeFor === p.displayName ? null : p.displayName)}
-                                    title={`Volume de ${p.displayName} (0–200%)`}
-                                    aria-label={`Volume de ${p.displayName}`}
-                                    className="px-1 rounded hover:bg-white/10"
-                                  >
-                                    {(voice.peerMuted[p.displayName] ?? false) ? "🔇" : "🔊"}
-                                  </button>
-                                  {volumeFor === p.displayName && (
-                                    <div className="absolute left-0 top-full mt-1.5 z-40 w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] shadow-2xl p-3">
-                                      <p className="text-xs font-bold truncate">🔊 {p.displayName}</p>
-                                      <p className="text-[11px] text-[var(--dim)] mt-0.5">
-                                        Volume só desta pessoa: {voice.peerVolumes[p.displayName] ?? 100}% (100% = normal; até 200% amplifica).
-                                      </p>
-                                      <input
-                                        type="range"
-                                        min={0}
-                                        max={200}
-                                        step={5}
-                                        value={voice.peerVolumes[p.displayName] ?? 100}
-                                        onChange={(e) => voice.setPeerVolume(p.displayName, Number(e.target.value))}
-                                        aria-label={`Volume de ${p.displayName}`}
-                                        className="w-full mt-2"
-                                      />
-                                      <div className="flex items-center justify-between gap-2 mt-1.5">
-                                        <button
-                                          type="button"
-                                          onClick={() => voice.togglePeerMute(p.displayName)}
-                                          className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-semibold text-left"
-                                        >
-                                          {(voice.peerMuted[p.displayName] ?? false) ? "🔇 Silenciado — clicar para ouvir" : "🔊 Silenciar só esta pessoa"}
-                                        </button>
-                                        <button type="button" onClick={() => setVolumeFor(null)} className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] shrink-0">
-                                          Fechar
-                                        </button>
-                                      </div>
-                                    </div>
-                                  )}
-                                </>
-                              )}
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                    {!vInVoice ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => joinVoiceRoom(vRoomId)}
-                          disabled={voice.joining}
-                          title="Entrar na voz desta sala — o navegador vai pedir permissão para usar o microfone"
-                          className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
-                        >
-                          {voice.joining ? "🎙️ Entrando…" : "🎙️ Entrar"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void voice.toggleShare(vRoomId)}
-                          disabled={voice.joining}
-                          title="Transmitir a tela desta sala sem entrar na voz (sessão de compartilhamento — o SFU precisa estar configurado)"
-                          aria-label="Transmitir tela sem entrar na voz"
-                          className="px-3 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] hover:bg-white/10 text-[var(--text)] font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
-                        >
-                          🖥️ Transmitir tela
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={voice.toggleMute}
-                          title={voice.muted ? "Microfone mutado — clique para ativar (Ctrl+M)" : "Silenciar microfone (Ctrl+M)"}
-                          aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"}
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.muted ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                        >
-                          {voice.muted ? "🔇" : "🎙️"}{labeled ? " Mudo" : ""}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={voice.toggleDeafen}
-                          title={voice.deafened ? "Ensurdecido — clique para voltar a ouvir" : "Ensurdecer (não ouvir ninguém)"}
-                          aria-label={voice.deafened ? "Voltar a ouvir" : "Ensurdecer"}
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.deafened ? "bg-rose-500/20 text-rose-300 border-rose-500/30" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                        >
-                          {voice.deafened ? "🔕" : "🔊"}{labeled ? " Ensurdecer" : ""}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void voice.toggleShare(vRoomId)}
-                          title={voice.sharing ? `Transmitindo tela${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela (Ctrl+Shift+S) — no navegador, escolha a tela inteira ou só a janela do jogo; no app, escolha no seletor"}
-                          aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela"}
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.sharing ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                        >
-                          {labeled ? (voice.sharing ? "🖥️ Parar tela" : "🖥️ Compartilhar tela") : "🖥️"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void voice.toggleVideo(vRoomId)}
-                          title={voice.videoOn ? "Câmera ligada — clique para desligar" : "Ligar a câmera (vídeo pelo SFU LiveKit)"}
-                          aria-label={voice.videoOn ? "Desligar câmera" : "Ligar câmera"}
-                          className={`px-2 py-1.5 rounded-lg text-xs font-medium border ${voice.videoOn ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)]"}`}
-                        >
-                          {labeled ? (voice.videoOn ? "📹 Vídeo ligado" : "📹 Vídeo") : "📹"}
-                        </button>
-                        <button type="button" onClick={() => void voice.leave()} title="Sair da voz" aria-label="Sair da voz" className="px-2 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
-                          {labeled ? "🚪 Sair da voz" : "🚪"}
-                        </button>
-                      </>
-                    )}
-                    {/* Activities (Fase 4): menu com as atividades dos bots
-                        instalados no grupo; lançar abre o painel com iframe. */}
-                    <div className="relative">
-                      <button
-                        type="button"
-                        onClick={() => setActivityMenuOpen((v) => !v)}
-                        title="Atividades — abrir um app dentro do FinFo"
-                        aria-label="Atividades"
-                        className="px-2 py-1.5 rounded-lg text-xs font-medium border bg-[var(--surface-2)] border-[var(--border)]"
-                      >
-                        🎮
-                      </button>
-                      {activityMenuOpen && (
-                        <div className="absolute right-0 top-full mt-1.5 z-40 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] shadow-2xl p-2">
-                          <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Atividades</p>
-                          {groupActivities.length === 0 ? (
-                            <p className="px-2 py-1.5 text-xs text-[var(--dim)] leading-relaxed">
-                              Nenhuma atividade neste grupo. Instale o bot de uma aplicação com atividade (Portal do Desenvolvedor).
-                            </p>
-                          ) : (
-                            groupActivities.map((a) => (
-                              <button key={a.id} type="button" onClick={() => launchActivity(a)} className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/5">
-                                <span className="block text-xs font-bold">🎮 {a.name}</span>
-                                <span className="block text-[11px] text-[var(--dim)]">
-                                  {a.appName}
-                                  {a.description ? ` — ${a.description}` : ""}
-                                </span>
-                              </button>
-                            ))
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-      </>
+      <WhileSpeaking key={`person-${pp.peerId}`} store={voice.speaking} id={live && !muted ? pp.peerId : null}>{(speakingNow) => (
+      <div
+        data-call-tile="person"
+        data-speaking={speakingNow ? "1" : "0"}
+        className={`relative aspect-video rounded-lg overflow-hidden flex items-center justify-center ${size}`}
+        style={{ backgroundColor: callTileColor(pm?.userId ?? pp.userId ?? pp.displayName) }}
+        onClick={() => {
+          setFocusPeerId(pp.peerId);
+          setVoiceViewMode(voiceViewMode === "focused" && focusPeerId === pp.peerId ? "grid" : "focused");
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (pm) openUserMenu(pm, e.clientX, e.clientY, group.id);
+        }}
+        title={conn ? peerConnLabel(conn) : undefined}
+      >
+        {cam ? (
+          <StreamVideo stream={cam} muted className={`w-full h-full ${big ? "object-contain bg-black" : "object-cover"} ${isMe ? "-scale-x-100" : ""}`} label={isMe ? "Sua câmera" : `Câmera de ${pName}`} />
+        ) : src ? (
+          <img src={src} alt="" className={`rounded-full object-cover ${big ? "w-32 h-32" : "w-[22%] min-w-10 max-w-20"} aspect-square`} />
+        ) : (
+          <span className={`rounded-full bg-black/25 flex items-center justify-center ${big ? "w-32 h-32 text-6xl" : "w-[22%] min-w-10 max-w-20 aspect-square text-3xl"}`}>{pp.displayName.charAt(0).toUpperCase()}</span>
+        )}
+        {speakingNow && <span className="absolute inset-0 rounded-lg pointer-events-none shadow-[inset_0_0_0_3px_var(--ok),inset_0_0_0_5px_#000]" aria-hidden="true" />}
+        {hiddenScreen && (
+          <span className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center gap-2 p-2">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                watchScreenAgain();
+                watchTile(pp.peerId);
+              }}
+              aria-label={`Assistir à transmissão de ${pName}`}
+              className="px-4 rounded-full bg-white/15 hover:bg-white/25 text-white text-sm font-semibold"
+            >
+              Assistir transmissão
+            </button>
+          </span>
+        )}
+        {hiddenScreen && <span className="absolute right-2 top-2">{renderLiveBadges(pp.peerId)}</span>}
+        {conn && conn.connection !== "connected" && (
+          <span className="absolute left-2 top-2 h-6 px-2 rounded bg-black/60 text-xs text-amber-200 flex items-center">
+            {conn.connection === "failed" ? "Sem conexão, tentando de novo" : "Conectando"}
+          </span>
+        )}
+        <span className="absolute left-2 bottom-2 max-w-[calc(100%-16px)] h-7 px-2 rounded bg-black/60 text-white text-sm font-medium flex items-center gap-1.5 [--icon-cut:#111]">
+          {deafened ? (
+            <span title="Áudio desativado"><IconHeadphonesOff className="w-4 h-4 text-[var(--danger-soft)]" /></span>
+          ) : muted ? (
+            <span title="Microfone silenciado"><IconMicOff className="w-4 h-4 text-[var(--danger-soft)]" /></span>
+          ) : null}
+          <span className="truncate">{pName}</span>
+        </span>
+      </div>
+      )}</WhileSpeaking>
     );
   };
 
-  // Palco da transmissão (1.0.12): usado no chat e na view "Voz &
-  // Tela". O título mostra a sala DE VOZ ativa (stageRoomName), não a
-  // sala de texto selecionada.
-  // Go Live — o menu da engrenagem (qualidade, Alterar janela,
-  // Encerrar) é o ShareGearMenuPortal, em portal no document.body
-  // (ver acima): dentro do .pip-box/.stage-box com overflow-hidden
-  // ele era cortado. Só quem transmite vê.
-
-  const renderStage = () => {
+  // Quem só transmite ou só liga a câmera, sem entrar na voz.
+  const renderShareOnlyTile = (ss: (typeof gridShareOnly)[number], size: string) => {
+    const isMe = ss.peerId === voice.peerId;
+    const cam = ss.kind !== "video" ? null : isMe ? voice.localVideoStream : (voice.remoteCameras.find((c) => c.peerId === ss.peerId)?.stream ?? null);
     return (
-      <>
-            {/* Screen share stage (Clean 1.0.9) — compacto por padrão
-                (300px), contido no centro (máx. 880px) e sem cobrir o
-                chat: o chat continua usável embaixo. Minimizar docka a
-                tela num PiP no canto; ⛶ abre em tela cheia. */}
-            {/* Go Live — live fechada só para mim (prévia desligada ou
-                ✕): o palco some, mas o espectador precisa de um
-                caminho visível para voltar a assistir. O botão
-                "Assistir transmissão" da barra de voz só existe na
-                view "Voz & Tela" — no chat não havia nada além do
-                duplo clique escondido no nome. Esta faixa ocupa o
-                lugar do palco nas duas views. */}
-            {!voice.sharing && screenClosedForMe && remoteSharer && allowed && (
-              <div className="mx-3 mt-3 w-[calc(100%-24px)] max-w-[880px] self-center rounded-xl border border-[var(--border)] bg-zinc-950 shrink-0 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs min-w-0">
-                  <span className="px-1.5 py-px rounded bg-[#f23f43] text-white text-[10px] font-bold uppercase tracking-wide shrink-0">AO VIVO</span>
-                  <span className="font-semibold truncate min-w-0">{remoteSharer.displayName} está transmitindo em &quot;{stageRoomName}&quot;</span>
-                </div>
+      <div key={ss.sessionId} data-call-tile="share" className={`relative aspect-video rounded-lg overflow-hidden flex items-center justify-center ${size}`} style={{ backgroundColor: callTileColor(ss.userId) }}>
+        {cam ? (
+          <StreamVideo stream={cam} muted className="w-full h-full object-cover" label={isMe ? "Sua câmera" : `Câmera de ${ss.displayName}`} />
+        ) : (
+          <IconScreen className="w-10 h-10 text-white/70" />
+        )}
+        <span className="absolute left-2 bottom-2 max-w-[calc(100%-16px)] h-7 px-2 rounded bg-black/60 text-white text-sm font-medium flex items-center">
+          <span className="truncate">{ss.displayName} (sem voz)</span>
+        </span>
+      </div>
+    );
+  };
+
+  const pipBtn = "w-7 h-7 min-h-0 rounded flex items-center justify-center text-white/80 hover:text-white hover:bg-white/20";
+  const stageBtn = "w-9 h-9 min-h-0 rounded-md flex items-center justify-center text-white/80 hover:text-white hover:bg-white/15";
+  // Palco: a transmissão ampliada. O nome, o volume e os botões ficam por
+  // cima do vídeo e somem quando o mouse para.
+  const renderStage = () => {
+    const show = stageHot || stageMenuOpen || screenHelpOpen;
+    const fade = `transition-opacity duration-150 ${show ? "opacity-100" : "opacity-0 focus-within:opacity-100"}`;
+    const full = stageFullscreen || theaterMode === "stage";
+    return (
+      <div
+        ref={stageBoxRef}
+        onMouseMove={wakeStage}
+        onFocus={wakeStage}
+        className={`stage-box relative w-full h-full rounded-lg overflow-hidden bg-[#111214] ${!show && full ? "cursor-none" : ""}${theaterMode === "stage" ? " stage-theater" : ""}`}
+        data-stage=""
+      >
+        <div
+          className="stage-video-wrap absolute inset-0 flex items-center justify-center"
+          onContextMenu={(e) => {
+            if (!displayedRemoteScreen) return;
+            e.preventDefault();
+            setScreenCtxMenu({ x: e.clientX, y: e.clientY });
+          }}
+        >
+          {displayedRemoteScreen ? (
+            <video ref={remoteVideoRef} autoPlay playsInline onDoubleClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
+          ) : voice.sharing ? (
+            <video ref={localVideoRef} autoPlay playsInline muted onDoubleClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
+          ) : (
+            <div className="flex flex-col items-center gap-3 p-6 text-center">
+              <IconScreen className="w-12 h-12 text-[var(--muted)]" />
+              <p className="text-base font-semibold text-white">{voice.spectating ? "Conectando à transmissão" : `${remoteSharer?.displayName ?? "Alguém"} está ao vivo`}</p>
+              {voice.spectating && (
+                <button type="button" onClick={() => voice.stopWatching()} className={btnGhost}>
+                  Parar de assistir
+                </button>
+              )}
+            </div>
+          )}
+          <div className="pointer-events-none absolute inset-0 overflow-hidden">
+            {reactions.map((r) => (
+              <span key={r.id} className="reaction-float absolute bottom-16 text-3xl" style={{ left: `${r.left}%` }}>
+                {r.emoji}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className={`absolute inset-x-0 top-0 z-10 p-3 flex items-start justify-between gap-3 bg-gradient-to-b from-black/70 to-transparent ${fade}`}>
+          <div className="min-w-0 text-white">
+            <p className="text-sm font-semibold truncate">{displayedRemoteScreen ? sharerName(displayedRemoteScreen.peerId) : voice.sharing ? "Sua transmissão" : (remoteSharer?.displayName ?? "Transmissão")}</p>
+            {liveLine && <p className="text-xs text-white/70 truncate" title={liveLine}>{liveLine}</p>}
+          </div>
+          {displayedSharerPeerId && renderLiveBadges(displayedSharerPeerId)}
+        </div>
+
+        {/* Avisos do palco: ficam visíveis mesmo com os controles escondidos. */}
+        <div className="absolute inset-x-0 top-14 z-10 flex flex-col items-center gap-2 px-4 pointer-events-none [&>*]:pointer-events-auto">
+          {screenBlocked && displayedRemoteScreen && (
+            <div role="alert" className="rounded-md bg-black/80 px-3 py-2 text-sm text-white flex items-center gap-3">
+              O navegador bloqueou o vídeo da transmissão.
+              <button type="button" onClick={resumeScreenVideo} className={btnPrimary}>Ativar vídeo</button>
+            </div>
+          )}
+          {voice.sharing && voice.shareHeld && !displayedRemoteScreen && (
+            <div role="status" className="rounded-md bg-black/80 px-3 py-2 text-sm text-white flex items-center gap-3 flex-wrap">
+              A janela transmitida foi minimizada. Quem assiste vê o último quadro.
+              <button type="button" onClick={() => void voice.switchShareSource("apps")} className={btnGhost}>Trocar janela</button>
+              <button type="button" onClick={() => void voice.switchShareSource("screens")} className={btnGhost}>Mudar para tela inteira</button>
+            </div>
+          )}
+          {displayedRemoteScreen && streamHeldOf(displayedRemoteScreen.peerId) && (
+            <p role="status" className="rounded-md bg-black/80 px-3 py-2 text-sm text-white">Transmissão pausada, esperando a janela voltar.</p>
+          )}
+          {screenHelpOpen && displayedRemoteScreen && (
+            <div className="max-w-lg rounded-md bg-[#111214] px-4 py-3 text-sm text-[var(--dim)] space-y-1.5 shadow-xl">
+              <p className="font-semibold text-white">Problemas para assistir?</p>
+              <p><b className="text-white">Sem áudio:</b> confira o volume da transmissão aqui embaixo e o fone em Configurações, Voz e Vídeo.</p>
+              <p><b className="text-white">Travando:</b> peça a quem transmite para baixar a qualidade na engrenagem do palco. Internet por cabo ajuda.</p>
+              <p><b className="text-white">Tela preta:</b> no Windows, quem transmite precisa permitir a gravação de tela em Configurações, Privacidade, Gravação de tela.</p>
+            </div>
+          )}
+        </div>
+
+        <div className={`absolute inset-x-0 bottom-0 z-10 p-2 flex items-center justify-between gap-2 bg-gradient-to-t from-black/70 to-transparent ${fade}`}>
+          <div className="flex items-center gap-0.5">
+            {(["🔥", "💎", "👏"] as const).map((emoji) => (
+              <button key={emoji} type="button" onClick={() => triggerReaction(emoji)} className={`${stageBtn} text-lg`} title={`Reagir com ${emoji}`} aria-label={`Reagir com ${emoji}`}>
+                {emoji}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-0.5">
+            {displayedRemoteScreen && (
+              <span className="flex items-center gap-1 pr-2">
                 <button
                   type="button"
-                  onClick={watchScreenAgain}
-                  title="Voltar a assistir à transmissão desta pessoa"
-                  aria-label="Assistir transmissão"
-                  className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold shrink-0"
+                  onClick={() => setScreenMuted((m) => !m)}
+                  className={stageBtn}
+                  title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                  aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
                 >
-                  ▶ Assistir transmissão
+                  {screenMuted || screenVolume === 0 ? <IconSpeakerOff /> : <IconSpeaker />}
                 </button>
-              </div>
-            )}
-            {stageActive && allowed && !stageMinimized && (
-              <div ref={stageBoxRef} className={`stage-box group/stage mx-2 mt-2 w-[calc(100%-16px)] self-center rounded-lg overflow-hidden bg-black shrink-0${theaterMode === "stage" ? " stage-theater" : ""}`}>
-                <div className="px-3 h-11 flex flex-nowrap items-center justify-between gap-2 bg-black">
-                  <div className="flex flex-1 items-center gap-2 text-xs min-w-[230px] overflow-hidden">
-                    <span className="px-1.5 py-px rounded bg-[#f23f43] text-white text-[10px] font-bold uppercase tracking-wide shrink-0">AO VIVO</span>
-                    {(() => {
-                      const viewers = displayedRemoteScreen
-                        ? (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.viewers ?? 0)
-                        : voice.sharing
-                          ? voice.shareViewers
-                          : remoteSharer
-                            ? (voice.remoteStreamMeta[remoteSharer.peerId]?.viewers ?? 0)
-                            : 0;
-                      return viewers > 0 ? (
-                        <span className="px-2 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)] shrink-0" title={`${viewers} espectador${viewers === 1 ? "" : "es"} assistindo (limite: 50)`}>
-                          👁 {viewers}
-                        </span>
-                      ) : null;
-                    })()}
-                    <span className="font-semibold truncate min-w-0">
-                      {displayedRemoteScreen
-                        ? `${sharerName(displayedRemoteScreen.peerId)} transmitindo em "${stageRoomName}"${voice.sharing ? " · você também está transmitindo" : ""}`
-                        : voice.sharing
-                          ? `Transmitindo em "${stageRoomName}"`
-                          : remoteSharer
-                            ? `${remoteSharer.displayName} transmitindo em "${stageRoomName}"`
-                            : `Transmissão de tela em "${stageRoomName}"`}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button type="button" onClick={() => setStageMinimized(true)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Minimizar: a tela vira um mini-player flutuante no canto da janela, arrastável — o chat fica livre" aria-label="Minimizar transmissão">
-                      ➖
-                    </button>
-                    <button type="button" onClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia (o vídeo também abre com duplo clique)"} aria-label="Tela cheia">
-                      ⛶
-                    </button>
-                    {/* Volume do áudio da transmissão: o slider/mudo só
-                        aparece quando estou ASSISTINDO à tela de alguém —
-                        transmitindo sem assistir, a minha prévia é muda. */}
-                    {displayedRemoteScreen && (
-                      <span className="flex items-center gap-1.5 pl-1" title="Volume do áudio da transmissão">
-                        <button
-                          type="button"
-                          onClick={() => setScreenMuted((m) => !m)}
-                          className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
-                          title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
-                          aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
-                        >
-                          {screenMuted || screenVolume === 0 ? "🔇" : "🔊"}
-                        </button>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          step={1}
-                          value={screenVolume}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            setScreenVolume(v);
-                            if (v > 0) setScreenMuted(false);
-                          }}
-                          aria-label="Volume do áudio da transmissão"
-                          className="w-20 accent-[#5865f2]"
-                        />
-                        <span className="text-[11px] text-[var(--dim)] w-9 text-right">{screenMuted ? "Mudo" : `${screenVolume}%`}</span>
-                      </span>
-                    )}
-                    <button type="button" onClick={() => setStageExpanded((v) => !v)} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title={stageExpanded ? "Reduzir o palco" : "Ampliar o palco"} aria-label="Ampliar ou reduzir o palco">
-                      {stageExpanded ? "⤡" : "⤢"}
-                    </button>
-                    {/* Fechar a live SÓ para mim (só quem assiste vê): a
-                        transmissão continua para os outros; para ver de
-                        novo, "Assistir transmissão" na barra de voz. */}
-                    {!voice.sharing && (displayedRemoteScreen || remoteSharer) && (
-                      <button type="button" onClick={closeScreenForMe} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Fechar só para mim — a transmissão continua para os outros" aria-label="Fechar transmissão só para mim">
-                        ✕
-                      </button>
-                    )}
-                    {voice.sharing && (
-                      <div>
-                        <button ref={stageGearBtnRef} type="button" onClick={() => { setStageMenuOpen((v) => !v); setScreenHelpOpen(false); }} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Qualidade da transmissão, alterar janela ou encerrar" aria-label="Opções da transmissão">
-                          ⚙️
-                        </button>
-                        {stageMenuOpen && (
-                          <ShareGearMenuPortal
-                            anchorRef={stageGearBtnRef}
-                            quality={voice.shareQualityChoice}
-                            onChangeQuality={(q) => void voice.changeShareQuality(q)}
-                            onSwitchSource={() => void voice.switchShareSource("apps")}
-                            onEnd={() => void voice.toggleShare()}
-                            onClose={() => setStageMenuOpen(false)}
-                          />
-                        )}
-                      </div>
-                    )}
-                    <button type="button" onClick={openScreenPopout} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Abrir a transmissão numa janela separada" aria-label="Abrir transmissão em janela separada">
-                      ⧉
-                    </button>
-                    {!voice.sharing && displayedRemoteScreen && (
-                      <button type="button" onClick={() => { setScreenHelpOpen((v) => !v); setStageMenuOpen(false); }} className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs" title="Problemas para assistir?" aria-label="Problemas para assistir?">
-                        ❓
-                      </button>
-                    )}
-                    {voice.sharing && (
-                      <button type="button" onClick={() => void voice.toggleShare()} title="Encerrar sua transmissão de tela" className="px-2 py-1 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-medium">
-                        Encerrar Tela
-                      </button>
-                    )}
-                    {voice.sharing && (
-                      <button type="button" onClick={() => void voice.switchShareSource()} title="Trocar a tela ou janela transmitida sem sair da voz" className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-xs font-medium">
-                        ⇄ Trocar fonte
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {/* 1.0.7.1b: o play() do vídeo foi recusado por autoplay
-                    (a tela demora a chegar e o gesto expirou) — o vídeo
-                    fica preto até o próximo gesto; o botão retoma na hora. */}
-                {screenBlocked && displayedRemoteScreen && (
-                  <div className="px-3.5 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-center gap-2 text-xs">
-                    <span className="text-amber-200">O navegador bloqueou o vídeo da transmissão.</span>
-                    <button type="button" onClick={resumeScreenVideo} className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold">
-                      ▶ Ativar vídeo
-                    </button>
-                  </div>
-                )}
-                {/* Go Live — janela minimizada (segundo plano, Fase 0):
-                    a fonte ficou sem frames e o último quadro está
-                    segurado para quem assiste (nunca preto). Só segurar
-                    + avisar, sem troca automática (decisão do Allef
-                    2026-12-11 10:43) — quem transmite escolhe. */}
-                {voice.sharing && voice.shareHeld && (
-                  <div className="px-3.5 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-center gap-2 text-xs flex-wrap">
-                    <span className="text-amber-200">⏸ A janela transmitida foi minimizada — os espectadores veem o último quadro segurado.</span>
-                    <button type="button" onClick={() => void voice.switchShareSource("apps")} className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold">
-                      ⇄ Trocar janela
-                    </button>
-                    <button type="button" onClick={() => void voice.switchShareSource("screens")} className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 border border-white/20 font-bold">
-                      🖥️ Mudar para tela inteira
-                    </button>
-                  </div>
-                )}
-                {/* Go Live — espectador: a fonte do transmissor congelou
-                    (janela minimizada do outro lado). O vídeo fica no
-                    último quadro com aviso, sem remover o palco. */}
-                {displayedRemoteScreen &&
-                  (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.held ||
-                    voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.heldLocal) && (
-                    <div className="px-3.5 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-center gap-2 text-xs">
-                      <span className="text-amber-200">⏸ Transmissão pausada — aguardando a janela voltar.</span>
-                    </div>
-                  )}
-                {/* Go Live — "Problemas para assistir?" (guia de solução
-                    de problemas do Discord, art. 33030151293079). */}
-                {screenHelpOpen && displayedRemoteScreen && (
-                  <div className="px-3.5 py-2 bg-[var(--surface-2)]/80 border-b border-[var(--border)] text-xs text-[var(--dim)] space-y-1">
-                    <p className="font-bold text-white">❓ Problemas para assistir?</p>
-                    <p>• <b className="text-white">Sem áudio:</b> cheque o Mudo e o volume da transmissão (acima) e o fone em Configurações → Voz e Vídeo.</p>
-                    <p>• <b className="text-white">Travando ou atrasada:</b> peça a quem transmite baixar a qualidade (engrenagem ⚙️ do palco ou do mini-player); cheque sua conexão com a internet — de preferência com fio; reinicie o app ou o dispositivo.</p>
-                    <p>• <b className="text-white">Ainda com lag:</b> desative a aceleração de hardware em Configurações → Voz e Vídeo → Videochamada.</p>
-                    <p>• <b className="text-white">Tela preta ou sem vídeo:</b> no Windows, rode o FinFo como administrador e confira a permissão de gravação de tela em Configurações → Privacidade → Gravação de tela. O instalador do FinFo já pede admin — se a gravação estiver negada, a captura não chega.</p>
-                  </div>
-                )}
-                {/* Abas de transmissão (1.0.7): mais de uma pessoa transmitindo
-                    — ou eu transmitindo e assistindo a outra ao mesmo tempo.
-                    "Minha tela" mostra a minha prévia; cada chip mostra a
-                    tela daquela pessoa no palco/PiP, com som. */}
-                {(voice.sharing ? visibleRemoteScreens.length > 0 : visibleRemoteScreens.length > 1) && (
-                  <div className="px-3.5 py-1.5 border-b border-[var(--border)] bg-[var(--surface-2)]/60 flex items-center gap-1.5 overflow-x-auto custom-scroll" role="tablist" aria-label="Escolher transmissão para assistir">
-                    {voice.sharing && (
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={!displayedRemoteScreen}
-                        onClick={() => voice.selectRemoteScreen(null)}
-                        className={`shrink-0 px-2 py-1 rounded-lg text-xs font-medium border ${!displayedRemoteScreen ? "bg-[var(--accent)]/20 border-[var(--accent)]/40 text-[#c9cdfb]" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"}`}
-                      >
-                        🖥️ Minha tela
-                      </button>
-                    )}
-                    {visibleRemoteScreens.map((s) => (
-                      <button
-                        key={s.peerId}
-                        type="button"
-                        role="tab"
-                        aria-selected={displayedRemoteScreen?.peerId === s.peerId}
-                        onClick={() => voice.selectRemoteScreen(s.peerId)}
-                        className={`shrink-0 px-2 py-1 rounded-lg text-xs font-medium border ${displayedRemoteScreen?.peerId === s.peerId ? "bg-[var(--accent)]/20 border-[var(--accent)]/40 text-[#c9cdfb]" : "bg-white/5 border-[var(--border)] text-[var(--dim)] hover:text-white"}`}
-                      >
-                        🖥️ {sharerName(s.peerId)}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <div
-                  className={`stage-video-wrap relative w-full bg-black flex items-center justify-center overflow-hidden ${stageExpanded || voiceViewMode === "focused" ? "aspect-video max-h-[calc(100vh-240px)]" : "aspect-video max-h-[52vh]"}`}
-                  onContextMenu={(e) => {
-                    if (!displayedRemoteScreen) return;
-                    e.preventDefault();
-                    setScreenCtxMenu({ x: e.clientX, y: e.clientY });
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={screenMuted ? 0 : screenVolume}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setScreenVolume(v);
+                    if (v > 0) setScreenMuted(false);
                   }}
-                >
-                  {displayedRemoteScreen ? (
-                    <video ref={remoteVideoRef} autoPlay playsInline onDoubleClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="w-full h-full object-contain" aria-label="Transmissão de tela da sala" />
-                  ) : voice.sharing ? (
-                    <video ref={localVideoRef} autoPlay playsInline muted onDoubleClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className="w-full h-full object-contain" aria-label="Sua transmissão de tela" />
-                  ) : (
-                    <div className="flex flex-col items-center justify-center p-6 text-center">
-                      <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-2xl mb-2">🖥️</div>
-                      <p className="text-sm font-semibold">{remoteSharer?.displayName ?? "Um membro"} iniciou uma transmissão</p>
-                      {voice.spectating ? (
-                        <>
-                          <p className="text-xs text-[var(--dim)] mt-1">Conectando à transmissão…</p>
-                          <button type="button" onClick={() => voice.stopWatching()} className="mt-3 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--border)] text-xs font-medium">
-                            Parar de assistir
-                          </button>
-                        </>
-                      ) : remoteSharer && !voice.voiceRoomId ? (
-                        <>
-                          <p className="text-xs text-[var(--dim)] mt-1">Assista sem entrar na voz.</p>
-                          <button type="button" onClick={() => voiceContextRoomId && void voice.watchScreen(voiceContextRoomId)} className="mt-3 px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] text-xs font-bold">
-                            ▶ Assistir à tela
-                          </button>
-                        </>
-                      ) : (
-                        <p className="text-xs text-[var(--dim)] mt-1">Entre na voz desta sala para assistir à tela compartilhada.</p>
-                      )}
-                    </div>
-                  )}
-                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
-                    {reactions.map((r) => (
-                      <span key={r.id} className="reaction-float absolute bottom-4 text-2xl" style={{ left: `${r.left}%` }}>
-                        {r.emoji}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-            {/* Go Live — menu de botão direito no vídeo da transmissão:
-                Mudo + volume da transmissão (por espectador). */}
-            {screenCtxMenu && displayedRemoteScreen && (
-              <>
-                <div
-                  className="fixed inset-0 z-40"
-                  onClick={() => setScreenCtxMenu(null)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setScreenCtxMenu(null);
-                  }}
+                  aria-label="Volume do áudio da transmissão"
+                  title={`Volume da transmissão: ${screenMuted ? "mudo" : `${screenVolume}%`}`}
+                  className="w-24 min-h-0 accent-white"
                 />
-                <div
-                  className="fixed z-50 w-60 rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl p-3"
-                  style={{ left: Math.max(8, Math.min(screenCtxMenu.x, window.innerWidth - 248)), top: Math.max(8, Math.min(screenCtxMenu.y, window.innerHeight - 170)) }}
-                >
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--dim)] mb-2">Volume da transmissão</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setScreenMuted((m) => !m);
-                      setScreenCtxMenu(null);
-                    }}
-                    className="w-full px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs font-medium text-left mb-2"
-                  >
-                    {screenMuted ? "🔊 Ativar som" : "🔇 Mudo"}
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={screenVolume}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      setScreenVolume(v);
-                      if (v > 0) setScreenMuted(false);
-                    }}
-                    aria-label="Volume da transmissão"
-                    className="w-full accent-[#5865f2]"
+              </span>
+            )}
+            {displayedRemoteScreen && (
+              <button type="button" onClick={() => setScreenHelpOpen((v) => !v)} aria-expanded={screenHelpOpen} className={stageBtn} title="Problemas para assistir?" aria-label="Problemas para assistir?">
+                <IconHelp />
+              </button>
+            )}
+            {voice.sharing && (
+              <>
+                <button type="button" onClick={() => void voice.switchShareSource()} className={stageBtn} title="Trocar a tela ou janela transmitida" aria-label="Trocar a tela ou janela transmitida">
+                  <IconSwap />
+                </button>
+                <button ref={stageGearBtnRef} type="button" onClick={() => { setStageMenuOpen((v) => !v); setScreenHelpOpen(false); }} aria-expanded={stageMenuOpen} className={stageBtn} title="Qualidade da transmissão" aria-label="Opções da transmissão">
+                  <IconGear />
+                </button>
+                {stageMenuOpen && (
+                  <ShareGearMenuPortal
+                    anchorRef={stageGearBtnRef}
+                    quality={voice.shareQualityChoice}
+                    onChangeQuality={(q) => void voice.changeShareQuality(q)}
+                    onSwitchSource={() => void voice.switchShareSource("apps")}
+                    onEnd={() => void voice.toggleShare()}
+                    onClose={() => setStageMenuOpen(false)}
                   />
-                  <p className="text-[11px] text-[var(--dim)] mt-1 text-right">{screenMuted ? "Mudo" : `${screenVolume}%`}</p>
-                </div>
+                )}
               </>
             )}
-
-
-
-      </>
+            {!voice.sharing && displayedRemoteScreen && (
+              <button type="button" onClick={() => { setVoiceViewMode("grid"); closeScreenForMe(); }} className={stageBtn} title="Parar de assistir (a transmissão continua para os outros)" aria-label="Fechar transmissão só para mim">
+                <IconClose />
+              </button>
+            )}
+            {(displayedRemoteScreen || voice.sharing) && (
+              <button type="button" onClick={openScreenPopout} className={stageBtn} title="Abrir em outra janela" aria-label="Abrir transmissão em janela separada">
+                <IconPopout />
+              </button>
+            )}
+            <button type="button" onClick={() => toggleFullscreen(stageBoxRef.current, "stage")} className={stageBtn} title={full ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label={full ? "Sair da tela cheia" : "Tela cheia"}>
+              <IconExpand />
+            </button>
+          </div>
+        </div>
+      </div>
     );
   };
 
-  // Eventos do grupo (1.0.12): saíram da sidebar (mockup Clean) e vivem
-  // na view "Voz & Tela" — a função de criar evento continua a mesma.
-  const renderEventsSection = () => {
+  // Botão da barra de controles da chamada.
+  const callBtn = (o: { label: string; title?: string; onClick: () => void; icon: ReactNode; tone?: "on" | "off" | "danger"; disabled?: boolean; expanded?: boolean }) => (
+    <button
+      type="button"
+      onClick={o.onClick}
+      disabled={o.disabled}
+      title={o.title ?? o.label}
+      aria-label={o.label}
+      aria-expanded={o.expanded}
+      className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors disabled:opacity-50 ${
+        o.tone === "on"
+          ? "bg-white text-[#111214] hover:bg-white/90 [--icon-cut:#fff]"
+          : o.tone === "off"
+            ? "bg-[#4a2327] text-[var(--danger-soft)] hover:bg-[#5b2a2f] [--icon-cut:#4a2327]"
+            : "bg-[#2b2d31] text-white hover:bg-[#3a3c42] [--icon-cut:#2b2d31]"
+      }`}
+    >
+      {o.icon}
+    </button>
+  );
+
+  const renderCallView = () => {
+    const vRoom = voiceViewRoom;
+    const connecting = voice.joining;
+    const inCall = voiceViewLive && Boolean(voice.voiceRoomId);
+    const people = voiceGridParticipants;
+    const focusPerson = people.find((pp) => pp.peerId === focusPeerId) ?? null;
+    const focused = voiceViewMode === "focused" && voiceViewLive && (focusPerson !== null || stageActive);
+    const stageShown = focused && !focusPerson;
+    const alone = inCall && people.length === 1 && screenTiles.length === 0;
+    const gridCount = screenTiles.length + people.length + gridShareOnly.filter((ss) => !screenTiles.some((s) => s.peerId === ss.peerId)).length + (alone ? 1 : 0);
+    const shareOnly = gridShareOnly.filter((ss) => !screenTiles.some((s) => s.peerId === ss.peerId));
+    const sharersHere = people.filter((pp) => pp.sharing);
+    const names = people.map((pp) => {
+      const pm = memberForParticipant(pp);
+      return (pm ? displayNameOf(pm) : pp.displayName).split(" ")[0] ?? "";
+    });
     return (
-<section className="p-2 border-t border-[var(--border)] shrink-0" aria-label="Eventos do grupo">
+      <div className="flex-1 min-h-0 flex flex-col bg-black text-white" data-call-view="">
+        <header className="h-12 shrink-0 px-4 flex items-center gap-2">
+          {vRoom?.type === "stage" ? <IconStage className="w-6 h-6 text-[var(--muted)]" /> : <IconSpeaker className="w-6 h-6 text-[var(--muted)]" />}
+          <h2 className="font-semibold text-base truncate min-w-0">{vRoom?.name ?? stageRoomName}</h2>
+          <div className="ml-auto flex items-center gap-1">
+            {vRoom && group.rooms.some((r) => r.id === vRoom.id) && (
+              <button type="button" onClick={() => { setActiveRoomId(vRoom.id); setView("arena"); }} title="Abrir o chat deste canal" aria-label="Abrir o chat deste canal" className={stageBtn}>
+                <IconChat />
+              </button>
+            )}
+            <button type="button" onClick={() => setVoiceMembersOpen((v) => !v)} aria-expanded={voiceMembersOpen} title={voiceMembersOpen ? "Esconder membros" : "Mostrar membros"} aria-label={voiceMembersOpen ? "Esconder painel de membros" : "Mostrar painel de membros"} className={`${stageBtn} ${voiceMembersOpen ? "text-white" : ""}`}>
+              <IconFriends />
+            </button>
+          </div>
+        </header>
+
+        {!voiceViewAllowed ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 p-8 text-center">
+            <IconLock className="w-12 h-12 text-[var(--muted)]" />
+            <h3 className="text-xl font-semibold">Canal restrito</h3>
+            <p className="text-sm text-white/60 max-w-md">Você não tem permissão para entrar neste canal.</p>
+          </div>
+        ) : !voiceViewLive ? (
+          <div className="flex-1 min-h-0 overflow-y-auto custom-scroll flex flex-col items-center justify-center gap-6 p-8 text-center" aria-label="Entrar no canal de voz">
+            {people.length > 0 && (
+              <div className="flex flex-wrap justify-center gap-3 max-w-xl">
+                {people.slice(0, 12).map((pp) => {
+                  const pm = memberForParticipant(pp);
+                  const src = voiceAvatarSrc(pm?.avatarUrl ?? null, pm?.userId ?? pp.userId ?? pp.peerId);
+                  return src ? (
+                    <img key={pp.peerId} src={src} alt="" className="w-16 h-16 rounded-full object-cover" />
+                  ) : (
+                    <span key={pp.peerId} className="w-16 h-16 rounded-full bg-[#2b2d31] flex items-center justify-center text-3xl">{pp.displayName.charAt(0).toUpperCase()}</span>
+                  );
+                })}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <h3 className="text-2xl font-bold">{vRoom?.name ?? stageRoomName}</h3>
+              <p className="text-sm text-white/60">
+                {people.length === 0 ? "Ninguém na voz agora." : people.length === 1 ? `${names[0]} está na voz.` : people.length <= 3 ? `${names.slice(0, -1).join(", ")} e ${names.at(-1)} estão na voz.` : `${names.slice(0, 2).join(", ")} e mais ${people.length - 2} estão na voz.`}
+              </p>
+            </div>
+            {voice.micError && (
+              <p role="alert" className="max-w-md text-sm text-[var(--danger-soft)]">{voice.micError}</p>
+            )}
+            <div className="flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => setEventsOpen((v) => !v)}
-                aria-expanded={eventsOpen}
-                className="w-full px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
+                onClick={() => joinVoiceRoom(voiceViewRoomId)}
+                disabled={connecting}
+                className="h-11 px-6 rounded-full bg-[var(--ok)] hover:bg-[#1f924f] text-white text-sm font-semibold disabled:opacity-60"
               >
-                <span><span className="text-[9px] mr-1">{eventsOpen ? "▾" : "▸"}</span>📅 Eventos</span>
-                <span>{(group.events ?? []).filter((e) => e.startsAt >= Date.now() - 60_000).length}</span>
+                {connecting ? "Entrando" : "Entrar na voz"}
               </button>
-              {eventsOpen && (
+              {sharersHere.length > 0 && !voice.voiceRoomId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setClosedScreen(null);
+                    setFocusPeerId(null);
+                    setVoiceViewMode("focused");
+                    void voice.watchScreen(voiceViewRoomId);
+                  }}
+                  className="h-11 px-6 rounded-full bg-[#2b2d31] hover:bg-[#3a3c42] text-sm font-semibold"
+                >
+                  Só assistir à transmissão
+                </button>
+              )}
+              {!voice.voiceRoomId && (
+                <button type="button" onClick={() => void voice.toggleShare(voiceViewRoomId)} disabled={connecting} title="Transmitir a tela sem entrar na voz" className="h-11 px-6 rounded-full bg-[#2b2d31] hover:bg-[#3a3c42] text-sm font-semibold disabled:opacity-60">
+                  Só transmitir a tela
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex-1 min-h-0 px-3">
+              {focused ? (
+                <div className="h-full flex flex-col gap-2">
+                  <div className="flex-1 min-h-0 flex items-center justify-center">
+                    {stageShown ? renderStage() : focusPerson && renderPersonTile(focusPerson, "h-full max-w-full", true)}
+                  </div>
+                  <div className="shrink-0 h-[104px] flex gap-2 overflow-x-auto no-scrollbar [&>*:first-child]:ml-auto [&>*:last-child]:mr-auto" aria-label="Outros participantes">
+                    {screenTiles.filter((s) => !(stageShown && s.peerId === displayedSharerPeerId)).map((s) => renderScreenTile(s, "h-full shrink-0"))}
+                    {people.filter((pp) => pp !== focusPerson).map((pp) => renderPersonTile(pp, "h-full shrink-0"))}
+                    {shareOnly.map((ss) => renderShareOnlyTile(ss, "h-full shrink-0"))}
+                  </div>
+                </div>
+              ) : (
+                <CallGrid count={gridCount}>
+                  {screenTiles.map((s) => renderScreenTile(s, "w-[var(--tile-w)]"))}
+                  {people.map((pp) => renderPersonTile(pp, "w-[var(--tile-w)]"))}
+                  {shareOnly.map((ss) => renderShareOnlyTile(ss, "w-[var(--tile-w)]"))}
+                  {alone && (
+                    <div data-call-tile="invite" className="w-[var(--tile-w)] aspect-video rounded-lg bg-[#1e1f22] flex flex-col items-center justify-center gap-3 p-4 text-center">
+                      <p className="text-sm text-white/70">Só você por aqui. Chame a galera.</p>
+                      <button type="button" onClick={() => setModal("inviteShare")} className={btnPrimary}>Convidar para a voz</button>
+                    </div>
+                  )}
+                </CallGrid>
+              )}
+            </div>
+            <div className="shrink-0 relative h-20 flex items-center justify-center gap-3 px-4" aria-label="Controles da voz">
+              {inCall && callBtn({
+                label: voice.videoOn ? "Desligar câmera" : "Ligar câmera",
+                onClick: () => void voice.toggleVideo(),
+                icon: voice.videoOn ? <IconVideo className="w-6 h-6" /> : <IconVideoOff className="w-6 h-6" />,
+                tone: voice.videoOn ? "on" : undefined,
+              })}
+              {(inCall || voice.sharing) && callBtn({
+                label: voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela ao vivo",
+                title: voice.sharing ? "Parar de transmitir" : "Compartilhar sua tela (Ctrl+Shift+S)",
+                onClick: () => void voice.toggleShare(),
+                icon: voice.sharing ? <IconScreenStop className="w-6 h-6" /> : <IconScreen className="w-6 h-6" />,
+                tone: voice.sharing ? "on" : undefined,
+              })}
+              {voice.sharing && (
+                <>
+                  <button
+                    ref={barGearBtnRef}
+                    type="button"
+                    onClick={() => setBarMenuOpen((v) => !v)}
+                    aria-expanded={barMenuOpen}
+                    title="Qualidade da transmissão"
+                    aria-label="Qualidade da transmissão"
+                    className="-ml-1 w-9 h-9 rounded-full flex items-center justify-center bg-[#2b2d31] text-white hover:bg-[#3a3c42]"
+                  >
+                    <IconGear />
+                  </button>
+                  {barMenuOpen && (
+                    <ShareGearMenuPortal
+                      anchorRef={barGearBtnRef}
+                      quality={voice.shareQualityChoice}
+                      onChangeQuality={(q) => void voice.changeShareQuality(q)}
+                      onSwitchSource={() => void voice.switchShareSource("apps")}
+                      onEnd={() => void voice.toggleShare()}
+                      onClose={() => setBarMenuOpen(false)}
+                    />
+                  )}
+                </>
+              )}
+              {inCall && (
+                <div className="relative">
+                  {callBtn({ label: "Atividades", title: "Começar uma atividade", onClick: () => setActivityMenuOpen((v) => !v), icon: <IconActivity className="w-6 h-6" />, expanded: activityMenuOpen })}
+                  {activityMenuOpen && (
+                    <>
+                      <button type="button" aria-label="Fechar atividades" className="fixed inset-0 z-30 cursor-default" onClick={() => setActivityMenuOpen(false)} />
+                      <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-3 z-40 w-72 rounded-lg bg-[#111214] shadow-2xl p-2 text-left">
+                        <p className="px-2 py-1 text-xs font-semibold text-[var(--muted)]">Atividades</p>
+                        {groupActivities.length === 0 ? (
+                          <p className="px-2 py-1.5 text-sm text-[var(--dim)]">Nenhuma atividade neste servidor. Elas aparecem aqui quando um app com atividade é instalado pelo Portal do Desenvolvedor.</p>
+                        ) : (
+                          groupActivities.map((a) => (
+                            <button key={a.id} type="button" onClick={() => launchActivity(a)} className="w-full text-left px-2 py-1.5 rounded hover:bg-[var(--accent)]">
+                              <span className="block text-sm font-medium">{a.name}</span>
+                              <span className="block text-xs text-white/60">{a.description || a.appName}</span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+              {inCall && callBtn({
+                label: voice.muted ? "Ativar microfone" : "Silenciar microfone",
+                title: voice.muted ? "Ativar microfone (Ctrl+M)" : "Silenciar (Ctrl+M)",
+                onClick: voice.toggleMute,
+                icon: voice.muted ? <IconMicOff className="w-6 h-6" /> : <IconMic className="w-6 h-6" />,
+                tone: voice.muted ? "off" : undefined,
+              })}
+              {inCall && callBtn({
+                label: voice.deafened ? "Voltar a ouvir" : "Ensurdecer",
+                title: voice.deafened ? "Ativar áudio" : "Desativar áudio",
+                onClick: voice.toggleDeafen,
+                icon: voice.deafened ? <IconHeadphonesOff className="w-6 h-6" /> : <IconHeadphones className="w-6 h-6" />,
+                tone: voice.deafened ? "off" : undefined,
+              })}
+              {!inCall && (
+                <button type="button" onClick={() => joinVoiceRoom(voiceViewRoomId)} disabled={connecting} className="h-12 px-6 rounded-full bg-[var(--ok)] hover:bg-[#1f924f] text-sm font-semibold disabled:opacity-60">
+                  {connecting ? "Entrando" : "Entrar na voz"}
+                </button>
+              )}
+              {(inCall || voice.spectating) && (
+                <button
+                  type="button"
+                  onClick={() => (inCall ? void voice.leave() : voice.stopWatching())}
+                  title={inCall ? "Desconectar" : "Parar de assistir"}
+                  aria-label={inCall ? "Sair da voz" : "Parar de assistir"}
+                  className="w-[72px] h-12 rounded-full bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white flex items-center justify-center"
+                >
+                  {inCall ? <IconHangup className="w-7 h-7" /> : <IconClose className="w-6 h-6" />}
+                </button>
+              )}
+              {people.length + screenTiles.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFocusPeerId(focused || stageActive ? null : (people.find((pp) => pp.peerId !== voice.peerId)?.peerId ?? null));
+                    setVoiceViewMode(focused ? "grid" : "focused");
+                  }}
+                  title={focused ? "Ver em grade" : "Ver em foco"}
+                  aria-label={focused ? "Visualização em grade" : "Visualização focada"}
+                  className={`${stageBtn} absolute right-4`}
+                >
+                  {focused ? <IconGrid className="w-6 h-6" /> : <IconFocus className="w-6 h-6" />}
+                </button>
+              )}
+            </div>
+          </>
+        )}
+        {/* Botão direito na transmissão: volume. */}
+        {screenCtxMenu && displayedRemoteScreen && (
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => setScreenCtxMenu(null)} onContextMenu={(e) => { e.preventDefault(); setScreenCtxMenu(null); }} />
+            <div
+              className="fixed z-50 w-56 rounded-md bg-[#111214] shadow-2xl p-2 text-sm"
+              style={{ left: Math.max(8, Math.min(screenCtxMenu.x, window.innerWidth - 232)), top: Math.max(8, Math.min(screenCtxMenu.y, window.innerHeight - 130)) }}
+            >
+              <label className="block px-2 pt-1 text-[var(--dim)]">
+                Volume da transmissão
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={screenMuted ? 0 : screenVolume}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setScreenVolume(v);
+                    if (v > 0) setScreenMuted(false);
+                  }}
+                  className="w-full accent-[var(--accent)]"
+                />
+              </label>
+              <button type="button" onClick={() => { setScreenMuted((m) => !m); setScreenCtxMenu(null); }} className="w-full px-2 rounded text-left hover:bg-[var(--accent)]">
+                {screenMuted ? "Ativar som" : "Silenciar"}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  // Eventos do grupo: abrem embaixo do botão "Eventos", no topo da lista
+  // de canais.
+  const renderEventsSection = () => {
+    return (
+      <div className="pl-2 py-1" aria-label="Eventos do grupo">
                 <div className="space-y-1.5">
                   {(group.events ?? []).filter((e) => e.startsAt >= Date.now() - 60_000).sort((a, b) => a.startsAt - b.startsAt).length === 0 && (
                     <p className="text-[11px] text-[var(--muted)] px-2 py-1">Nenhum evento próximo.</p>
@@ -10942,14 +11215,14 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "interested" })}
-                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-[var(--accent)]/15 text-[#c9cdfb] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-[var(--accent)]/15 text-[var(--accent-soft)] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
                             >
                               Tenho interesse
                             </button>
                             <button
                               type="button"
                               onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "going" })}
-                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-[var(--accent)]/20 text-[#c9cdfb] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-[var(--accent)]/20 text-[var(--accent-soft)] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
                             >
                               Vou
                             </button>
@@ -10990,8 +11263,7 @@ export function App() {
                     Ver todos os eventos
                   </button>
                 </div>
-              )}
-            </section>
+      </div>
     );
   };
 
@@ -11009,7 +11281,7 @@ export function App() {
 
       {/* ===== Coluna de servidores (estilo Discord) ===== */}
       <nav
-        className="w-[72px] shrink-0 bg-[#1e1f22] flex flex-col items-center gap-2 py-3 overflow-y-auto custom-scroll"
+        className="w-[72px] shrink-0 bg-[var(--rail)] flex flex-col items-center gap-2 py-3 overflow-y-auto no-scrollbar"
         aria-label="Servidores (grupos)"
         onDragOver={(e) => {
           // Soltar fora de qualquer pasta remove o grupo da pasta.
@@ -11023,33 +11295,48 @@ export function App() {
           moveGroupToFolderMut.mutate({ groupId: id, folderId: null });
         }}
       >
-        <button
-          type="button"
-          onClick={() => {
-            setNavMode("friends");
-            setView("arena");
-          }}
-          title="Amigos e conversas privadas"
-          aria-label="Amigos"
-          className={`w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
-            navMode === "friends" ? "bg-white text-zinc-950 font-bold rounded-xl ring-2 ring-[var(--accent)]" : "bg-[var(--surface-2)] hover:bg-white/10"
-          }`}
-        >
-          👥
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setNavMode("group");
-            setView("arena");
-          }}
-          title="FinFo"
-          aria-label="FinFo — início"
-          className="w-12 h-12 rounded-2xl bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-xl font-black hover:rounded-xl transition-all"
-        >
-          F
-        </button>
-        <div className="w-8 h-px bg-[var(--border-strong)]" aria-hidden="true" />
+        {railItem({
+          active: navMode === "friends",
+          badge: (friendRequestsQuery.data?.incoming.length ?? 0) + unreadDms.length,
+          children: (
+            <button
+              type="button"
+              onClick={() => {
+                setNavMode("friends");
+                setView("arena");
+              }}
+              title="Amigos e mensagens diretas"
+              aria-label="Amigos"
+              className={`${railBtn(navMode === "friends")} text-2xl font-extrabold`}
+            >
+              F
+            </button>
+          ),
+        })}
+        {/* Conversas com mensagem nova sobem para o trilho. */}
+        {unreadDms.map((t) =>
+          railItem({
+            key: `dm-${t.peerId}`,
+            unread: true,
+            badge: 1,
+            children: (
+              <button
+                type="button"
+                onClick={() => {
+                  setNavMode("friends");
+                  setView("arena");
+                  openPv(memberForPeer(t.peerId, t.peerName));
+                }}
+                title={`${dmThreadInfo(t).name}: mensagem nova`}
+                aria-label={`Mensagem nova de ${dmThreadInfo(t).name}`}
+                className="w-12 h-12 rounded-full overflow-hidden bg-[var(--surface)]"
+              >
+                <img src={dmThreadInfo(t).src} alt="" className="w-full h-full object-cover" />
+              </button>
+            ),
+          }),
+        )}
+        <div className="w-8 h-0.5 rounded-full bg-[var(--surface)]" aria-hidden="true" />
         {/* Pastas de grupos (1.0.6): blocos recolhíveis com os ícones
             dentro; grupos sem pasta ficam fora dos blocos. Cor da pasta,
             selo de não lidos e arrastar para fora (1.0.16 — Pacote 10,
@@ -11101,12 +11388,12 @@ export function App() {
                 aria-label={`Pasta ${folder.name}`}
                 aria-expanded={open}
                 style={folder.color ? { backgroundColor: folder.color } : undefined}
-                className={`relative w-12 h-12 rounded-2xl flex items-center justify-center text-xl transition-all hover:rounded-xl ${
-                  folder.color ? "text-white" : "bg-[var(--surface-2)] hover:bg-white/10"
+                className={`relative w-12 h-12 rounded-2xl flex items-center justify-center transition-colors ${
+                  folder.color ? "text-white" : "bg-[var(--surface)] text-[var(--accent-soft)] hover:bg-[var(--hover)]"
                 }`}
               >
-                {open ? "📂" : "📁"}
-                {folderUnread && <span className="absolute -left-1 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-black/60" title="Mensagens não lidas na pasta" />}
+                <IconFolder className="w-6 h-6" />
+                {folderUnread && !open && <span className="absolute -left-3 top-1/2 -translate-y-1/2 w-1 h-2 rounded-r-full bg-white" title="Mensagens não lidas na pasta" />}
               </button>
               <span className="text-[9px] text-[var(--dim)] max-w-[60px] truncate leading-none">{folder.name}</span>
               {open && folderGroups.map((g) => renderRailGroupButton(g))}
@@ -11114,65 +11401,38 @@ export function App() {
           );
         })}
         {groups.filter((g) => !folderOfGroup(g.id)).map((g) => renderRailGroupButton(g))}
-        <button
-          type="button"
-          onClick={() => setModal("createGroup")}
-          title="Criar grupo"
-          aria-label="Criar novo grupo"
-          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-[var(--accent)] text-xl hover:bg-[var(--accent)]/20 transition"
-        >
-          +
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setInvitePrefill("");
-            setModal("invite");
-          }}
-          title="Entrar com convite"
-          aria-label="Entrar com código de convite"
-          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-xs hover:bg-white/10 transition"
-        >
-          🔑
-        </button>
-        {/* Descubra (1.0.16 — Pacote 5, layout Discord): o FinFo não tem
-            diretório público — grupos são privados e só se entra por
-            convite. A bússola abre a entrada por convite, sem inventar
-            descoberta. */}
-        <button
-          type="button"
-          onClick={() => {
-            setInvitePrefill("");
-            setModal("invite");
-          }}
-          title="Descubra — entrar num grupo com convite"
-          aria-label="Descubra — entrar com convite"
-          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-xl hover:bg-white/10 transition"
-        >
-          🧭
-        </button>
-        <button
-          type="button"
-          onClick={() => setDownloadAppsOpen(true)}
-          title="Baixar apps"
-          aria-label="Baixar apps"
-          className="w-12 h-12 rounded-full bg-[var(--surface-2)] text-xl hover:bg-white/10 transition"
-        >
-          ⬇️
-        </button>
-        {/* Engrenagem das Configurações do sistema no trilho, embaixo dos
-            ícones — o painel inferior do usuário foi removido; a engrenagem
-            é o único controle que fica (abre as Configurações). */}
-        <div className="flex-1" aria-hidden="true" />
-        <button
-          type="button"
-          onClick={() => openSettings("general")}
-          title="Configurações do sistema"
-          aria-label="Configurações do sistema"
-          className="w-12 h-12 rounded-2xl bg-[var(--surface-2)] flex items-center justify-center text-xl hover:bg-white/10 hover:rounded-xl transition-all"
-        >
-          ⚙️
-        </button>
+        {railItem({
+          children: (
+            <button type="button" onClick={() => setModal("createGroup")} title="Criar um servidor" aria-label="Criar novo grupo" className={railBtn(false, "ok")}>
+              <IconPlus />
+            </button>
+          ),
+        })}
+        {/* Não há diretório público: os grupos são privados e a bússola
+            abre a entrada por convite. */}
+        {railItem({
+          children: (
+            <button
+              type="button"
+              onClick={() => {
+                setInvitePrefill("");
+                setModal("invite");
+              }}
+              title="Entrar com convite"
+              aria-label="Entrar com código de convite"
+              className={railBtn(false, "ok")}
+            >
+              <IconCompass className="w-6 h-6" />
+            </button>
+          ),
+        })}
+        {railItem({
+          children: (
+            <button type="button" onClick={() => setDownloadAppsOpen(true)} title="Baixar o aplicativo" aria-label="Baixar apps" className={railBtn(false, "ok")}>
+              <IconDownload />
+            </button>
+          ),
+        })}
       </nav>
 
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -11180,17 +11440,15 @@ export function App() {
       {/* ===== Barra superior fina (1.0.16 — Pacote 5, layout Discord,
           ~40 px): nome do servidor centralizado (com ícone) e, à direita,
           "Caixa de Entrada" e "Ajuda". ===== */}
-      <header className="h-10 shrink-0 border-b border-[var(--border)] bg-white/[0.02] flex items-center px-3 relative z-30" aria-label="Barra superior">
+      <header className="h-9 shrink-0 bg-[var(--rail)] flex items-center px-2 relative z-30" aria-label="Barra superior">
         <div className="flex-1 min-w-0" aria-hidden="true" />
         <div className="absolute left-1/2 -translate-x-1/2 flex items-center gap-2 min-w-0 max-w-[55%]">
           {navMode === "friends" ? (
-            <span className="text-base shrink-0" aria-hidden="true">
-              👥
-            </span>
+            <IconFriends className="w-4 h-4 text-[var(--muted)]" />
           ) : (
-            <GroupIcon icon={group.icon} className="text-base shrink-0" imgClassName="w-5 h-5 rounded object-cover" />
+            <GroupIcon icon={group.icon} className="text-sm shrink-0" imgClassName="w-4 h-4 rounded object-cover" />
           )}
-          <h1 className="font-bold text-sm truncate">{navMode === "friends" ? "Mensagens diretas" : group.name}</h1>
+          <h1 className="font-semibold text-[13px] text-[var(--dim)] truncate">{navMode === "friends" ? "Mensagens diretas" : group.name}</h1>
         </div>
         <div className="flex-1 flex items-center justify-end gap-1 min-w-0">
           <div className="relative">
@@ -11203,11 +11461,11 @@ export function App() {
               aria-expanded={inboxOpen}
               aria-label="Caixa de Entrada"
               title="Caixa de Entrada"
-              className="relative h-8 px-2.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center gap-1.5 text-xs hover:bg-white/10 transition"
+              className={`relative w-8 h-8 min-h-0 rounded flex items-center justify-center hover:text-[var(--text)] ${inboxOpen ? "text-white" : "text-[var(--dim)]"}`}
             >
-              📥 <span className="hidden sm:inline">Caixa de Entrada</span>
+              <IconInbox />
               {unreadInboxItems.length > 0 && (
-                <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold flex items-center justify-center">
+                <span className="absolute -right-0.5 -bottom-0.5 min-w-4 h-4 px-1 rounded-full bg-[var(--danger)] text-white text-[10px] font-bold flex items-center justify-center ring-2 ring-[var(--rail)]">
                   {unreadInboxItems.length}
                 </span>
               )}
@@ -11215,7 +11473,7 @@ export function App() {
             {inboxOpen && (
               <>
                 <button type="button" aria-label="Fechar caixa de entrada" className="fixed inset-0 z-40 cursor-default" onClick={() => setInboxOpen(false)} />
-                <div className="absolute right-0 top-full mt-2 z-50 w-96 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-2">
+                <div className="absolute right-0 top-full mt-2 z-50 w-[480px] rounded-lg bg-[var(--surface-2)] border border-[var(--rail)] shadow-2xl p-2">
                   <div className="flex items-center gap-2 px-1 py-1">
                     <input
                       value={inboxSearch}
@@ -11231,7 +11489,7 @@ export function App() {
                         for (const gid of [...new Set((inboxQuery.data?.unread ?? []).map((i) => i.groupId))]) markGroupReadMut.mutate({ groupId: gid });
                         void queryClient.invalidateQueries({ queryKey: ["inbox"] });
                       }}
-                      className="text-[11px] text-[var(--accent)] hover:underline shrink-0"
+                      className="text-[11px] text-[var(--link)] hover:underline shrink-0"
                     >
                       Marcar tudo como lido
                     </button>
@@ -11243,7 +11501,7 @@ export function App() {
                         setView("arena");
                         setFriendsTab("pending");
                       }}
-                      className="text-[11px] text-[var(--accent)] hover:underline shrink-0"
+                      className="text-[11px] text-[var(--link)] hover:underline shrink-0"
                     >
                       Ver pedidos de amizade, {friendRequestsQuery.data?.incoming.length ?? 0}
                     </button>
@@ -11262,7 +11520,7 @@ export function App() {
                         role="tab"
                         aria-selected={inboxTab === tab}
                         onClick={() => setInboxTab(tab)}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${inboxTab === tab ? "bg-[var(--accent)]/20 text-[#c9cdfb]" : "text-[var(--dim)] hover:text-white hover:bg-white/5"}`}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${inboxTab === tab ? "bg-[var(--accent)]/20 text-[var(--accent-soft)]" : "text-[var(--dim)] hover:text-white hover:bg-white/5"}`}
                       >
                         {label}
                         {tab === "unread" && (inboxQuery.data?.unread.length ?? 0) > 0 && ` (${inboxQuery.data?.unread.length})`}
@@ -11387,31 +11645,31 @@ export function App() {
               aria-expanded={helpOpen}
               aria-label="Ajuda"
               title="Ajuda"
-              className="h-8 px-2.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center gap-1.5 text-xs hover:bg-white/10 transition"
+              className={`w-8 h-8 min-h-0 rounded flex items-center justify-center hover:text-[var(--text)] ${helpOpen ? "text-white" : "text-[var(--dim)]"}`}
             >
-              ❓ <span className="hidden sm:inline">Ajuda</span>
+              <IconHelp />
             </button>
             {helpOpen && (
               <>
                 <button type="button" aria-label="Fechar ajuda" className="fixed inset-0 z-40 cursor-default" onClick={() => setHelpOpen(false)} />
                 <div className="absolute right-0 top-full mt-2 z-50 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-3 space-y-2">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Ajuda rápida</p>
-                  <ul className="text-xs text-zinc-300 space-y-1 leading-relaxed">
-                    <li>• 1 clique num canal de voz seleciona; duplo clique entra na voz.</li>
-                    <li>• Botão direito numa mensagem, sala ou membro abre o menu.</li>
-                    <li>• Clique no seu avatar (canto inferior esquerdo) para gerenciar perfil e status.</li>
-                    <li>• Ctrl+K — troca rápida entre grupos, DMs e canais.</li>
-                    <li>• Grupos são privados: só se entra por convite.</li>
+                  <p className="text-sm font-semibold text-[var(--heading)]">Ajuda rápida</p>
+                  <ul className="text-sm text-[var(--dim)] space-y-1.5 list-disc pl-4">
+                    <li>Um clique no canal de voz mostra quem está lá. Dois cliques entram.</li>
+                    <li>Clique num vídeo da chamada para ampliar. Clique de novo para voltar à grade.</li>
+                    <li>Botão direito numa pessoa muda o volume só dela.</li>
+                    <li>Ctrl+M silencia o microfone e Ctrl+Shift+S compartilha a tela.</li>
+                    <li>Ctrl+K troca de servidor, conversa ou canal.</li>
                   </ul>
                   <button
                     type="button"
                     onClick={() => {
                       setHelpOpen(false);
-                      openSettings("general");
+                      openSettings(isDesktopApp() ? "general" : "account");
                     }}
                     className={btnPrimary}
                   >
-                    ⚙️ Abrir Configurações
+                    Abrir configurações
                   </button>
                 </div>
               </>
@@ -11437,41 +11695,42 @@ export function App() {
       )}
 
       {/* ===== Main (1.0.16 — Pacote 5, layout Discord): barra de canais
-          ~290 px + chat flexível + lista de membros ~250 px; as duas
-          laterais são redimensionáveis pelo divisor arrastável. ===== */}
-      {(
+          (240 px), conversa flexível e lista de membros (240 px). ===== */}
         <main className="flex-1 flex min-h-0">
           {/* --- Left rail: rooms + group --- */}
-          <div className="flex flex-col min-h-0 bg-[#2b2d31] overflow-visible shrink-0" style={{ width: channelWidth }} aria-label="Barra de canais">
+          <div className="flex flex-col min-h-0 bg-[var(--surface-2)] rounded-tl-lg overflow-visible shrink-0" style={{ width: channelWidth }} aria-label="Barra de canais">
             {navMode === "friends" ? (
-              <div className="px-3 py-2.5 border-b border-[var(--border)] flex items-center gap-2 shrink-0">
-                <span className="text-base" aria-hidden="true">
-                  👥
-                </span>
-                <div className="min-w-0">
-                  <span className="font-bold text-sm block truncate">Amigos</span>
-                  <span className="text-[11px] text-[var(--dim)] block truncate">Conversas e pedidos de amizade</span>
-                </div>
+              <div className="h-12 px-2.5 border-b border-[var(--rail)] flex items-center shrink-0">
+                <button type="button" onClick={() => setQuickSwitchOpen(true)} className="w-full min-h-0 h-7 px-2 rounded bg-[var(--rail)] text-left text-sm text-[var(--muted)] truncate">
+                  Buscar conversa ou canal
+                </button>
               </div>
             ) : (
-              <div className="px-2 py-2 border-b border-[var(--border)] shrink-0">
+              <div className="border-b border-[var(--rail)] shadow-sm shrink-0">
               <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGroupMenuOpen((o) => !o);
-                  }}
-                  aria-label="Selecionar grupo privado"
-                  className={`${btnGhost} flex items-center gap-2 font-medium w-full justify-between`}
-                >
-                  <GroupIcon icon={group.icon} className="text-base" imgClassName="w-6 h-6 rounded-md object-cover" />
-                  <span className="max-w-[220px] truncate">{group.name}</span>
-                  <span className="text-[var(--dim)]">▾</span>
-                </button>
+                <div className="h-12 flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGroupMenuOpen((o) => !o);
+                    }}
+                    aria-label={`Menu do servidor ${group.name}`}
+                    aria-expanded={groupMenuOpen}
+                    className="h-full min-w-0 flex-1 pl-4 pr-2 flex items-center gap-1.5 text-left font-semibold text-base text-[var(--heading)] hover:bg-[var(--hover)]"
+                  >
+                    <span className="truncate">{group.name}</span>
+                    {groupMenuOpen ? <IconClose className="w-4 h-4 text-[var(--dim)]" /> : <IconChevronDown className="w-4 h-4 text-[var(--dim)]" />}
+                  </button>
+                  {(isAdminOf(group) || myServerPerms(group).has("createInvite")) && (
+                    <button type="button" onClick={() => setModal("inviteShare")} title="Convidar para o servidor" aria-label="Convidar para o servidor" className="w-9 h-9 mr-1.5 rounded flex items-center justify-center text-[var(--dim)] hover:text-[var(--text)] hover:bg-[var(--hover)]">
+                      <IconUserPlus />
+                    </button>
+                  )}
+                </div>
                 {groupMenuOpen && (
                   <>
                     <button type="button" aria-label="Fechar menu de grupos" className="fixed inset-0 z-10 cursor-default" onClick={() => setGroupMenuOpen(false)} />
-                    <div className="absolute left-0 mt-2 w-80 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] shadow-2xl p-2 z-20">
+                    <div className="absolute left-2 right-2 min-w-[220px] mt-1 rounded-md bg-[#111214] shadow-2xl p-2 z-20 max-h-[calc(100vh-120px)] overflow-y-auto custom-scroll">
                       {/* Perfil do servidor (1.0.16 — P0-13, Pacote 4):
                           cartão do grupo ao clicar no nome dele — faixa,
                           descrição e tags. Só aparece quando o grupo tem
@@ -11503,115 +11762,70 @@ export function App() {
                           no "+" e no "Descubra" do trilho. */}
                       <div className="space-y-0.5" role="menu" aria-label={`Menu do servidor ${group.name}`}>
                         {(isAdminOf(group) || myServerPerms(group).has("createInvite")) && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => { setGroupMenuOpen(false); setModal("inviteShare"); }}
-                            className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                          >
-                            👤➕ Convidar para o servidor
+                          <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setModal("inviteShare"); }} className={serverMenuItem}>
+                            Convidar para o servidor <IconUserPlus className="w-[18px] h-[18px]" />
                           </button>
                         )}
                         {(isAdminOf(group) || canManageChannelsOf(group)) && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => { setGroupMenuOpen(false); openServerSettings(group); }}
-                            className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                          >
-                            ⚙️ Config. do servidor
+                          <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); openServerSettings(group); }} className={serverMenuItem}>
+                            Config. do servidor <IconGear className="w-[18px] h-[18px]" />
+                          </button>
+                        )}
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setServerSettingsGroup(group); setServerSettingsTab("roles"); }} className={serverMenuItem}>
+                            Cargos <IconTag className="w-[18px] h-[18px]" />
+                          </button>
+                        {(isAdminOf(group) || myServerPerms(group).has("manageChannels")) && (
+                          <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setNewRoomType("text"); setEditingRoomId(null); setModal("room"); }} className={serverMenuItem}>
+                            Criar canal <IconPlusCircle className="w-[18px] h-[18px]" />
                           </button>
                         )}
                         {(isAdminOf(group) || myServerPerms(group).has("manageChannels")) && (
-                          <>
-                            <button
-                              type="button"
-                              role="menuitem"
-                              onClick={() => { setGroupMenuOpen(false); setEditingRoomId(null); setModal("room"); }}
-                              className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                            >
-                              ＋ Criar canal
-                            </button>
-                            <button
-                              type="button"
-                              role="menuitem"
-                              onClick={() => { setGroupMenuOpen(false); setCategoryModalGroup(group); setCategoryName(""); }}
-                              className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                            >
-                              📁 Criar categoria
-                            </button>
-                          </>
+                          <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setCategoryModalGroup(group); setCategoryName(""); }} className={serverMenuItem}>
+                            Criar categoria <IconFolder className="w-[18px] h-[18px]" />
+                          </button>
                         )}
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => { setGroupMenuOpen(false); openEventModal(group); }}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                        >
-                          📅 Criar evento
-                        </button>
-                        {/* Central do Servidor (1.0.16 — Pacote 10, P1-18). */}
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => { setGroupMenuOpen(false); setServerHubGroup(group); }}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                        >
-                          🏠 Central do Servidor
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => { setGroupMenuOpen(false); setAppsDirectoryOpen(true); }}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                        >
-                          ▦ Diretório de Apps
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => { setGroupMenuOpen(false); setServerNotifGroup(group); }}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                        >
-                          🔔 Config. de notificação
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => { setGroupMenuOpen(false); openSettings("privacy"); }}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                        >
-                          🔒 Config. de privacidade
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => { setGroupMenuOpen(false); openServerProfile(group); }}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
-                        >
-                          ✏️ Editar perfil por servidor
-                        </button>
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); openEventModal(group); }} className={serverMenuItem}>
+                            Criar evento <IconCalendar className="w-[18px] h-[18px]" />
+                          </button>
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setServerHubGroup(group); }} className={serverMenuItem}>
+                            Central do servidor <IconHome className="w-[18px] h-[18px]" />
+                          </button>
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setAppsDirectoryOpen(true); }} className={serverMenuItem}>
+                            Diretório de apps <IconApps className="w-[18px] h-[18px]" />
+                          </button>
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setDevOpen(true); }} className={serverMenuItem}>
+                            Portal do desenvolvedor <IconCode className="w-[18px] h-[18px]" />
+                          </button>
+                        <div className="h-px bg-[var(--border)] my-1" aria-hidden="true" />
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); setServerNotifGroup(group); }} className={serverMenuItem}>
+                            Config. de notificação <IconBell className="w-[18px] h-[18px]" />
+                          </button>
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); openSettings("privacy"); }} className={serverMenuItem}>
+                            Config. de privacidade <IconShield className="w-[18px] h-[18px]" />
+                          </button>
+                        <button type="button" role="menuitem" onClick={() => { setGroupMenuOpen(false); openServerProfile(group); }} className={serverMenuItem}>
+                            Editar perfil por servidor <IconPencil className="w-[18px] h-[18px]" />
+                          </button>
                         <button
                           type="button"
                           role="menuitemcheckbox"
                           aria-checked={group.mySettings?.hideMutedChannels ?? false}
                           onClick={() => setHideMutedChannelsMut.mutate({ groupId: group.id, hide: !(group.mySettings?.hideMutedChannels ?? false) })}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5 flex items-center gap-2"
+                          className={serverMenuItem}
                         >
-                          <span className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] shrink-0 ${(group.mySettings?.hideMutedChannels ?? false) ? "bg-[var(--accent)] border-[var(--accent)] text-[var(--accent-ink)]" : "border-[var(--border-strong)]"}`}>
-                            {(group.mySettings?.hideMutedChannels ?? false) ? "✓" : ""}
+                          Ocultar silenciados
+                          <span className={`w-[18px] h-[18px] rounded border flex items-center justify-center shrink-0 ${(group.mySettings?.hideMutedChannels ?? false) ? "bg-[var(--accent)] border-[var(--accent)] text-white" : "border-[var(--dim)]"}`}>
+                            {(group.mySettings?.hideMutedChannels ?? false) && <IconCheck className="w-3.5 h-3.5" />}
                           </span>
-                          🙈 Ocultar canais silenciados
                         </button>
                         <div>
                           <button
                             type="button"
                             aria-expanded={serverMenuCopyOpen}
                             onClick={() => setServerMenuCopyOpen((v) => !v)}
-                            className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5 flex items-center justify-between"
+                            className={serverMenuItem}
                           >
-                            <span>📋 Copiar informações do servidor</span>
-                            <span className="text-[var(--dim)]">{serverMenuCopyOpen ? "▾" : "▸"}</span>
+                            Copiar informações <IconCopy className="w-[18px] h-[18px]" />
                           </button>
                           {serverMenuCopyOpen && (
                             <div className="ml-4 space-y-0.5">
@@ -11622,7 +11836,7 @@ export function App() {
                                   notify("ID do servidor copiado.");
                                   setGroupMenuOpen(false);
                                 }}
-                                className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                                className={serverMenuItem}
                               >
                                 Copiar ID do servidor
                               </button>
@@ -11634,7 +11848,7 @@ export function App() {
                                     notify("Link da imagem do ícone copiado.");
                                     setGroupMenuOpen(false);
                                   }}
-                                  className="w-full text-left px-2.5 py-2 rounded-lg text-sm hover:bg-white/5"
+                                  className={serverMenuItem}
                                 >
                                   Copiar link da imagem do ícone do servidor
                                 </button>
@@ -11653,381 +11867,32 @@ export function App() {
               </div>
               </div>
             )}
-            {navMode === "group" && view !== "voice" && (
-              <div className="px-2 pt-2 shrink-0">
-                <input
-                  type="text"
-                  value={roomSearch}
-                  onChange={(e) => setRoomSearch(e.target.value)}
-                  placeholder="⌕ Buscar ou ir para…"
-                  aria-label="Buscar sala"
-                  className="w-full bg-[var(--surface-3)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[13px] text-[var(--text)] placeholder:text-[var(--dim)] outline-none focus:border-[var(--accent)]/50"
-                />
-              </div>
-            )}
-            {navMode === "group" && (
-              // Compactação da view de voz (1.0.20): a sidebar TEM de
-              // mostrar os canais de texto e de voz com os ocupantes
-              // inline SEM rolar a 800 px de altura. theme.css impõe
-              // min-height 36px a todo <button> — sem o min-h-0 o py-1
-              // não encolhe nada (achado no smoke: só as linhas de
-              // ocupante, que são divs, encolheram). Só na view de voz;
-              // o chat mantém os 36px.
-              <nav className={`px-2 ${view === "voice" ? "pt-1" : "pt-2"} shrink-0 space-y-0.5`} aria-label="Navegação principal">
-                <button
-                  type="button"
-                  onClick={() => { setNavMode("group"); setView("arena"); }}
-                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition ${view === "arena" ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
-                >
-                  💬 Chat
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setServerSettingsGroup(group); setServerSettingsTab("roles"); }}
-                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white`}
-                >
-                  👑 Cargos
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDevOpen(true)}
-                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white`}
-                >
-                  🧑‍💻 Desenvolvedor
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setModal("inviteShare")}
-                  className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-2"} rounded-lg text-sm flex items-center gap-2 transition text-[var(--dim)] hover:bg-white/5 hover:text-white`}
-                >
-                  🔑 Convidar
-                </button>
-              </nav>
-            )}
-            {navMode === "group" && (
-            <section className={`${view === "voice" ? "p-1.5" : "p-2"} flex flex-col min-h-0 flex-1 overflow-y-auto custom-scroll`} aria-label="Canais do grupo">
-              {/* Canais de texto (modelo Discord): cada sala é um canal de
-                  texto — clicar abre o chat da sala, como antes. */}
-              <button
-                type="button"
-                onClick={() => setRoomsOpen((v) => !v)}
-                aria-expanded={roomsOpen}
-                className={`w-full px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0`}
-              >
-                <span><span className="text-[9px] mr-1">{roomsOpen ? "▾" : "▸"}</span>Canais de texto</span>
-              </button>
-              {roomsOpen && (
-              <div className="space-y-0.5">
-                {(() => {
-                  // Categorias (1.0.6): salas sem categoria ficam no topo,
-                  // sem cabeçalho; cada categoria tem cabeçalho recolhível.
-                  // Salas silenciadas somem quando "Ocultar canais
-                  // silenciados" está ligado no grupo.
-                  const hideMuted = group.mySettings?.hideMutedChannels ?? false;
-                  const visible = group.rooms.filter((r) => (!preview || preview.groupId !== group.id || preview.visibleRoomIds.has(r.id)) && !(hideMuted && r.muted) && (roomSearch.trim() === "" || r.name.toLowerCase().includes(roomSearch.trim().toLowerCase())));
-                  const catIds = new Set((group.categories ?? []).map((c) => c.id));
-                  const uncat = visible.filter((r) => !r.categoryId || !catIds.has(r.categoryId));
-                  const cats = (group.categories ?? []).map((c) => ({ ...c, rooms: visible.filter((r) => r.categoryId === c.id) }));
-                  // Categorias vazias TAMBÉM renderizam (cabeçalho com
-                  // contador 0): sem isso, criar uma categoria não mostra
-                  // nada até mover uma sala para ela — o usuário acha que
-                  // a criação falhou (achado no smoke Electron 1.0.6).
-                  return (
-                    <>
-                      {uncat.map((r) => renderTextRoomButton(r))}
-                      {cats.map((c) => {
-                        const open = categoriesOpen[c.id] ?? true;
-                        return (
-                          <div key={c.id}>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const next = !open;
-                                setCategoriesOpen((prev) => ({ ...prev, [c.id]: next }));
-                                // Colapso sincronizado (1.0.16 — Pacote 10,
-                                // P1-17): grava no servidor para os outros
-                                // clientes verem o mesmo colapso.
-                                setCategoryCollapsedMut.mutate({ groupId: group.id, categoryId: c.id, collapsed: !next });
-                              }}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                if (canManageChannelsOf(group)) setCategoryMenu({ x: e.clientX, y: e.clientY, groupId: group.id, categoryId: c.id, categoryName: c.name });
-                              }}
-                              aria-expanded={open}
-                              className="w-full px-2 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between"
-                            >
-                              <span><span className="text-[9px] mr-1">{open ? "▾" : "▸"}</span>{c.name}</span>
-                            </button>
-                            {open && c.rooms.map((r) => renderTextRoomButton(r))}
-                          </div>
-                        );
-                      })}
-                    </>
-                  );
-                })()}
-              </div>
-              )}
-              {/* Canais de voz (1.0.16 — Pacote 5,
-                  layout Discord): abaixo dos canais de texto, como no Discord.
-                  A mesma sala aparece como canal de voz — clicar entra
-                  SÓ na voz, sem trocar o chat de texto. Texto e voz são
-                  independentes: o chat continua na sala de texto atual, e
-                  a voz vai para a sala clicada. Embaixo de cada canal,
-                  quem está conectado nele (avatar, falando, mutado,
-                  transmitindo), como no Discord. A sala atual usa os
-                  participantes ao vivo; as outras usam o retrato do
-                  servidor (state.rooms[].voice). */}
-              <button
-                type="button"
-                onClick={() => setVoiceRoomsOpen((v) => !v)}
-                aria-expanded={voiceRoomsOpen}
-                className={`w-full px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center justify-between shrink-0`}
-              >
-                <span><span className="text-[9px] mr-1">{voiceRoomsOpen ? "▾" : "▸"}</span>Canais de voz</span>
-              </button>
-              {voiceRoomsOpen && (
-              <div className="space-y-0.5">
-                {group.rooms.filter((r) => !preview || preview.groupId !== group.id || preview.visibleRoomIds.has(r.id)).map((r) => {
-                  const rAllowed = r.myPermissions.includes("connect");
-                  const isCurrentVoice = voice.voiceRoomId === r.id;
-                  const occupants = isCurrentVoice ? roomParticipants : r.voice;
-                  // Cronômetro da chamada (1.0.16 — Pacote 5): da sala
-                  // atual, o início ao vivo do useVoice (heartbeat);
-                  // das outras, o início do estado (getState, 8 s).
-                  // Sem início real, sem cronômetro — nunca inventado.
-                  const callStartedAt = isCurrentVoice ? voice.voiceStartedAt : (r.voiceStartedAt ?? null);
-                  return (
-                    <div key={r.id}>
-                      <button
-                        type="button"
-                        disabled={!rAllowed}
-                        onClick={() => {
-                          // Igual ao Discord: clicar no canal de voz
-                          // entra na voz e abre a tela de voz direto
-                          // (sem aba "Voz & Tela"). Já estando nela, só
-                          // abre a tela.
-                          setSelectedVoiceRoomId(r.id);
-                          setView("voice");
-                          if (!isCurrentVoice) joinVoiceRoom(r.id);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            setSelectedVoiceRoomId(r.id);
-                            setView("voice");
-                            if (!isCurrentVoice) joinVoiceRoom(r.id);
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          // Na visualização "ver como cargo" não há gestão de sala.
-                          if (preview) return;
-                          setRoomMenu({ x: e.clientX, y: e.clientY, room: r, group });
-                        }}
-                        title={rAllowed ? (isCurrentVoice ? "Você está na voz desta sala — clique para abrir a tela de voz" : "Clique para entrar na voz desta sala") : "Sem permissão para conectar neste canal"}
-                        className={`w-full text-left px-3 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-sm flex items-center gap-2 transition ${isCurrentVoice ? "bg-[var(--border)] text-white font-semibold" : selectedVoiceRoomId === r.id ? "bg-white/5 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"} ${!rAllowed ? "opacity-50" : ""}`}
-                      >
-                        {/* Alto-falante verde (1.0.16 — Pacote 5, igual ao
-                            Discord): verde com chamada ativa, cinza sem. */}
-                        {r.isPrivate ? (
-                          <span>🔒</span>
-                        ) : (
-                          <SpeakerIcon className={`w-4 h-4 shrink-0 ${occupants.length > 0 ? "text-[#3BA55D]" : "text-[var(--dim)]"}`} />
-                        )}
-                        <span className="truncate flex-1">{r.name}</span>
-                        {isCurrentVoice && <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" title="Você está aqui" />}
-                        {callStartedAt !== null && occupants.length > 0 && <VoiceCallTimer startedAt={callStartedAt} />}
-                        {occupants.length > 0 && (
-                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${isCurrentVoice ? "bg-[var(--accent)] text-[var(--accent-ink)]" : "bg-[var(--accent)]/15 text-[#c9cdfb]"}`}>
-                            {occupants.length}
-                          </span>
-                        )}
-                      </button>
-                      {occupants.length > 0 && (
-                        <div className="ml-5 mt-0.5 space-y-0.5">
-                          {occupants.map((p) => {
-                            const occMember = memberForParticipant(p);
-                            const occName = occMember ? displayNameOf(occMember).split(" ")[0] : p.displayName.split(" ")[0];
-                            const connState = isCurrentVoice ? voice.peerConnStates[p.peerId] : undefined;
-                            // Ensurdecido é local (1.0.16 — Pacote 5): só a
-                            // minha linha mostra "Áudio desativado" — o
-                            // servidor não guarda deafen dos outros.
-                            const isSelfPeer = isCurrentVoice && p.peerId === voice.peerId;
-                            const audioOff = isSelfPeer && voice.deafened;
-                            return (
-                              <div
-                                key={p.peerId}
-                                className={`flex items-start gap-1.5 px-2 ${view === "voice" ? "py-0.5" : "py-1"} rounded-md text-xs text-[var(--dim)] hover:bg-white/5`}
-                                onDoubleClick={isCurrentVoice && p.sharing ? () => watchMemberScreen(p.peerId) : undefined}
-                                title={p.sharing ? "Transmitindo — duplo clique para assistir à transmissão" : undefined}
-                                onContextMenu={(e) => {
-                                  e.preventDefault();
-                                  if (occMember) openUserMenu(occMember, e.clientX, e.clientY, group.id);
-                                }}
-                              >
-                                {/* Avatar redondo pequeno (1.0.15, validado
-                                    no Discord): com selo vermelho de mic
-                                    silenciado junto ao avatar. */}
-                                <span className="relative shrink-0">
-                                  {(() => {
-                                    // Miniatura da voz (1.0.15): foto do
-                                    // membro, senão avatar padrão por id
-                                    // quando o peão é o fallback 👤.
-                                    const oSrc = voiceAvatarSrc(occMember?.avatarUrl ?? null, occMember?.userId ?? p.userId ?? p.peerId);
-                                    return (
-                                      <WhileSpeaking store={voice.speaking} id={isCurrentVoice && !p.muted ? p.peerId : null}>
-                                        {(speakingNow) => oSrc ? (
-                                          <img src={oSrc} alt="" className={`w-5 h-5 rounded-full object-cover shrink-0 ${speakingNow ? "speaking-ring" : ""}`} />
-                                        ) : (
-                                          <span className={`w-5 h-5 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-[11px] shrink-0 ${speakingNow ? "speaking-ring" : ""}`}>👤</span>
-                                        )}
-                                      </WhileSpeaking>
-                                    );
-                                  })()}
-                                  {p.muted || audioOff ? (
-                                    <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#3A2326] border border-[var(--surface)] flex items-center justify-center text-rose-400" title={audioOff ? "Áudio desativado" : "Microfone silenciado"}>
-                                      <MicOffIcon className="w-2.5 h-2.5" />
-                                    </span>
-                                  ) : null}
-                                </span>
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
-                                    {/* Ponto de conexão P2P (1.0.14): verde =
-                                        conectado, âmbar = conectando, vermelho =
-                                        falhou — o par mudo por ICE fica visível. */}
-                                    {connState && (
-                                      <span
-                                        title={peerConnLabel(connState)}
-                                        className={`w-2 h-2 rounded-full shrink-0 ${peerConnDotClass(connState)}`}
-                                      />
-                                    )}
-                                    <span className="truncate">{occName}</span>
-                                    {/* Layout da tela de voz (1.0.20, imagem
-                                        de referência): quem transmite mostra
-                                        o selo AO VIVO + 👁 (espectadores),
-                                        como no Discord — não só o 🖥️. */}
-                                    {p.sharing && (
-                                      <span className="shrink-0 flex items-center gap-1">
-                                        <span className="px-1 py-px rounded bg-[#E5484D] text-white text-[9px] font-bold leading-none" title="Transmitindo tela — duplo clique para assistir">
-                                          AO VIVO
-                                        </span>
-                                        {(() => {
-                                          const v = isCurrentVoice
-                                            ? (p.peerId === voice.peerId
-                                              ? voice.shareViewers
-                                              : (voice.remoteStreamMeta[p.peerId]?.viewers ?? 0))
-                                            : 0;
-                                          return v > 0 ? (
-                                            <span className="text-[10px] text-[var(--dim)]" title={`${v} espectador${v === 1 ? "" : "es"} assistindo (limite: 50)`}>
-                                              👁 {v}
-                                            </span>
-                                          ) : null;
-                                        })()}
-                                      </span>
-                                    )}
-                                  </div>
-                                  {/* Texto de estado embaixo do nome
-                                      (1.0.15/1.0.16, validado no Discord):
-                                      "Silenciado(a)" quando mutado,
-                                      "Áudio desativado" quando ensurdecido
-                                      (só a minha linha — deafen é local).
-                                      "Conectado em outro cliente" não
-                                      existe no FinFo. */}
-                                  {p.muted && <p className="text-[11px] text-rose-300/90 truncate">Silenciado(a)</p>}
-                                  {audioOff && <p className="text-[11px] text-rose-300/90 truncate">🔇 Áudio desativado</p>}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-              )}
-              {view !== "voice" && (!preview || preview.groupId !== group.id) && (
-                <button type="button" onClick={() => { setEditingRoomId(null); setModal("room"); }} className="mt-1.5 mb-1 w-full px-3 py-2 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/5 border border-dashed border-[var(--border)] shrink-0">
-                  ＋ Nova sala
-                </button>
-              )}
-            </section>
-            )}
-
-            {/* Botão "Eventos" na sidebar (1.0.16 — Pacote 5, layout
-                Discord): a seção de eventos volta para a barra de canais
-                (estava só na view "Voz & Tela" desde o mockup Clean). */}
-            {navMode === "group" && view !== "voice" && renderEventsSection()}
-
+            {navMode === "group" && renderChannelList()}
 
             {navMode === "friends" && (
               <section className="p-2 flex flex-col min-h-0 flex-1" aria-label="Canais privados">
-                <p className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Canais privados</p>
-                <input
-                  value={friendsSearch}
-                  onChange={(e) => setFriendsSearch(e.target.value)}
-                  type="text"
-                  placeholder="Encontre ou comece uma conversa"
-                  aria-label="Encontre ou comece uma conversa"
-                  className={`${inputCls} mb-1.5`}
-                />
-                <div className="space-y-1">
-                  {(
-                    [
-                      ["all", "👥 Amigos"],
-                      ["online", "🟢 Disponível"],
-                      ["pending", "📩 Pedidos"],
-                      ["add", "➕ Adicionar amigo"],
-                    ] as const
-                  ).map(([tab, label]) => (
-                    <button
-                      key={tab}
-                      type="button"
-                      onClick={() => { setFriendsTab(tab); setPvTarget(null); setView("arena"); }}
-                      className={`w-full text-left px-3 py-2 rounded-lg text-sm flex items-center gap-2 transition ${
-                        friendsTab === tab && !pvTarget ? "bg-[var(--border)] text-white font-semibold" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
-                      }`}
-                    >
-                      <span className="truncate flex-1">{label}</span>
-                      {tab === "pending" && (friendRequestsQuery.data?.incoming.length ?? 0) > 0 && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold">
-                          {friendRequestsQuery.data?.incoming.length}
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex items-center justify-between mt-2">
-                  <button
-                    type="button"
-                    onClick={() => setFriendsDmOpen((v) => !v)}
-                    aria-expanded={friendsDmOpen}
-                    className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white flex items-center gap-1"
-                  >
-                    <span><span className="text-[9px] mr-1">{friendsDmOpen ? "▾" : "▸"}</span>Mensagens diretas</span>
-                    <span>{dmThreads.length}</span>
+                <button
+                  type="button"
+                  onClick={() => { setView("arena"); setPvTarget(null); setFriendsTab(friendsTab === "add" ? "all" : friendsTab); }}
+                  className={`w-full h-11 min-h-0 px-3 rounded flex items-center gap-3 text-left text-[15px] font-medium shrink-0 ${!pvTarget ? "bg-[var(--selected)] text-white" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}
+                >
+                  <IconFriends className="w-6 h-6" />
+                  <span className="flex-1">Amigos</span>
+                  {(friendRequestsQuery.data?.incoming.length ?? 0) > 0 && (
+                    <span className="min-w-4 h-4 px-1 rounded-full bg-[var(--danger)] text-white text-[11px] font-bold leading-4 text-center">{friendRequestsQuery.data?.incoming.length}</span>
+                  )}
+                </button>
+                <div className="flex items-center h-7 mt-4 mb-1 pr-1 shrink-0">
+                  <button type="button" onClick={() => setFriendsDmOpen((v) => !v)} aria-expanded={friendsDmOpen} className="min-h-0 h-full flex-1 px-0.5 flex items-center gap-0.5 text-left text-xs font-semibold text-[var(--muted)] hover:text-[var(--text)]">
+                    {friendsDmOpen ? <IconChevronDown className="w-3 h-3" /> : <IconChevronRight className="w-3 h-3" />}
+                    Mensagens diretas
                   </button>
-                  <span className="flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setNewGroupDmOpen(true)}
-                      title="Mais opções"
-                      aria-label="Mais opções de mensagens diretas"
-                      className="w-6 h-6 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/10"
-                    >
-                      …
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDmCreateOpen((v) => !v)}
-                      title="Criar mensagem"
-                      aria-label="Criar mensagem"
-                      aria-expanded={dmCreateOpen}
-                      className="w-6 h-6 rounded-lg text-xs text-[var(--dim)] hover:text-white hover:bg-white/10"
-                    >
-                      ＋
-                    </button>
-                  </span>
+                  <button type="button" onClick={() => setNewGroupDmOpen(true)} title="Novo grupo privado" aria-label="Novo grupo privado" className="min-h-0 w-6 h-6 flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)]">
+                    <IconUserPlus className="w-4 h-4" />
+                  </button>
+                  <button type="button" onClick={() => setDmCreateOpen((v) => !v)} title="Criar mensagem direta" aria-label="Criar mensagem" aria-expanded={dmCreateOpen} className="min-h-0 w-6 h-6 flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)]">
+                    <IconPlus className="w-4 h-4" />
+                  </button>
                 </div>
                 {dmCreateOpen && (
                   <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-2 space-y-1 mb-1" aria-label="Criar mensagem">
@@ -12045,31 +11910,22 @@ export function App() {
                         }}
                         className="w-full text-left px-2 py-1.5 rounded-lg text-xs hover:bg-white/10 truncate"
                       >
-                        💬 {f.displayName}
+                        {f.displayName}
                       </button>
                     ))}
                   </div>
                 )}
                 {friendsDmOpen && (
-                <div className="space-y-1 overflow-y-auto custom-scroll flex-1">
-                  {dmThreads.length === 0 && (
-                    <p className="text-[11px] text-[var(--muted)] px-2 py-1">Nenhuma conversa ainda. Adicione um amigo e toque em 💬 Conversar.</p>
+                <div className="space-y-0.5 overflow-y-auto custom-scroll flex-1">
+                  {shownDmThreads.length === 0 && (
+                    <p className="text-sm text-[var(--muted)] px-2 py-1">Nenhuma conversa ainda. Adicione um amigo e mande a primeira mensagem.</p>
                   )}
-                  {dmThreads
-                    .filter((t) => !hiddenDmThreads.includes(t.peerId))
-                    .filter((t) => !friendsSearch.trim() || t.peerName.toLowerCase().includes(friendsSearch.trim().toLowerCase()) || t.lastText.toLowerCase().includes(friendsSearch.trim().toLowerCase()))
-                    .map(renderDmThread)}
+                  {shownDmThreads.map(renderDmThread)}
                 </div>
                 )}
               </section>
             )}
 
-            {/* Painel "Voz conectada" (1.0.15, igual ao do Discord):
-                aparece no rodapé da sidebar enquanto estou na voz, com
-                a sala/grupo, o botão de desconectar e a fileira de
-                transmissão — tela (Go Live) e câmera lado a lado. Os
-                outros botões do Discord (atividades, soundboard) não
-                existem no FinFo e não foram inventados aqui. */}
             <div className="mt-auto shrink-0 relative">
             {manageOwnOpen && (
               <ManageOwnProfilePanel
@@ -12087,8 +11943,7 @@ export function App() {
                 voiceAvatars={voicePanelAvatars}
                 onOpenVoice={() => {
                   setManageOwnOpen(false);
-                  setNavMode("group");
-                  setView("voice");
+                  if (voice.voiceRoomId) openVoiceView(voice.voiceRoomId);
                 }}
                 onViewFullProfile={() => {
                   setManageOwnOpen(false);
@@ -12103,134 +11958,35 @@ export function App() {
                 onClose={() => setManageOwnOpen(false)}
               />
             )}
-            {voice.voiceRoomId && voicePanelRoom && (
-              <div className={`border-t border-[var(--border)] bg-[#232428] px-3 ${view === "voice" ? "pt-1.5 pb-1.5 space-y-1.5" : "pt-2.5 pb-2 space-y-2"}`} aria-label="Voz conectada">
-                <div className="flex items-center gap-2 min-w-0">
-                  <VoicePingMeter ping={voice.voicePing} />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-bold leading-tight">Voz conectada</p>
-                    <p className="text-[11px] text-[var(--dim)] leading-tight truncate" title={`${voicePanelRoom.roomName} / ${voicePanelRoom.groupName}`}>
-                      {voicePanelRoom.roomName} / {voicePanelRoom.groupName}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void voice.leave()}
-                    title="Desconectar da voz"
-                    aria-label="Desconectar da voz"
-                    className="w-7 h-7 min-h-0 rounded-lg flex items-center justify-center text-sm shrink-0 hover:bg-white/10 text-[var(--dim)] hover:text-white"
-                  >
-                    📞
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void voice.toggleVideo()}
-                    title={voice.videoOn ? "Câmera ligada — clique para desligar" : "Ligar a câmera (vídeo pelo SFU LiveKit)"}
-                    aria-label={voice.videoOn ? "Desligar câmera" : "Ligar câmera"}
-                    className={`px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-xs font-medium border ${voice.videoOn ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
-                  >
-                    {voice.videoOn ? "📹 Vídeo ligado" : "📹 Vídeo"}
-                  </button>
-                  {/* Layout da tela de voz (1.0.20, imagem de referência):
-                      o botão de transmissão do painel é "Ao vivo" —
-                      vermelho quando transmitindo, como no Discord. */}
-                  <button
-                    type="button"
-                    onClick={() => void voice.toggleShare()}
-                    title={voice.sharing ? `Você está ao vivo${voice.shareQuality ? ` · ${voice.shareQuality.tier}${voice.shareQuality.rttMs != null ? ` · ${voice.shareQuality.rttMs} ms` : ""}` : ""} — clique para encerrar` : "Transmitir tela ao vivo (Ctrl+Shift+S) — no navegador, escolha a tela inteira ou só a janela do jogo; no app, escolha no seletor"}
-                    aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela ao vivo"}
-                    className={`px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-xs font-medium border ${voice.sharing ? "bg-[#E5484D] hover:bg-[#D13438] text-white border-[#E5484D]" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
-                  >
-                    🖥️ Ao vivo
-                  </button>
-                  {/* Supressão de ruído (estilo Krisp): botão rápido no
-                      canal de voz — alterna desligado <-> último modo
-                      ligado; o modo em si se escolhe em Voz e Vídeo. */}
-                  <button
-                    type="button"
-                    onClick={voice.toggleNoiseReduction}
-                    title={
-                      voice.noiseMode === "rnnoise"
-                        ? "Supressão de ruído RNNoise ligada (rede neural) — clique para desligar. Em lugar silencioso com microfone bom, pode deixar a voz artificial."
-                        : voice.noiseMode === "webrtc"
-                          ? "Redução de ruído padrão do navegador ligada — clique para desligar. O modo RNNoise fica em Configurações → Voz e Vídeo."
-                          : "Supressão de ruído desligada — clique para ligar."
-                    }
-                    aria-label={voice.noiseMode === "off" ? "Ligar supressão de ruído" : "Desligar supressão de ruído"}
-                    aria-pressed={voice.noiseMode !== "off"}
-                    className={`col-span-2 px-2 ${view === "voice" ? "py-1 min-h-0" : "py-1.5"} rounded-lg text-xs font-medium border ${voice.noiseMode !== "off" ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40" : "bg-[var(--surface-2)] border-[var(--border)] hover:bg-white/10"}`}
-                  >
-                    {voice.noiseMode === "rnnoise" ? "🎧 Ruído: RNNoise" : voice.noiseMode === "webrtc" ? "🎧 Ruído: Padrão" : "🎧 Ruído: Desligado"}
-                  </button>
-                </div>
-              </div>
-            )}
-            {/* Painel do usuário no rodapé da sidebar (mockup Clean):
-                avatar + nome + Online + mic/fone/engrenagem. A engrenagem
-                continua também no trilho esquerdo; mic/fone controlam a voz. */}
-            <div className="border-t border-[var(--border)] px-3 py-2.5 flex items-center gap-2.5 bg-[#232428] shrink-0">
-              <button type="button" onClick={openOwnProfile} title="Seu perfil — trocar banner e nameglow" aria-label="Seu perfil — trocar banner e nameglow" className="relative shrink-0">
-                {(() => {
-                  // Sem foto, o avatar padrão determinístico do usuário
-                  // (1.0.15) — nunca mais a inicial num círculo.
-                  const src = resolveAvatarUrl(profile.avatarUrl) ?? defaultAvatarUrlForUser(account.id);
-                  return src ? (
-                    <img src={src} alt="" className="w-9 h-9 rounded-full object-cover" />
-                  ) : (
-                    <span className="w-9 h-9 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center text-sm font-bold">
-                      {account.displayName.charAt(0).toUpperCase()}
-                    </span>
-                  );
-                })()}
-                <span className="absolute right-0 bottom-0"><StatusDot status={profile.status} size={12} /></span>
-              </button>
-              <div className="min-w-0 flex-1">
-                <button type="button" onClick={openOwnProfile} title="Seu perfil — trocar banner e nameglow" className="block text-[13px] font-bold truncate leading-tight hover:underline text-left max-w-full">
-                  <span style={nameStyleCss(parseNameStyle(profile.nameStyle))}>{account.displayName}</span>
-                </button>
-                <span className="block text-xs text-[var(--dim)] leading-tight truncate" title={profile.statusText ?? undefined}>{voice.voiceRoomId ? "Em voz" : profile.statusText || (profile.status === "idle" ? "Ausente" : profile.status === "dnd" ? "Não perturbe" : profile.status === "invisible" ? "Invisível" : "Online")}</span>
-              </div>
-              <div className="flex items-center gap-0.5 shrink-0">
-                <button type="button" onClick={voice.toggleMute} title={voice.muted ? "Microfone mutado — clique para ativar" : "Silenciar microfone"} aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"} className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${voice.muted ? "bg-rose-500/20 text-rose-300" : "hover:bg-white/10 text-[var(--dim)] hover:text-white"}`}>
-                  {voice.muted ? "🔇" : "🎙️"}
-                </button>
-                <button type="button" onClick={voice.toggleDeafen} title={voice.deafened ? "Ensurdecido — clique para voltar a ouvir" : "Ensurdecer"} aria-label={voice.deafened ? "Voltar a ouvir" : "Ensurdecer"} className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${voice.deafened ? "bg-rose-500/20 text-rose-300" : "hover:bg-white/10 text-[var(--dim)] hover:text-white"}`}>
-                  {voice.deafened ? "🔕" : "🎧"}
-                </button>
-                <button type="button" onClick={() => openSettings("general")} title="Configurações do sistema" aria-label="Configurações do sistema" className="w-8 h-8 rounded-lg flex items-center justify-center text-sm hover:bg-white/10 text-[var(--dim)] hover:text-white">
-                  ⚙️
-                </button>
-              </div>
-            </div>
+            {renderVoicePanel()}
+            {renderUserPanel()}
             </div>
           </div>
-
 
           {/* --- Center: Amigos ou sala ativa --- */}
           {navMode === "friends" && pvTarget ? (
         <div className="flex flex-1 min-w-0 min-h-0">
         <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative flex-1 min-w-0" aria-label={`Conversa privada com ${baseMemberName(pvTarget.name)}`}>
-          <div className="px-3.5 py-2.5 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <span className="w-2 h-2 rounded-full bg-[var(--accent)] shrink-0" />
-              <span className="text-[15px] font-bold truncate">@<span style={nameStyleCss(parseNameStyle(pvTarget.nameStyle))}>{baseMemberName(pvTarget.name)}</span></span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button type="button" onClick={() => setPvProfileOpen((v) => !v)} aria-label="Mostrar perfil" aria-expanded={pvProfileOpen} title="Mostrar perfil" className="text-[var(--dim)] hover:text-white text-sm px-1">
-                👤
+          <div className="h-12 px-4 shrink-0 border-b border-[var(--rail)] shadow-sm flex items-center gap-2">
+            <img src={pvAvatar(false)} alt="" className="w-6 h-6 rounded-full object-cover" />
+            <span className="min-w-0 flex-1 truncate font-semibold text-base text-[var(--heading)]" style={nameStyleCss(parseNameStyle(pvTarget.nameStyle))}>{baseMemberName(pvTarget.name)}</span>
+            {pvTarget.userId && (
+              <button type="button" onClick={() => void startCallFlow(pvTarget)} title="Ligar" aria-label={`Ligar para ${baseMemberName(pvTarget.name)}`} className="w-8 h-8 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-[var(--text)]">
+                <IconHeadphones />
               </button>
-              <button type="button" onClick={() => setPvTarget(null)} aria-label="Fechar chat privado" className="text-[var(--dim)] hover:text-white text-sm px-1">
-                ✕
-              </button>
-            </div>
+            )}
+            <button type="button" onClick={() => setPvProfileOpen((v) => !v)} aria-label="Mostrar perfil" aria-expanded={pvProfileOpen} title="Mostrar perfil" className={`w-8 h-8 min-h-0 rounded flex items-center justify-center ${pvProfileOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}>
+              <IconFriends />
+            </button>
+            <button type="button" onClick={() => setPvTarget(null)} aria-label="Fechar chat privado" title="Fechar" className="w-8 h-8 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-[var(--text)]">
+              <IconClose />
+            </button>
           </div>
-          <div className="flex-1 overflow-y-auto custom-scroll px-4 py-4 space-y-1 text-sm min-h-0">
-            <div className="pb-4 border-b border-[var(--border)] mb-2">
-              <AvatarBadge avatarUrl={pvTarget.avatarUrl} userId={pvTarget.userId ?? pvTarget.id} big round />
-              <h3 className="text-2xl font-bold mt-2">{baseMemberName(pvTarget.name)}</h3>
-              <p className="text-sm text-[var(--dim)] mt-1">Este é o começo do seu histórico de mensagens diretas com {baseMemberName(pvTarget.name)}.</p>
+          <div className="flex-1 min-h-0 py-4 overflow-y-auto custom-scroll flex flex-col text-[15px] [&>*:first-child]:mt-auto">
+            <div className="px-4 pb-4 space-y-2">
+              <img src={pvAvatar(false)} alt="" className="w-20 h-20 rounded-full object-cover" />
+              <h3 className="text-3xl font-bold text-[var(--heading)]">{baseMemberName(pvTarget.name)}</h3>
+              <p className="text-[15px] text-[var(--dim)]">Este é o começo da conversa de vocês.</p>
             </div>
             {/* Bloqueados (1.0.6): as mensagens deles não renderizam no PV. */}
             {(pvQuery.data?.messages ?? [])
@@ -12249,41 +12005,41 @@ export function App() {
                     key={m.id}
                     type="button"
                     onClick={() => setRevealedIgnored((prevSet) => new Set(prevSet).add(m.id))}
-                    className="w-full text-left rounded-lg px-1.5 py-1 bg-white/[0.03] text-[var(--dim)] hover:bg-white/[0.06]"
+                    className="text-left min-h-0 px-4 py-1 text-sm text-[var(--muted)] hover:bg-black/10"
                   >
-                    🙈 Mensagem de usuário ignorado — clique para mostrar
+                    Mensagem de alguém que você ignorou. Clique para mostrar.
                   </button>
                 );
               }
               return (
-                <div key={m.id} className={grouped ? "" : "mt-4 first:mt-0"}>
+                <div key={m.id} className={grouped ? "" : "mt-[17px]"}>
                   {dayChanged && (
-                    <div className="flex items-center gap-3 py-2" aria-label={`Mensagens de ${dayLabel(m.createdAt)}`}>
+                    <div className="flex items-center gap-3 px-4 pb-3" aria-label={`Mensagens de ${dayLabel(m.createdAt)}`}>
                       <div className="flex-1 border-t border-[var(--border)]" />
                       <span className="text-[11px] font-semibold text-[var(--dim)]">{dayLabel(m.createdAt)}</span>
                       <div className="flex-1 border-t border-[var(--border)]" />
                     </div>
                   )}
-                <div className="group flex items-start gap-3 rounded-lg px-1.5 py-0.5 hover:bg-white/[0.03]">
+                <div className="group relative flex items-start gap-4 px-4 py-0.5 hover:bg-black/10">
                   {!grouped ? (
-                    <AvatarBadge avatarUrl={m.fromSelf ? profile.avatarUrl : pvTarget.avatarUrl} userId={m.fromSelf ? account.id : (pvTarget.userId ?? pvTarget.id)} />
+                    <img src={pvAvatar(m.fromSelf)} alt="" className="w-10 h-10 mt-0.5 rounded-full object-cover shrink-0" />
                   ) : (
-                    <div className="w-8 shrink-0" aria-hidden="true" />
+                    <div className="w-10 shrink-0" aria-hidden="true" />
                   )}
                   <div className="min-w-0 flex-1">
-                  <div className={`relative flex items-center gap-1.5 ${grouped ? "h-0" : ""}`}>
+                  <div className={`flex items-baseline gap-2 ${grouped ? "h-0" : ""}`}>
                     {!grouped && (m.fromSelf ? (
-                      <StyledName name={account.displayName} fallbackClass="text-zinc-100 font-bold" nameStyle={profile.nameStyle} />
+                      <StyledName name={account.displayName} fallbackClass="text-[var(--heading)]" className="text-base font-medium leading-[22px]" nameStyle={profile.nameStyle} />
                     ) : (
-                      <StyledName name={baseMemberName(pvTarget.name)} fallbackClass="text-zinc-100 font-bold" className="truncate min-w-0" nameStyle={pvTarget.nameStyle} />
+                      <StyledName name={baseMemberName(pvTarget.name)} fallbackClass="text-[var(--heading)]" className="text-base font-medium leading-[22px] truncate min-w-0" nameStyle={pvTarget.nameStyle} />
                     ))}
-                    {!grouped && <span className="text-[11px] text-[var(--muted)] shrink-0">{formatMessageTime(m.createdAt, m.time)}</span>}
-                    <span className="absolute right-0 -top-3 flex gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-1 py-0.5 z-10">
-                      <button type="button" title="Responder" aria-label="Responder mensagem privada" onClick={() => setPvReplyTo({ id: m.id, senderName: m.fromSelf ? "Você" : baseMemberName(pvTarget?.name ?? "PV"), text: m.text })} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
-                        ↩️
+                    {!grouped && <span className="text-xs text-[var(--muted)] shrink-0">{formatMessageTime(m.createdAt, m.time)}</span>}
+                    <span className="absolute right-4 -top-4 flex shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 bg-[var(--surface)] border border-[var(--border)] rounded p-0.5 shadow z-10">
+                      <button type="button" title="Responder" aria-label="Responder mensagem privada" onClick={() => setPvReplyTo({ id: m.id, senderName: m.fromSelf ? "Você" : baseMemberName(pvTarget?.name ?? "PV"), text: m.text })} className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-white/10">
+                        <IconReply className="w-4 h-4" />
                       </button>
-                      <button type="button" title="Reagir com emoji" aria-label="Reagir com emoji" onClick={() => setPvReactPickerFor(pvReactPickerFor === m.id ? null : m.id)} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
-                        😀
+                      <button type="button" title="Reagir com emoji" aria-label="Reagir com emoji" onClick={() => setPvReactPickerFor(pvReactPickerFor === m.id ? null : m.id)} className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-white/10">
+                        <IconSmile className="w-4 h-4" />
                       </button>
                       {isOwn && (
                         <>
@@ -12295,18 +12051,18 @@ export function App() {
                               setPvEditingId(m.id);
                               setPvEditText(m.text);
                             }}
-                            className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                            className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-white/10"
                           >
-                            ✏️
+                            <IconPencil className="w-4 h-4" />
                           </button>
                           <button
                             type="button"
                             title="Apagar mensagem"
                             aria-label="Apagar mensagem privada"
                             onClick={() => setPvConfirmingDeleteId(pvConfirmingDeleteId === m.id ? null : m.id)}
-                            className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
+                            className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-white/10"
                           >
-                            🗑️
+                            <IconTrash className="w-4 h-4" />
                           </button>
                         </>
                       )}
@@ -12314,7 +12070,7 @@ export function App() {
                   </div>
                   {reply && (
                     <p className="text-[11px] text-[var(--dim)] border-l-2 border-[var(--border-strong)] pl-2 mt-0.5 truncate">
-                      ↩️ {baseMemberName(reply.senderName)}: {reply.text || "📷 Print"}
+                      {baseMemberName(reply.senderName)}: {reply.text || "Print"}
                     </p>
                   )}
                   {pvEditingId === m.id ? (
@@ -12328,7 +12084,7 @@ export function App() {
                       <input
                         value={pvEditText}
                         onChange={(e) => setPvEditText(e.target.value)}
-                        className="flex-1 bg-black/50 border border-[var(--border)] rounded-lg px-2 py-1 text-xs outline-none"
+                        className="flex-1 min-w-0 bg-[var(--surface-3)] rounded-lg px-3 py-2 text-[15px] outline-none"
                         aria-label="Editar mensagem privada"
                         autoFocus
                       />
@@ -12343,13 +12099,13 @@ export function App() {
                         }}
                         className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px]"
                       >
-                        ✕
+                        <IconClose className="w-4 h-4" />
                       </button>
                     </form>
                   ) : (
                     <>
                       {m.text && (
-                        <span className="text-zinc-400">
+                        <span className="text-[var(--text)]">
                           <MessageText text={m.text} memberNames={[selfBase, baseMemberName(pvTarget?.name ?? "")]} selfBaseName={selfBase} />
                         </span>
                       )}
@@ -12368,7 +12124,7 @@ export function App() {
                               type="button"
                               title={r.users.join(", ")}
                               onClick={() => toggleReactionMut.mutate({ kind: "pv", messageId: m.id, emoji: r.emoji })}
-                              className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)]/50 text-[#c9cdfb]" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                              className={`h-6 min-h-0 px-1.5 rounded-lg border text-sm ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)] text-[var(--accent-soft)]" : "bg-[var(--surface-2)] border-transparent hover:border-[var(--border-strong)]"}`}
                             >
                               {r.emoji} {r.count}
                             </button>
@@ -12380,7 +12136,7 @@ export function App() {
                   {pvConfirmingDeleteId === m.id && (
                     <span className="flex items-center gap-1.5 mt-1 text-[11px]">
                       Apagar?
-                      <button type="button" onClick={() => deletePvMut.mutate(m.id)} className="px-2 py-0.5 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] font-semibold">
+                      <button type="button" onClick={() => deletePvMut.mutate(m.id)} className="px-2 py-0.5 rounded bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white font-semibold">
                         Apagar
                       </button>
                       <button type="button" onClick={() => setPvConfirmingDeleteId(null)} className="px-2 py-0.5 rounded bg-white/5 hover:bg-white/10">
@@ -12415,10 +12171,10 @@ export function App() {
           {pvReplyTo && (
             <div className="px-3 pt-2 flex items-center gap-2 text-[11px] text-[var(--dim)] bg-[var(--surface)]">
               <span className="truncate">
-                ↩️ Respondendo a <strong className="text-zinc-200">{baseMemberName(pvReplyTo.senderName)}</strong>: {pvReplyTo.text || "📷 Print"}
+                Respondendo a <strong className="text-[var(--heading)]">{baseMemberName(pvReplyTo.senderName)}</strong>: {pvReplyTo.text || "Print"}
               </span>
               <button type="button" onClick={() => setPvReplyTo(null)} aria-label="Cancelar resposta" className="shrink-0 px-1 py-0.5 rounded bg-white/5 hover:bg-white/10">
-                ✕
+                <IconClose className="w-4 h-4" />
               </button>
             </div>
           )}
@@ -12434,7 +12190,7 @@ export function App() {
                 }}
                 className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[11px]"
               >
-                ✕
+                <IconClose className="w-4 h-4" />
               </button>
             </div>
           )}
@@ -12448,7 +12204,7 @@ export function App() {
               setPvError("");
               sendPvMut.mutate();
             }}
-            className="p-2 border-t border-[var(--border)] flex gap-1.5 bg-[var(--surface)]"
+            className="mx-4 mb-4 mt-1 shrink-0 min-h-11 px-2 rounded-lg bg-[var(--surface-3)] flex items-center gap-1.5"
           >
             <input
               ref={pvImageInputRef}
@@ -12470,8 +12226,8 @@ export function App() {
                 })();
               }}
             />
-            <button type="button" onClick={() => pvImageInputRef.current?.click()} title="Anexar print" aria-label="Anexar print no PV" className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
-              📎
+            <button type="button" onClick={() => pvImageInputRef.current?.click()} title="Anexar print" aria-label="Anexar print no PV" className="w-9 h-9 min-h-0 flex items-center justify-center text-[var(--dim)] hover:text-[var(--text)]">
+              <IconPlusCircle className="w-6 h-6" />
             </button>
             <textarea
               name="text"
@@ -12501,33 +12257,35 @@ export function App() {
                   }
                 })();
               }}
-              placeholder={`Conversar com @${baseMemberName(pvTarget.name)}`}
+              placeholder={`Conversar com ${baseMemberName(pvTarget.name)}`}
               aria-label="Mensagem privada"
-              className="flex-1 bg-[#383a40] border-0 rounded-lg px-3 py-2.5 text-[15px] outline-none resize-none max-h-32 min-w-0"
+              className="flex-1 min-w-0 bg-transparent px-1 py-2.5 text-base leading-[22px] placeholder:text-[var(--muted)] outline-none resize-none max-h-32"
             />
-            <button type="submit" className={`${btnPrimary} text-xs px-3 py-1.5`}>
-              Enviar
+            <button type="submit" title="Enviar" aria-label="Enviar mensagem privada" className="w-9 h-9 min-h-0 flex items-center justify-center text-[var(--dim)] hover:text-[var(--accent-soft)]">
+              <IconSend />
             </button>
           </form>
-          {pvError && <p className="text-xs text-rose-300 px-3 py-1.5 bg-[var(--surface)]">{pvError}</p>}
+          {pvError && <p className="text-xs text-rose-300 px-4 pb-3">{pvError}</p>}
         </section>
         {pvProfileOpen && (
-          <aside className="w-[310px] shrink-0 bg-[#232428] border-l border-[var(--border)] overflow-y-auto custom-scroll hidden lg:block" aria-label={`Perfil de ${baseMemberName(pvTarget.name)}`}>
-            {pvTarget.bannerUrl && <img src={pvTarget.bannerUrl} alt="" className="w-full h-28 object-cover" />}
+          <aside className="w-[310px] shrink-0 bg-[var(--panel)] overflow-y-auto custom-scroll hidden lg:block" aria-label={`Perfil de ${baseMemberName(pvTarget.name)}`}>
+            {pvTarget.bannerUrl ? <ProfileBanner bannerId={pvTarget.bannerUrl} className="w-full h-28 object-cover" /> : <div className="w-full h-28 bg-[var(--accent)]" aria-hidden="true" />}
             <div className="p-4">
-              <AvatarBadge avatarUrl={pvTarget.avatarUrl} userId={pvTarget.userId ?? pvTarget.id} big round status={pvTarget.status} />
-              <h3 className="text-xl font-bold mt-3">{baseMemberName(pvTarget.name)}</h3>
+              <span className="relative inline-flex -mt-12 rounded-full ring-[6px] ring-[var(--panel)] bg-[var(--panel)] [--surface-2:var(--panel)]">
+                <AvatarBadge avatarUrl={pvTarget.avatarUrl} userId={pvTarget.userId ?? pvTarget.id} big round status={pvTarget.status} />
+              </span>
+              <h3 className="text-xl font-bold mt-2 text-[var(--heading)]" style={nameStyleCss(parseNameStyle(pvTarget.nameStyle))}>{baseMemberName(pvTarget.name)}</h3>
               {pvTarget.statusText && <p className="text-sm text-[var(--dim)] mt-0.5">{pvTarget.statusText}</p>}
-              <div className="mt-4 p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-3">
+              <div className="mt-4 p-3 rounded-lg bg-[var(--rail)] space-y-3">
                 {pvTarget.about && (
                   <div>
-                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Sobre mim</p>
+                    <p className="text-xs font-bold text-[var(--heading)]">Sobre mim</p>
                     <p className="text-sm mt-1 break-words">{pvTarget.about}</p>
                   </div>
                 )}
                 <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Status</p>
-                  <p className="text-sm mt-1">{pvTarget.status === "online" ? "🟢 Online" : pvTarget.status === "idle" ? "🌙 Ausente" : pvTarget.status === "dnd" ? "⛔ Não perturbe" : "⚫ Offline"}</p>
+                  <p className="text-xs font-bold text-[var(--heading)]">Status</p>
+                  <p className="text-sm mt-1">{pvTarget.status === "online" ? "Online" : pvTarget.status === "idle" ? "Ausente" : pvTarget.status === "dnd" ? "Não perturbe" : "Offline"}</p>
                 </div>
               </div>
             </div>
@@ -12535,7 +12293,7 @@ export function App() {
         )}
         </div>
           ) : navMode === "friends" ? (
-            <div className="flex flex-1 min-w-0 gap-3 pr-3 py-3">
+            <div className="flex flex-1 min-w-0">
             <FriendsCenter
               friends={friendsQuery.data?.friends ?? []}
               incoming={friendRequestsQuery.data?.incoming ?? []}
@@ -12559,15 +12317,15 @@ export function App() {
             {/* Painel direito "Ativo agora" (1.0.16 — PACOTE 8, igual ao
                 do Discord): cartões de quem está em voz, com avatares —
                 dados reais da presença de voz dos grupos. */}
-            <aside className="w-[250px] shrink-0 bg-[var(--surface)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col min-h-0" aria-label="Ativo agora">
-              <div className="p-3.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0">
-                <h2 className="font-bold text-base">Ativo agora</h2>
+            <aside className="w-[340px] shrink-0 bg-[var(--surface)] border-l border-[var(--border)] overflow-hidden flex flex-col min-h-0" aria-label="Ativo agora">
+              <div className="px-4 pt-4 pb-2 shrink-0">
+                <h2 className="font-bold text-xl text-[var(--heading)]">Ativo agora</h2>
               </div>
               <div className="flex-1 overflow-y-auto custom-scroll p-3 space-y-2 min-h-0">
                 {(() => {
                   const inVoiceFriends = (friendsQuery.data?.friends ?? []).filter((f) => f.inVoice);
                   if (inVoiceFriends.length === 0) {
-                    return <p className="text-xs text-[var(--dim)]">Nenhum amigo em voz agora.</p>;
+                    return <p className="text-sm text-[var(--dim)] text-center pt-4">Nenhum amigo em voz agora. Quando alguém entrar num canal, aparece aqui.</p>;
                   }
                   return inVoiceFriends.map((f) => {
                     let where: string | null = null;
@@ -12582,7 +12340,7 @@ export function App() {
                     }
                     const fSrc = resolveAvatarUrl(f.avatarUrl) ?? defaultAvatarUrlForUser(f.userId);
                     return (
-                      <div key={f.userId} className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+                      <div key={f.userId} className="p-3 rounded-lg bg-[var(--surface-2)]">
                         <div className="flex items-center gap-2">
                           <span className="relative w-9 h-9 rounded-full shrink-0">
                             {fSrc ? (
@@ -12592,7 +12350,7 @@ export function App() {
                                 {f.displayName.charAt(0).toUpperCase()}
                               </span>
                             )}
-                            <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] bg-[var(--accent)]" title="Online" />
+                            <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface-2)] bg-[var(--ok)]" title="Online" />
                           </span>
                           <div className="min-w-0 flex-1">
                             <p className="text-sm font-bold truncate">{f.displayName}</p>
@@ -12601,7 +12359,7 @@ export function App() {
                         </div>
                         {where && <p className="text-[11px] text-[var(--dim)] mt-1.5 truncate">{where}</p>}
                         <button type="button" onClick={() => openPv({ id: f.userId, name: f.displayName, isSelf: false, roleIds: [], highestRoleColor: null, temporary: false, userId: f.userId, timeoutUntil: null, bannerUrl: f.bannerUrl ?? null, nameStyle: f.nameStyle ?? null, avatarUrl: f.avatarUrl ?? null, presence: null, verificationCode: null, note: null, friendNickname: null, baseName: f.displayName, status: (f.status ?? "offline") as Member["status"], statusText: f.statusText ?? null, about: null, rulesAccepted: false, verified: false })} className={`${btnPrimary} text-xs px-3 py-1.5 mt-2 w-full`}>
-                          💬 Mensagem
+                          Mandar mensagem
                         </button>
                       </div>
                     );
@@ -12613,349 +12371,21 @@ export function App() {
           ) : (
           <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative flex-1 min-w-0" aria-label="Sala ativa">
             {view === "voice" ? (
-              <>
-                {/* Cabeçalho em UMA linha (1.0.20, imagem de referência):
-                    os botões de Grade/Focada, Convidar e Chat saíram do
-                    topo — Grade/Focada já existe na pílula inferior, e
-                    Convidar/Chat continuam na navegação da sidebar. Só
-                    ficam o nome da sala, a linha ao vivo (flex-1 com
-                    ellipsis) e o toggle de membros. Sem isso, o centro
-                    (~655 px a 1280) não cabia e o topo quebrava em 2
-                    linhas no PNG de prova. */}
-                <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] shrink-0 flex flex-nowrap items-center gap-2 min-w-0">
-                  <span className="text-base shrink-0">🔊</span>
-                  {/* O nome da sala nunca some: sem o shrink-0, a linha
-                      ao vivo (shrink-0) espremia o h2 até largura zero
-                      no modo Grade — no PNG de prova o topo mostrava só
-                      "| Ana está ao vivo…", sem "Voz Teste". Agora o h2
-                      é fixo (com max-w para truncar nome longo) e a
-                      linha ao vivo é quem encolhe/trunca. */}
-                  <h2 className="font-bold text-[15px] truncate min-w-0 shrink-0 max-w-[220px]">{stageRoomName}</h2>
-                  {/* Layout da tela de voz (1.0.20, imagem de referência):
-                      linha ao vivo no topo — "{nome} está ao vivo ·
-                      Janela do aplicativo · 720p/30fps · com áudio". */}
-                  {liveLine && (
-                    <>
-                      <span className="text-[var(--dim)] shrink-0" aria-hidden="true">|</span>
-                      <span className="text-[13px] truncate min-w-0 flex-1 flex items-center gap-1.5" title={liveLine}>
-                        <span className="w-2 h-2 rounded-full bg-[#E5484D] shrink-0" />
-                        <span className="truncate">{liveLine}</span>
-                      </span>
-                    </>
-                  )}
-                  <div className="ml-auto flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setMembersOpen((v) => !v)}
-                      aria-expanded={membersOpen}
-                      title={membersOpen ? "Esconder membros" : "Mostrar membros"}
-                      aria-label={membersOpen ? "Esconder painel de membros" : "Mostrar painel de membros"}
-                      className={`px-2 py-1.5 rounded-lg border text-xs ${membersOpen ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
-                    >
-                      👥
-                    </button>
-                  </div>
-                </div>
-                {!allowed ? (
-                  <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-                    <div className="w-14 h-14 rounded-2xl bg-white/5 border border-[var(--border)] flex items-center justify-center text-2xl mb-3">🔒</div>
-                    <h3 className="text-lg font-bold">Canal privado</h3>
-                    <p className="text-sm text-[var(--dim)] max-w-md mt-1.5">Você não tem permissão para ver este canal.</p>
-                  </div>
-                ) : (
-                  <>
-                    <div className="flex-1 overflow-y-auto custom-scroll px-3 py-3 space-y-4 min-h-0">
-                      {/* Layout da tela de voz (1.0.20): no modo Grade a
-                          transmissão vive como PRIMEIRO TILE da grade
-                          (abaixo), não no palco separado — o palco só
-                          aparece na Focada. Minimizado, o PiP assume e
-                          o tile some junto com o palco. */}
-                      {voiceViewMode === "grid" && stageActive && !stageMinimized ? null : renderStage()}
-                      <section aria-label="Participantes da voz">
-                        <div className={voiceViewMode === "focused" ? "flex gap-2 overflow-x-auto custom-scroll pb-1" : "grid grid-cols-2 gap-2 max-w-[1000px] mx-auto w-full"}>
-                          {/* Tile da transmissão em destaque (imagem de
-                              referência do Allef): primeiro tile da
-                              grade, com o vídeo, o selo "AO VIVO ·
-                              720p/30" e o nome de quem transmite. Clique
-                              abre a Focada (palco grande). */}
-                          {voiceViewMode === "grid" && stageActive && !stageMinimized && (
-                            <button
-                              type="button"
-                              onClick={() => setVoiceViewMode("focused")}
-                              title="Clique para ver a transmissão em destaque"
-                              aria-label="Ver transmissão em destaque"
-                              className="relative rounded-lg bg-black overflow-hidden text-left aspect-video"
-                            >
-                              {gridStream ? (
-                                <video
-                                  ref={gridStreamVideoRef}
-                                  autoPlay
-                                  playsInline
-                                  muted={voice.sharing && !displayedRemoteScreen}
-                                  className="w-full aspect-video bg-black object-contain"
-                                  aria-label={`Transmissão de ${gridStreamFirstName}`}
-                                />
-                              ) : (
-                                <div className="w-full aspect-video bg-[var(--surface-3)] flex flex-col items-center justify-center gap-1 text-center p-3">
-                                  <span className="text-2xl" aria-hidden="true">🖥️</span>
-                                  <p className="text-xs font-semibold">{gridStreamFirstName} iniciou uma transmissão</p>
-                                  <p className="text-[11px] text-[var(--dim)]">Conectando à transmissão…</p>
-                                </div>
-                              )}
-                              <span className="absolute left-2 bottom-2 flex items-center gap-1.5 rounded bg-black/70 px-2 py-1 text-xs max-w-[calc(100%-16px)]">
-                                <span className="font-bold truncate">{gridStreamFirstName}</span>
-                                <span className="px-1.5 py-px rounded bg-[#E5484D] text-white font-bold shrink-0">AO VIVO</span>
-                                {liveTileQ && <span className="text-white/70 shrink-0">· {liveTileQ}</span>}
-                              </span>
-                              {gridStreamHeld && (
-                                <span className="absolute left-2 top-2 rounded bg-amber-500/90 text-zinc-950 text-[11px] font-bold px-2 py-0.5">
-                                  ⏸ Último quadro segurado
-                                </span>
-                              )}
-                            </button>
-                          )}
-                          {voiceGridParticipants.filter((pp) => pp.peerId !== displayedSharerPeerId).map((pp) => {
-                            const cam = voice.remoteCameras.find((c) => c.peerId === pp.peerId);
-                            const isMe = pp.peerId === voice.peerId;
-                            const myCam = isMe && voice.videoOn ? voice.localVideoStream : null;
-                            const pm = memberForParticipant(pp);
-                            const pName = pm ? displayNameOf(pm) : pp.displayName;
-                            const connState = isMe ? undefined : voice.peerConnStates[pp.peerId];
-                            return (
-                              // Layout da tela de voz (1.0.20): no modo
-                              // Grade, clicar no tile de quem transmite
-                              // troca a tela exibida no tile de
-                              // transmissão (multistream por abas só
-                              // existe no palco da Focada).
-                              <WhileSpeaking key={pp.peerId} store={voice.speaking} id={pp.muted ? null : pp.peerId}>{(speakingNow) => (
-                              <div
-                                onClick={
-                                  pp.sharing
-                                    ? () => {
-                                        if (pp.peerId === voice.peerId) voice.selectRemoteScreen(null);
-                                        else voice.selectRemoteScreen(pp.peerId);
-                                      }
-                                    : undefined
-                                }
-                                title={pp.sharing ? "Clique para ver a transmissão desta pessoa" : undefined}
-                                className={`relative rounded-lg bg-[#1e1f22] overflow-hidden ${voiceViewMode === "focused" ? "w-44 shrink-0 aspect-video" : "aspect-video"} ${speakingNow ? "speaking-ring" : ""} ${pp.sharing ? "cursor-pointer" : ""}`}
-                              >
-                                {cam || myCam ? (
-                                  <video
-                                    ref={(el) => {
-                                      const st = cam?.stream ?? myCam;
-                                      if (el && st && el.srcObject !== st) el.srcObject = st;
-                                    }}
-                                    autoPlay
-                                    playsInline
-                                    muted={Boolean(myCam)}
-                                    className="absolute inset-0 w-full h-full bg-black object-cover"
-                                    aria-label={`Vídeo de ${pName}`}
-                                  />
-                                ) : (
-                                  <div className="absolute inset-0 flex items-center justify-center text-3xl">
-                                    {(() => {
-                                      // Foto no tile grande da voz (1.0.15):
-                                      // foto do membro ou própria, senão
-                                      // avatar padrão por id (peão 👤).
-                                      const gSrc = voiceAvatarSrc(isMe ? profile.avatarUrl : (pm?.avatarUrl ?? null), isMe ? account.id : (pm?.userId ?? pp.userId ?? pp.peerId));
-                                      return gSrc ? (
-                                        <img src={gSrc} alt="" className="w-20 h-20 rounded-full object-cover" />
-                                      ) : (
-                                        "👤"
-                                      );
-                                    })()}
-                                  </div>
-                                )}
-                                <span className="absolute left-2 bottom-2 flex items-center gap-1.5 rounded bg-black/60 px-1.5 py-0.5 text-xs font-medium max-w-[calc(100%-16px)]">
-                                  <span className="truncate">{isMe ? "Você" : pName}</span>
-                                  {pp.muted && <span aria-label="Mutado">🔇</span>}
-                                  {pp.sharing && <span className="px-1.5 py-px rounded bg-[#f23f43] text-white text-[10px] font-bold uppercase shrink-0">AO VIVO</span>}
-                                </span>
-                                <p className="sr-only">
-                                  {pp.sharing ? "🖥️ Transmitindo tela" : pp.video ? "📹 Com câmera" : speakingNow ? "🎙️ Falando…" : pp.muted ? "🔇 Mutado" : "Na voz"}
-                                </p>
-                                {/* Conexão P2P deste participante (1.0.14). */}
-                                {connState && (
-                                  <p className="text-[11px] text-[var(--dim)] truncate" title={peerConnLabel(connState)}>
-                                    {connState.connection === "connected"
-                                      ? connState.viaRelay
-                                        ? "📡 Via relay (TURN)"
-                                        : "📡 Direto (P2P)"
-                                      : connState.connection === "failed"
-                                        ? "📡 Falhou — tentando reconectar"
-                                        : "📡 Conectando…"}
-                                  </p>
-                                )}
-                              </div>
-                              )}</WhileSpeaking>
-                            );
-                          })}
-                          {gridShareOnly.filter((ss) => ss.peerId !== displayedSharerPeerId).map((ss) => {
-                            const isMe = ss.peerId === voice.peerId;
-                            const myCam = isMe && ss.kind === "video" ? voice.localVideoStream : null;
-                            return (
-                              <div key={ss.sessionId} className="relative rounded-lg bg-[#1e1f22] overflow-hidden aspect-video">
-                                {myCam ? (
-                                  <video
-                                    ref={(el) => {
-                                      if (el && myCam && el.srcObject !== myCam) el.srcObject = myCam;
-                                    }}
-                                    autoPlay
-                                    playsInline
-                                    muted
-                                    className="absolute inset-0 w-full h-full bg-black object-cover"
-                                    aria-label="Seu vídeo"
-                                  />
-                                ) : (
-                                  <div className="absolute inset-0 flex items-center justify-center text-3xl">
-                                    {ss.kind === "screen" ? "🖥️" : "📹"}
-                                  </div>
-                                )}
-                                <p className="text-sm font-bold truncate mt-2">{isMe ? "Você" : ss.displayName}</p>
-                                <p className="text-[11px] text-[var(--dim)] truncate">
-                                  {ss.kind === "screen" ? "🖥️ Transmitindo sem voz" : "📹 Vídeo sem voz"}
-                                </p>
-                              </div>
-                            );
-                          })}
-                          {/* Tile informativo (imagem de referência do
-                              Allef): "Até 50 pessoas transmitindo ao
-                              mesmo tempo" — é SÓ um texto informativo
-                              sobre o limite de transmissões simultâneas
-                              no canal, NÃO um recurso novo (multistream
-                              é backlog). Aparece na grade quando alguém
-                              está ao vivo. */}
-                          {voiceViewMode === "grid" && stageActive && !stageMinimized && (
-                            <div className="rounded-lg bg-[#1e1f22] p-3 flex flex-col items-center justify-center gap-1 text-center aspect-video">
-                              <span className="text-2xl" aria-hidden="true">🖥️</span>
-                              <p className="text-sm font-bold leading-tight">Até 50 pessoas transmitindo ao mesmo tempo</p>
-                              <p className="text-[11px] text-[var(--dim)] leading-tight">Transmissões simultâneas no canal.</p>
-                            </div>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setModal("inviteShare")}
-                            className="rounded-lg bg-[#1e1f22] p-3 flex flex-col items-center justify-center gap-1 hover:bg-[#232428] aspect-video"
-                          >
-                            <span className="w-10 h-10 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-lg">+</span>
-                            <span className="text-sm font-bold">Convidar</span>
-                            <span className="mono text-[11px] text-[var(--dim)]">{group.inviteCode}</span>
-                          </button>
-                        </div>
-                      </section>
-                    </div>
-                    {/* Layout da tela de voz (1.0.20, imagem de referência):
-                        barra inferior de controles da voz, centralizada —
-                        microfone, ensurdecer, câmera, compartilhar tela
-                        (vermelho quando ao vivo), Grade/Focada e sair.
-                        Fora da voz, os botões de entrar/transmitir. */}
-                    <div className="shrink-0 flex justify-center px-3 pb-3 pt-1">
-                      {voice.voiceRoomId ? (
-                        <div className="flex items-center gap-1 rounded-full bg-[#111214] px-2 py-1.5 shadow-2xl" aria-label="Controles da voz">
-                          <button
-                            type="button"
-                            onClick={voice.toggleMute}
-                            title={voice.muted ? "Microfone mutado — clique para ativar (Ctrl+M)" : "Silenciar microfone (Ctrl+M)"}
-                            aria-label={voice.muted ? "Ativar microfone" : "Silenciar microfone"}
-                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.muted ? "bg-rose-500/25 text-rose-300" : "hover:bg-white/10"}`}
-                          >
-                            {voice.muted ? "🔇" : "🎙️"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={voice.toggleDeafen}
-                            title={voice.deafened ? "Ensurdecido — clique para voltar a ouvir" : "Ensurdecer (não ouvir ninguém)"}
-                            aria-label={voice.deafened ? "Voltar a ouvir" : "Ensurdecer"}
-                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.deafened ? "bg-rose-500/25 text-rose-300" : "hover:bg-white/10"}`}
-                          >
-                            {voice.deafened ? "🔕" : "🎧"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void voice.toggleVideo()}
-                            title={voice.videoOn ? "Câmera ligada — clique para desligar" : "Ligar a câmera (vídeo pelo SFU LiveKit)"}
-                            aria-label={voice.videoOn ? "Desligar câmera" : "Ligar câmera"}
-                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.videoOn ? "bg-[var(--accent)]/20 text-[#c9cdfb]" : "hover:bg-white/10"}`}
-                          >
-                            📹
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void voice.toggleShare()}
-                            title={voice.sharing ? "Você está ao vivo — clique para encerrar a transmissão" : "Transmitir tela ao vivo (Ctrl+Shift+S)"}
-                            aria-label={voice.sharing ? "Encerrar transmissão de tela" : "Transmitir tela ao vivo"}
-                            className={`w-10 h-10 rounded-full flex items-center justify-center text-base ${voice.sharing ? "bg-[#E5484D] text-white" : "hover:bg-white/10"}`}
-                          >
-                            🖥️
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setVoiceViewMode(voiceViewMode === "grid" ? "focused" : "grid")}
-                            title={voiceViewMode === "grid" ? "Mudar para visualização focada" : "Mudar para grade"}
-                            aria-label={voiceViewMode === "grid" ? "Visualização focada" : "Visualização em grade"}
-                            className="w-10 h-10 rounded-full flex items-center justify-center text-base hover:bg-white/10"
-                          >
-                            {voiceViewMode === "grid" ? "◎" : "▦"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void voice.leave()}
-                            title="Sair da voz"
-                            aria-label="Sair da voz"
-                            className="w-10 h-10 rounded-full flex items-center justify-center text-base bg-[#f23f43] hover:bg-[#d92d32] text-white"
-                          >
-                            🚪
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => joinVoiceRoom(voiceViewRoomId)}
-                            disabled={voice.joining}
-                            title="Entrar na voz desta sala"
-                            className="px-4 py-2 rounded-full bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
-                          >
-                            {voice.joining ? "🎙️ Entrando…" : "🎙️ Entrar na voz"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void voice.toggleShare(voiceViewRoomId)}
-                            disabled={voice.joining}
-                            title="Transmitir a tela desta sala sem entrar na voz"
-                            aria-label="Transmitir tela sem entrar na voz"
-                            className="px-4 py-2 rounded-full bg-[var(--surface-2)] border border-[var(--border)] hover:bg-white/10 text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50"
-                          >
-                            🖥️ Transmitir tela
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </>
-                )}
-              </>
+              renderCallView()
             ) : (
               <>
-            {/* Cabeçalho enxuto: nome da sala + estado da voz. Busca, fixadas
-                e o resto vivem em botões de ícone / menu "···". */}
-            <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-white/[0.02] space-y-2.5 shrink-0 relative">
-              <div className="flex items-center gap-2">
-                <span className="text-base font-bold text-[var(--dim)] shrink-0" aria-hidden="true">#</span>
-                <h2 className="font-bold text-[15px] truncate min-w-0">{room.name}</h2>
-                {room.topic ? (
+            {/* Cabeçalho do canal: nome, tópico e os painéis (tópicos,
+                notificações, fixadas, membros, busca). */}
+            <div className="px-4 border-b border-[var(--rail)] shadow-sm shrink-0 relative [&>*:not(:first-child)]:mb-2.5">
+              <div className="h-12 flex items-center gap-2">
+                {room.type === "stage" ? <IconStage className="w-6 h-6 text-[var(--muted)]" /> : room.type === "voice" ? <IconSpeaker className="w-6 h-6 text-[var(--muted)]" /> : <IconHash className="w-6 h-6 text-[var(--muted)]" />}
+                <h2 className="font-semibold text-base text-[var(--heading)] truncate min-w-0 shrink-0 max-w-[45%]">{room.name}</h2>
+                {room.topic && (
                   <>
-                    <span className="w-px h-6 bg-white/10 shrink-0" aria-hidden="true" />
-                    <p className="text-[13px] text-[#b5bac1] truncate min-w-0" title={room.topic}>{room.topic}</p>
+                    <span className="w-px h-6 bg-[var(--border)] mx-1 shrink-0" aria-hidden="true" />
+                    <p className="text-sm text-[var(--dim)] truncate min-w-0" title={room.topic}>{room.topic}</p>
                   </>
-                ) : null}
-                {inThisRoomVoice ? (
-                  <span className="flex items-center gap-1 text-[11px] text-[#5865f2] font-semibold shrink-0">
-                    <span className="w-2 h-2 rounded-full bg-[#5865f2] animate-pulse" /> Na voz
-                  </span>
-                ) : (room?.voice.length ?? 0) > 0 ? (
-                  <span className="text-[11px] text-[var(--dim)] shrink-0">🎙️ {room?.voice.length} na voz</span>
-                ) : null}
+                )}
                 <div className="ml-auto flex items-center gap-1 shrink-0">
                   {/* Tópicos (1.0.16 — Pacote 7, igual ao Discord): abre o
                       painel de tópicos — o CONTEÚDO é o Pacote 8; aqui o
@@ -12966,9 +12396,9 @@ export function App() {
                     aria-expanded={topicsOpen}
                     title="Tópicos"
                     aria-label="Tópicos"
-                    className={`px-2 py-1.5 rounded-lg border text-xs ${topicsOpen ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                    className={`relative w-8 h-8 min-h-0 rounded flex items-center justify-center ${topicsOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                   >
-                    📑
+                    <IconThread />
                   </button>
                   {/* Config. de notificação do canal (Pacote 7): silenciar
                       o canal + nível do grupo; embaixo, a central de
@@ -12981,11 +12411,11 @@ export function App() {
                       aria-expanded={channelNotifOpen}
                       aria-label="Config. de notificação"
                       title="Config. de notificação"
-                      className="relative w-9 h-9 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] flex items-center justify-center text-base hover:bg-white/10 transition"
+                      className={`relative w-8 h-8 min-h-0 rounded flex items-center justify-center ${channelNotifOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                     >
-                      🔔
+                      {room.muted ? <IconBellOff /> : <IconBell />}
                       {pendingNotifications.length > 0 && (
-                        <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-[var(--accent)] text-[var(--accent-ink)] text-[10px] font-bold flex items-center justify-center">
+                        <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-[var(--danger)] text-white text-[10px] font-bold flex items-center justify-center">
                           {pendingNotifications.length}
                         </span>
                       )}
@@ -13001,7 +12431,7 @@ export function App() {
                             disabled={setRoomMutedMut.isPending}
                             className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5 disabled:opacity-50"
                           >
-                            {room.muted ? "🔔 Ativar notificações deste canal" : "🔕 Silenciar este canal"}
+                            {room.muted ? "Ativar notificações deste canal" : "Silenciar este canal"}
                           </button>
                           <p className="px-2 pt-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Nível do grupo ({group.name})</p>
                           <div role="group" aria-label="Nível de notificação do grupo" className="px-1 py-1 space-y-0.5">
@@ -13114,11 +12544,11 @@ export function App() {
                     aria-expanded={pinnedOpen}
                     title="Ver mensagens fixadas da sala"
                     aria-label="Ver mensagens fixadas da sala"
-                    className={`relative px-2 py-1.5 rounded-lg border text-xs ${pinnedOpen ? "bg-[var(--accent)]/20 text-[var(--text)] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                    className={`relative w-8 h-8 min-h-0 rounded flex items-center justify-center ${pinnedOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                   >
-                    📌
+                    <IconPin />
                     {(pinnedQuery.data?.messages.length ?? 0) > 0 && (
-                      <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-[#5865F2] border border-[var(--surface-2)]" title="Há mensagens fixadas" />
+                      <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-[var(--danger)] ring-2 ring-[var(--surface)]" title="Há mensagens fixadas" />
                     )}
                   </button>
                   {/* Ocultar lista de membros (Pacote 7). */}
@@ -13128,22 +12558,22 @@ export function App() {
                     aria-expanded={membersOpen}
                     title={membersOpen ? "Esconder membros" : "Mostrar membros"}
                     aria-label={membersOpen ? "Esconder painel de membros" : "Mostrar painel de membros"}
-                    className={`px-2 py-1.5 rounded-lg border text-xs ${membersOpen ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                    className={`relative w-8 h-8 min-h-0 rounded flex items-center justify-center ${membersOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                   >
-                    👥
+                    <IconFriends />
                   </button>
                   {/* Buscar <servidor> (Pacote 7): caixa no cabeçalho, como
                       no Discord. Os FILTROS são o Pacote 8 — aqui a busca
                       é textual (searchMessages). */}
                   <div className="relative">
-                    <span aria-hidden="true" className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-[var(--dim)] pointer-events-none">🔍</span>
+                    <IconSearch className="absolute right-2 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--muted)] pointer-events-none" />
                     <input
                       value={chatSearch}
                       onChange={(e) => { setChatSearch(e.target.value); setSearchResults(null); setChatSearchOpen(true); setTopicsOpen(false); setPinnedOpen(false); setChannelNotifOpen(false); }}
                       onKeyDown={(e) => { if (e.key === "Enter") void doChatSearch(); }}
                       placeholder={`Buscar ${group.name}`}
                       aria-label={`Buscar em ${group.name}`}
-                      className="w-44 bg-white/5 hover:bg-white/10 border border-[var(--border)] rounded-lg pl-7 pr-2 py-1.5 text-xs outline-none focus:border-[var(--accent)]/50 placeholder:text-[var(--dim)]"
+                      className="w-36 focus:w-56 transition-[width] h-7 min-h-0 bg-[var(--rail)] rounded pl-2 pr-7 text-sm outline-none placeholder:text-[var(--muted)]"
                     />
                   </div>
                   <button
@@ -13152,9 +12582,9 @@ export function App() {
                     aria-expanded={chatMenuOpen}
                     title="Opções da sala"
                     aria-label="Opções da sala"
-                    className={`px-2 py-1.5 rounded-lg border text-xs ${chatMenuOpen ? "bg-white/10 border-[var(--border-strong)]" : "bg-white/5 hover:bg-white/10 border-[var(--border)]"}`}
+                    className={`relative w-8 h-8 min-h-0 rounded flex items-center justify-center ${chatMenuOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                   >
-                    ···
+                    <IconDots />
                   </button>
                 </div>
               </div>
@@ -13167,18 +12597,18 @@ export function App() {
                       onClick={() => { setChatMenuOpen(false); setEditingRoomId(room.id); setModal("room"); }}
                       className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5"
                     >
-                      ✎ Editar sala
+                      Editar sala
                     </button>
                     <button
                       type="button"
                       onClick={() => { setChatMenuOpen(false); setChatSearchOpen(true); }}
                       className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5"
                     >
-                      🔍 Buscar no chat
+                      Buscar no chat
                     </button>
                     <div className="border-t border-[var(--border)] my-1" />
                     <p className="px-2.5 py-1.5 text-[11px] text-[var(--dim)] leading-relaxed">
-                      {room.isPrivate ? "🔒 Canal privado — acesso por cargos/membros nas permissões do canal" : "🔓 Acesso livre no grupo"}
+                      {room.isPrivate ? "Canal privado: o acesso vem dos cargos e membros nas permissões do canal" : "Acesso livre no grupo"}
                     </p>
                   </div>
                 </>
@@ -13347,7 +12777,7 @@ export function App() {
                       type="button"
                       onClick={() => joinVoiceRoom(room.id)}
                       disabled={voice.joining}
-                      className="px-2.5 py-1.5 rounded bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] font-semibold disabled:opacity-50"
+                      className="px-2.5 py-1.5 rounded bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white font-semibold disabled:opacity-50"
                     >
                       Tentar de novo
                     </button>
@@ -13378,14 +12808,6 @@ export function App() {
                 </div>
               )}
 
-              {inOtherRoomVoice && (
-                <div className="rounded-lg px-3 py-2 bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-2">
-                  <span>Você está conectado na voz da sala "{otherRoomName ?? "Outra Sala"}".</span>
-                  <button type="button" onClick={() => void voice.join(room.id)} className="px-2.5 py-1 rounded bg-amber-400 text-zinc-950 font-semibold hover:bg-amber-300 shrink-0">
-                    Trazer Voz para esta Sala
-                  </button>
-                </div>
-              )}
             </div>
 
             {/* Banner de segurança (art. 30 — Pacote 3): atividade
@@ -13398,8 +12820,6 @@ export function App() {
                 setServerSettingsTab("security");
               }}
             />
-
-            {renderStage()}
 
             {/* Canal privado sem Ver canal (não deveria aparecer na
                 lista — o servidor filtra; tela de segurança). */}
@@ -13595,7 +13015,7 @@ export function App() {
                                     type="button"
                                     title={`${r.users.join(", ")} — clique para ${r.reactedByMe ? "remover sua reação" : "reagir também"}`}
                                     onClick={() => toggleReactionMut.mutate({ kind: "room", messageId: tm.id, emoji: r.emoji })}
-                                    className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)]/50 text-[#c9cdfb]" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                                    className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)]/50 text-[var(--accent-soft)]" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
                                   >
                                     {r.emoji} {r.count}
                                   </button>
@@ -13643,7 +13063,7 @@ export function App() {
                     sala — entrar na sala já marca como lida. */}
                 {allowed && (room.unreadCount ?? 0) > 0 && (
                   <div className="shrink-0 px-4 py-2 bg-[var(--accent)]/10 border-b border-[var(--accent)]/30 flex items-center justify-between gap-3" role="status" aria-label="Mensagens não lidas">
-                    <p className="text-xs font-semibold text-[#c9cdfb] truncate">
+                    <p className="text-xs font-semibold text-[var(--accent-soft)] truncate">
                       {(room.unreadCount ?? 0) >= 101 ? "99+" : room.unreadCount} {(room.unreadCount ?? 0) === 1 ? "mensagem nova" : "mensagens novas"}
                       {room.lastReadAt ? ` desde ${formatMessageTime(new Date(room.lastReadAt).toISOString(), "")}` : ""}
                     </p>
@@ -13651,7 +13071,7 @@ export function App() {
                       type="button"
                       onClick={() => markRoomReadMut.mutate({ roomId: room.id })}
                       disabled={markRoomReadMut.isPending}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 text-[#c9cdfb] text-xs font-bold shrink-0 disabled:opacity-50"
+                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 text-[var(--accent-soft)] text-xs font-bold shrink-0 disabled:opacity-50"
                     >
                       Marcar como lida
                     </button>
@@ -13664,13 +13084,13 @@ export function App() {
                     chat — a barra fica até completar. */}
                 {group?.myOnboardingPending && (
                   <div className="shrink-0 px-4 py-2 bg-[var(--accent)]/10 border-b border-[var(--accent)]/30 flex items-center justify-between gap-3" role="status" aria-label="Onboarding pendente">
-                    <p className="text-xs font-semibold text-[#c9cdfb] truncate">
+                    <p className="text-xs font-semibold text-[var(--accent-soft)] truncate">
                       🎯 Complete seu onboarding — escolha seus canais e cargos em {group.name}.
                     </p>
                     <button
                       type="button"
                       onClick={() => setOnboardingGroupId(group.id)}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 text-[#c9cdfb] text-xs font-bold shrink-0"
+                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 text-[var(--accent-soft)] text-xs font-bold shrink-0"
                     >
                       Responder
                     </button>
@@ -13704,7 +13124,7 @@ export function App() {
                   </div>
                 ) : (
                 <div
-                  className="flex-1 px-5 pt-5 pb-2 space-y-0 overflow-y-auto custom-scroll min-h-0 relative"
+                  className="flex-1 overflow-y-auto custom-scroll min-h-0 relative"
                   aria-label="Mensagens da sala"
                   onScroll={(e) => {
                     const el = e.currentTarget;
@@ -13713,7 +13133,14 @@ export function App() {
                     if (near) setChatHasNewBelow(false);
                   }}
                 >
-                  {messages.length === 0 && <p className="text-sm text-[var(--muted)] text-center py-6">Nenhuma mensagem ainda. Seja a primeira pessoa a falar!</p>}
+                  <div className="min-h-full flex flex-col justify-end pt-4 pb-5">
+                  {messages.length === 0 && (
+                    <div className="px-4 pb-4 space-y-2">
+                      <span className="w-16 h-16 rounded-full bg-[var(--surface-3)] flex items-center justify-center text-white"><IconHash className="w-10 h-10" /></span>
+                      <p className="text-3xl font-bold text-[var(--heading)]">Este é o canal {room.name}</p>
+                      <p className="text-[15px] text-[var(--dim)]">Ninguém falou nada aqui ainda. Manda a primeira.</p>
+                    </div>
+                  )}
                   {/* Bloqueados (1.0.6): as mensagens deles não renderizam. */}
                   {messages
                     .filter((m) => !(m.authorId && blockedIds.has(m.authorId)))
@@ -13722,6 +13149,7 @@ export function App() {
                     const dayChanged = !prev || !sameDayIso(prev.createdAt, msg.createdAt);
                     const grouped =
                       !dayChanged &&
+                      !msg.reply &&
                       !!prev &&
                       prev.senderId === msg.senderId &&
                       prev.senderName === msg.senderName &&
@@ -13734,11 +13162,11 @@ export function App() {
                     // mostra com o clique.
                     if (msg.authorId && ignoredIds.has(msg.authorId) && !revealedIgnored.has(msg.id)) {
                       return (
-                        <div key={msg.id} className={grouped ? "" : "mt-5 first:mt-0"}>
+                        <div key={msg.id} className={grouped ? "" : "mt-[17px] first:mt-0"}>
                           {dayChanged && (
-                            <div className="flex items-center gap-3 py-2" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
+                            <div className="flex items-center gap-1 mx-4 my-3" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
                               <div className="flex-1 border-t border-[var(--border)]" />
-                              <span className="text-[11px] font-semibold text-[var(--dim)]">{dayLabel(msg.createdAt)}</span>
+                              <span className="text-xs font-semibold text-[var(--muted)] px-1">{dayLabel(msg.createdAt)}</span>
                               <div className="flex-1 border-t border-[var(--border)]" />
                             </div>
                           )}
@@ -13753,17 +13181,17 @@ export function App() {
                       );
                     }
                     return (
-                      <div key={msg.id} className={grouped ? "" : "mt-5 first:mt-0"}>
+                      <div key={msg.id} className={grouped ? "" : "mt-[17px] first:mt-0"}>
                         {dayChanged && (
-                          <div className="flex items-center gap-3 py-2" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
+                          <div className="flex items-center gap-1 mx-4 my-3" aria-label={`Mensagens de ${dayLabel(msg.createdAt)}`}>
                             <div className="flex-1 border-t border-[var(--border)]" />
-                            <span className="text-[11px] font-semibold text-[var(--dim)]">{dayLabel(msg.createdAt)}</span>
+                            <span className="text-xs font-semibold text-[var(--muted)] px-1">{dayLabel(msg.createdAt)}</span>
                             <div className="flex-1 border-t border-[var(--border)]" />
                           </div>
                         )}
                         <div
                           id={`msg-${msg.id}`}
-                          className={`group flex items-start gap-2.5 rounded-lg px-1.5 py-0.5 hover:bg-white/[0.03] ${highlightId === msg.id ? "bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : ""} ${mentionsMe ? "bg-[var(--accent)]/10 border-l-2 border-[var(--accent)]/60" : ""}`}
+                          className={`group relative flex items-start gap-4 px-4 py-0.5 hover:bg-black/[0.06] ${highlightId === msg.id ? "bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : ""} ${mentionsMe ? "bg-[#f0b232]/10 hover:bg-[#f0b232]/[0.08] shadow-[inset_2px_0_0_#f0b232]" : ""}`}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             setContextMenu({ x: e.clientX, y: e.clientY, msgId: msg.id });
@@ -13771,7 +13199,7 @@ export function App() {
                         >
                           {!grouped ? (
                             isOwn ? (
-                              <AvatarBadge avatarUrl={profile.avatarUrl} userId={account.id} />
+                              <AvatarBadge avatarUrl={profile.avatarUrl} userId={account.id} chat />
                             ) : (
                               <div
                                 className="mt-0.5 shrink-0"
@@ -13781,13 +13209,20 @@ export function App() {
                                   if (authorMember) openUserMenu(authorMember, e.clientX, e.clientY, group.id);
                                 }}
                               >
-                                <AvatarBadge avatarUrl={authorMember?.avatarUrl ?? null} userId={authorMember?.userId ?? msg.authorId ?? null} />
+                                <AvatarBadge avatarUrl={authorMember?.avatarUrl ?? null} userId={authorMember?.userId ?? msg.authorId ?? null} chat />
                               </div>
                             )
                           ) : (
-                            <div className="w-8 shrink-0" aria-hidden="true" />
+                            <span className="w-10 shrink-0 text-right text-[11px] leading-[22px] text-[var(--muted)] opacity-0 group-hover:opacity-100 whitespace-nowrap overflow-visible">{new Date(msg.createdAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</span>
                           )}
                           <div className="min-w-0 flex-1">
+                            {reply && (
+                              <button type="button" onClick={() => jumpToMessage(reply.id)} className="min-h-0 h-5 mb-0.5 flex items-center gap-1 max-w-full text-left text-sm text-[var(--dim)] hover:text-white">
+                                <IconReply className="w-3.5 h-3.5 -scale-x-100" />
+                                <span className="font-medium shrink-0">{baseMemberName(reply.senderName)}</span>
+                                <span className="truncate">{reply.text || "Imagem"}</span>
+                              </button>
+                            )}
                             {!grouped && (
                               <div className="flex items-center gap-2 flex-wrap">
                                 {(() => {
@@ -13801,7 +13236,7 @@ export function App() {
                                   const authorName = baseMemberName(msg.senderName);
                                   // Nome na cor do cargo mais alto do autor.
                                   const nameEl = (
-                                    <StyledName name={authorName} color={authorMember?.highestRoleColor ?? null} nameStyle={authorMember?.nameStyle ?? null} fallbackClass="text-zinc-100" className="text-[15px] font-bold" />
+                                    <StyledName name={authorName} color={authorMember?.highestRoleColor ?? null} nameStyle={authorMember?.nameStyle ?? null} fallbackClass="text-[var(--heading)]" className="text-base font-medium leading-[22px]" />
                                   );
                                   return author ? (
                                     <button
@@ -13815,7 +13250,7 @@ export function App() {
                                         openUserMenu(author, e.clientX, e.clientY, group.id);
                                       }}
                                       title={`Ver perfil de ${authorName}`}
-                                      className="hover:underline underline-offset-2"
+                                      className="min-h-0 hover:underline underline-offset-2"
                                     >
                                       {nameEl}
                                     </button>
@@ -13823,22 +13258,13 @@ export function App() {
                                     nameEl
                                   );
                                 })()}
-                                <span className="text-[10px] text-[var(--muted)] mono">{formatMessageTime(msg.createdAt, msg.time)}</span>
+                                <span className="text-xs text-[var(--muted)]">{formatMessageTime(msg.createdAt, msg.time)}</span>
                                 {msg.pinned && (
-                                  <span className="text-[10px]" title="Mensagem fixada">
-                                    📌
+                                  <span className="text-[var(--muted)]" title="Mensagem fixada">
+                                    <IconPin className="w-3.5 h-3.5" />
                                   </span>
                                 )}
                               </div>
-                            )}
-                            {reply && (
-                              <button
-                                type="button"
-                                onClick={() => jumpToMessage(reply.id)}
-                                className="block text-left text-[11px] text-[var(--dim)] border-l-2 border-[var(--border-strong)] pl-2 mb-0.5 hover:text-white truncate max-w-full"
-                              >
-                                ↩️ {baseMemberName(reply.senderName)}: {reply.text || "📷 Print"}
-                              </button>
                             )}
                             {editingMessageId === msg.id ? (
                               <form
@@ -13872,7 +13298,7 @@ export function App() {
                             ) : (
                               <>
                                 {msg.text && (
-                                  <p className="text-[15px] leading-[1.55] text-zinc-200 break-words mt-0.5">
+                                  <p className="text-base leading-[22px] text-[var(--text)] break-words">
                                     <MessageText
                                       text={msg.text}
                                       memberNames={[...memberBaseNames, ...(group.roles ?? []).map((r) => r.name), "everyone", "here"]}
@@ -13895,7 +13321,7 @@ export function App() {
                                         type="button"
                                         title={`${r.users.join(", ")} — clique para ${r.reactedByMe ? "remover sua reação" : "reagir também"}`}
                                         onClick={() => toggleReactionMut.mutate({ kind: "room", messageId: msg.id, emoji: r.emoji })}
-                                        className={`px-1.5 py-0.5 rounded-full border text-[11px] ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)]/50 text-[#c9cdfb]" : "bg-white/5 border-[var(--border)] hover:bg-white/10"}`}
+                                        className={`h-6 min-h-0 px-1.5 rounded-lg border text-sm ${r.reactedByMe ? "bg-[var(--accent)]/20 border-[var(--accent)] text-[var(--accent-soft)]" : "bg-[var(--surface-2)] border-transparent hover:border-[var(--border-strong)]"}`}
                                       >
                                         {r.emoji} {r.count}
                                       </button>
@@ -13905,9 +13331,9 @@ export function App() {
                                       title="Adicionar reação"
                                       aria-label="Adicionar reação"
                                       onClick={() => setReactPickerFor(reactPickerFor === msg.id ? null : msg.id)}
-                                      className="px-1.5 py-0.5 rounded-full border border-[var(--border)] bg-white/5 hover:bg-white/10 text-[11px]"
+                                      className="h-6 min-h-0 px-1.5 rounded-lg bg-[var(--surface-2)] text-[var(--dim)] hover:text-white"
                                     >
-                                      😀 +
+                                      <IconSmile className="w-4 h-4" />
                                     </button>
                                   </div>
                                 )}
@@ -13916,7 +13342,7 @@ export function App() {
                             {confirmingDeleteId === msg.id && (
                               <div className="mt-1 flex items-center gap-2 text-xs">
                                 <span className="text-[var(--dim)]">Apagar esta mensagem para todo mundo?</span>
-                                <button type="button" onClick={() => deleteMessageMut.mutate(msg.id)} className="px-2.5 py-1 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] font-semibold">
+                                <button type="button" onClick={() => deleteMessageMut.mutate(msg.id)} className="px-2.5 py-1 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white font-semibold">
                                   Apagar
                                 </button>
                                 <button type="button" onClick={() => setConfirmingDeleteId(null)} className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10">
@@ -13925,7 +13351,7 @@ export function App() {
                               </div>
                             )}
                           </div>
-                          <div className="flex items-start gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100" aria-label="Ações rápidas da mensagem">
+                          <div className="absolute right-4 -top-4 z-10 h-8 px-0.5 flex items-center rounded-md bg-[var(--surface)] border border-[var(--rail)] shadow-md opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto" aria-label="Ações rápidas da mensagem">
                             {(["✅", "❤️", "🚀"] as const).map((emoji) => (
                               <button
                                 key={emoji}
@@ -13933,7 +13359,7 @@ export function App() {
                                 title={`Reagir com ${emoji}`}
                                 aria-label={`Reagir com ${emoji}`}
                                 onClick={() => toggleReactionMut.mutate({ kind: "room", messageId: msg.id, emoji })}
-                                className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                                className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-[var(--selected)]"
                               >
                                 {emoji}
                               </button>
@@ -13943,9 +13369,9 @@ export function App() {
                               title="Adicionar reação"
                               aria-label="Adicionar reação"
                               onClick={() => setReactPickerFor(reactPickerFor === msg.id ? null : msg.id)}
-                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                              className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-[var(--selected)]"
                             >
-                              😀
+                              <IconSmile className="w-[18px] h-[18px]" />
                             </button>
                             {isOwn ? (
                               <button
@@ -13956,9 +13382,9 @@ export function App() {
                                   setEditingMessageId(msg.id);
                                   setEditText(msg.text);
                                 }}
-                                className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                                className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-[var(--selected)]"
                               >
-                                ✏️
+                                <IconPencil className="w-[18px] h-[18px]" />
                               </button>
                             ) : (
                               <button
@@ -13969,9 +13395,9 @@ export function App() {
                                   setReplyTo({ id: msg.id, senderName: baseMemberName(msg.senderName), text: msg.text });
                                   chatInputRef.current?.focus();
                                 }}
-                                className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                                className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-[var(--selected)]"
                               >
-                                ↩️
+                                <IconReply className="w-[18px] h-[18px]" />
                               </button>
                             )}
                             <button
@@ -13983,9 +13409,9 @@ export function App() {
                                 setCtxSubmenu("forward");
                                 setContextMenu({ x: r.left, y: r.bottom + 4, msgId: msg.id });
                               }}
-                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                              className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-[var(--selected)]"
                             >
-                              ➡️
+                              <IconForward className="w-[18px] h-[18px]" />
                             </button>
                             <button
                               type="button"
@@ -13996,14 +13422,14 @@ export function App() {
                                 setCtxSubmenu(null);
                                 setContextMenu({ x: r.left, y: r.bottom + 4, msgId: msg.id });
                               }}
-                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-white/10 text-xs"
+                              className="w-7 h-7 min-h-0 rounded flex items-center justify-center text-[var(--dim)] hover:text-white hover:bg-[var(--selected)]"
                             >
-                              …
+                              <IconDots className="w-[18px] h-[18px]" />
                             </button>
                           </div>
                         </div>
                         {reactPickerFor === msg.id && (
-                          <div className="flex gap-1 mt-0.5 ml-10" aria-label="Escolher reação">
+                          <div className="flex gap-1 mt-1 ml-[72px]" aria-label="Escolher reação">
                             {REACTION_EMOJIS.map((emoji) => (
                               <button
                                 key={emoji}
@@ -14024,28 +13450,29 @@ export function App() {
                     );
                   })}
                   <div ref={messagesEndRef} />
+                  </div>
                   {chatHasNewBelow && (
                     <button
                       type="button"
-                      className="sticky bottom-2 left-1/2 -translate-x-1/2 z-10 px-3 py-1.5 rounded-full bg-[#5865f2] text-white text-xs font-bold shadow-lg hover:bg-[#4752c4]"
+                      className="sticky bottom-2 left-1/2 -translate-x-1/2 z-10 px-3 min-h-0 h-8 rounded-full bg-[var(--accent)] text-white text-sm font-medium shadow-lg hover:bg-[var(--accent-hover)]"
                       onClick={() => {
                         chatNearBottomRef.current = true;
                         setChatHasNewBelow(false);
                         messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
                       }}
                     >
-                      Mensagens novas ↓
+                      Ver mensagens novas
                     </button>
                   )}
                 </div>
                 )}
                 {(typingQuery.data?.typing.length ?? 0) > 0 && (
-                  <div className="px-4 py-1 text-[11px] text-[var(--dim)] italic shrink-0" aria-live="polite">
+                  <div className="px-4 pb-1 -mt-4 text-sm text-[var(--text)] shrink-0" aria-live="polite">
                     {typingQuery.data?.typing.map((t) => t.displayName).join(", ")} está digitando…
                   </div>
                 )}
 
-                <div className="px-4 pt-3 pb-4 shrink-0">
+                <div className="px-4 pb-6 shrink-0">
                   {emojiPickerOpen && (
                     <button type="button" aria-label="Fechar seletor de emojis" className="fixed inset-0 z-40 cursor-default" onClick={() => setEmojiPickerOpen(false)} />
                   )}
@@ -14069,7 +13496,7 @@ export function App() {
                   {replyTo && (
                     <div className="flex items-center gap-2 mb-2 px-1 text-xs text-[var(--dim)]">
                       <span className="truncate">
-                        ↩️ Respondendo a <strong className="text-zinc-200">{baseMemberName(replyTo.senderName)}</strong>: {replyTo.text || "📷 Print"}
+                        Respondendo a <strong className="text-zinc-200">{baseMemberName(replyTo.senderName)}</strong>: {replyTo.text || "📷 Print"}
                       </span>
                       <button
                         type="button"
@@ -14184,7 +13611,7 @@ export function App() {
                       }
                       sendMessageMut.mutate();
                     }}
-                    className="flex items-center gap-1 rounded-xl bg-[var(--surface-3)] p-1.5 pl-2"
+                    className="flex items-center gap-1 rounded-lg bg-[var(--surface-3)] min-h-11 px-2"
                   >
                     <input
                       ref={chatImageInputRef}
@@ -14207,20 +13634,20 @@ export function App() {
                         title="Mais opções de mensagem"
                         aria-label="Mais opções de mensagem"
                         aria-expanded={plusMenuOpen}
-                        className={`px-2 py-2 rounded-lg bg-transparent hover:bg-white/10 text-sm shrink-0 ${plusMenuOpen ? "bg-white/10" : ""}`}
+                        className={`w-9 h-9 min-h-0 rounded flex items-center justify-center shrink-0 ${plusMenuOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                       >
-                        ＋
+                        <IconPlusCircle className="w-6 h-6" />
                       </button>
                       {plusMenuOpen && (
                         <>
                           <button type="button" aria-label="Fechar mais opções" className="fixed inset-0 z-40 cursor-default" onClick={() => setPlusMenuOpen(false)} />
-                          <div className="absolute left-0 bottom-full mb-2 z-50 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] shadow-2xl p-1.5">
+                          <div className="absolute left-0 bottom-full mb-2 z-50 w-64 rounded-md bg-[#111214] shadow-2xl p-1.5">
                             <button
                               type="button"
                               onClick={() => { setPlusMenuOpen(false); chatImageInputRef.current?.click(); }}
                               className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/5"
                             >
-                              📎 Anexar print (imagem)
+                              Anexar imagem
                             </button>
                             <p className="px-2.5 py-1.5 text-[11px] text-[var(--dim)] leading-relaxed">
                               Enquetes e outros tipos de anexo chegam na 1.1.0.
@@ -14288,10 +13715,10 @@ export function App() {
                         }
                       }}
                       autoComplete="off"
-                      placeholder={spoilerBlocked ? "Entre no canal para poder falar…" : rulesPending ? "Aceite as regras do servidor para poder falar…" : !room.myPermissions.includes("sendMessages") ? "Você não tem permissão para enviar mensagens neste canal." : `Enviar mensagem em #${room.name}`}
+                      placeholder={spoilerBlocked ? "Entre no canal para poder falar…" : rulesPending ? "Aceite as regras do servidor para poder falar…" : !room.myPermissions.includes("sendMessages") ? "Você não tem permissão para enviar mensagens neste canal." : `Conversar em #${room.name}`}
                       disabled={spoilerBlocked || !room.myPermissions.includes("sendMessages")}
                       aria-label="Mensagem da sala"
-                      className="flex-1 bg-transparent border-0 px-2 py-2 text-[15px] outline-none min-w-0 resize-none max-h-32"
+                      className="flex-1 bg-transparent border-0 px-2 py-2 text-base placeholder:text-[#6d6f78] outline-none min-w-0 resize-none max-h-32"
                     />
                     {/* Presente, GIF e figurinha (Pacote 7): NÃO têm sistema
                         no FinFo — nenhum provedor inventado, nenhum botão
@@ -14302,9 +13729,9 @@ export function App() {
                       title="Enviar um presente"
                       aria-label="Enviar um presente"
                       aria-expanded={composerSoon === "gift"}
-                      className={`px-2 py-2 rounded-lg text-sm shrink-0 ${composerSoon === "gift" ? "bg-[var(--accent)]/20" : "hover:bg-white/10"}`}
+                      className={`w-9 h-9 min-h-0 rounded flex items-center justify-center shrink-0 ${composerSoon === "gift" ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                     >
-                      🎁
+                      <IconGift className="w-6 h-6" />
                     </button>
                     <button
                       type="button"
@@ -14312,9 +13739,9 @@ export function App() {
                       title="Abrir o selecionador de GIFs"
                       aria-label="Abrir o selecionador de GIFs"
                       aria-expanded={composerSoon === "gif"}
-                      className={`px-1.5 py-1 rounded-md border text-[10px] font-extrabold shrink-0 ${composerSoon === "gif" ? "bg-[var(--accent)]/20 border-[var(--accent)]/40" : "border-[var(--border)] hover:bg-white/10"}`}
+                      className={`w-9 h-9 min-h-0 rounded flex items-center justify-center shrink-0 ${composerSoon === "gif" ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                     >
-                      GIF
+                      <IconGif className="w-6 h-6" />
                     </button>
                     <button
                       type="button"
@@ -14322,9 +13749,9 @@ export function App() {
                       title="Abrir selecionador de figurinhas"
                       aria-label="Abrir selecionador de figurinhas"
                       aria-expanded={composerSoon === "sticker"}
-                      className={`px-2 py-2 rounded-lg text-sm shrink-0 ${composerSoon === "sticker" ? "bg-[var(--accent)]/20" : "hover:bg-white/10"}`}
+                      className={`w-9 h-9 min-h-0 rounded flex items-center justify-center shrink-0 ${composerSoon === "sticker" ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                     >
-                      🖼️
+                      <IconSticker className="w-6 h-6" />
                     </button>
                     <button
                       type="button"
@@ -14332,9 +13759,9 @@ export function App() {
                       title="Emojis"
                       aria-label="Abrir seletor de emojis"
                       aria-expanded={emojiPickerOpen}
-                      className={`px-2 py-2 rounded-lg text-sm shrink-0 ${emojiPickerOpen ? "bg-[var(--accent)]/20" : "hover:bg-white/10"}`}
+                      className={`w-9 h-9 min-h-0 rounded flex items-center justify-center shrink-0 ${emojiPickerOpen ? "text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                     >
-                      😀
+                      <IconSmile className="w-6 h-6" />
                     </button>
                     {/* Apps (Pacote 7): diretório de apps do grupo
                         (comandos dos bots instalados). */}
@@ -14343,13 +13770,13 @@ export function App() {
                       onClick={() => setAppsDirectoryOpen(true)}
                       title="Apps"
                       aria-label="Apps"
-                      className="px-2 py-2 rounded-lg text-sm shrink-0 hover:bg-white/10"
+                      className="w-9 h-9 min-h-0 rounded flex items-center justify-center shrink-0 text-[var(--dim)] hover:text-[var(--text)]"
                     >
-                      ▦
+                      <IconApps className="w-6 h-6" />
                     </button>
                     {(chatText.trim() || chatImage) && (
-                      <button type="submit" className="w-9 h-9 rounded-lg bg-[var(--accent)] hover:opacity-90 text-[var(--accent-ink)] font-extrabold flex items-center justify-center shrink-0 disabled:opacity-40" aria-label="Enviar mensagem" disabled={sendMessageMut.isPending || runAppCommandMut.isPending || slowmodeRemaining > 0 || rulesPending || spoilerBlocked}>
-                        ↑
+                      <button type="submit" title="Enviar" className="w-9 h-9 min-h-0 rounded flex items-center justify-center shrink-0 text-[var(--accent-soft)] hover:text-white disabled:opacity-40" aria-label="Enviar mensagem" disabled={sendMessageMut.isPending || runAppCommandMut.isPending || slowmodeRemaining > 0 || rulesPending || spoilerBlocked}>
+                        <IconSend className="w-6 h-6" />
                       </button>
                     )}
                   </form>
@@ -14387,32 +13814,29 @@ export function App() {
               Atividade no topo, grupos de cargo com contagens ao vivo,
               Disponível e Offline no fim; offline com nome apagado e
               avatar dessaturado, como na 1.0.15) --- */}
-          {navMode === "group" && membersOpen && (
-            <aside className="bg-[#2b2d31] p-2 flex flex-col min-h-0 shrink-0" style={{ width: membersWidth }} aria-label="Membros do grupo">
-              <div className="flex items-center justify-between shrink-0 px-1">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Membros ({group.members.length})</h3>
-              </div>
-              <div className="space-y-0.5 overflow-y-auto custom-scroll pr-1 mt-2 min-h-0">
+          {navMode === "group" && (view === "voice" ? voiceMembersOpen : membersOpen) && (
+            <aside className="bg-[var(--surface-2)] flex flex-col min-h-0 shrink-0" style={{ width: membersWidth }} aria-label={`Membros do grupo (${group.members.length})`}>
+              <div className="space-y-0.5 overflow-y-auto custom-scroll px-2 pb-4 min-h-0">
                 {activityMembers.length > 0 && (
                   <>
-                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)]">Atividade — {activityMembers.length}</p>
+                    <p className="px-2 pt-5 pb-1 text-xs font-semibold text-[var(--muted)]">Atividade ({activityMembers.length})</p>
                     <div className="px-1 pt-1">{activityMembers.map((m) => renderActivityCard(m))}</div>
                   </>
                 )}
                 {onlineRoleSections.map((sec) => (
                   <div key={sec.key}>
                     <p
-                      className="px-2 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]"
+                      className="px-2 pt-5 pb-1 text-xs font-semibold text-[var(--muted)]"
                       style={sec.colorHex ? { color: sec.colorHex } : undefined}
                     >
-                      {sec.title} — {sec.members.length}
+                      {sec.title} ({sec.members.length})
                     </p>
                     {sec.members.map((m) => renderMemberRow(m, memberInVoice(m)))}
                   </div>
                 ))}
                 {availableMembers.length > 0 && (
                   <>
-                    <p className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[#c9cdfb]">Disponível — {availableMembers.length}</p>
+                    <p className="px-2 pt-5 pb-1 text-xs font-semibold text-[var(--muted)]">Disponível ({availableMembers.length})</p>
                     {availableMembers.map((m) => renderMemberRow(m, memberInVoice(m)))}
                   </>
                 )}
@@ -14422,19 +13846,19 @@ export function App() {
                       type="button"
                       onClick={() => setOfflineOpen((v) => !(v ?? activityMembers.length + onlineMembers.length === 0))}
                       aria-expanded={offlineShown}
-                      className="w-full flex items-center justify-between px-2 pt-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--dim)] hover:text-white"
+                      className="w-full flex items-center justify-between px-2 pt-5 pb-1 text-xs font-semibold text-[var(--muted)] hover:text-white"
                     >
-                      <span>Offline — {offlineMembers.length}</span>
-                      <span>{offlineShown ? "▾" : "▸"}</span>
+                      <span>Offline ({offlineMembers.length})</span>
+                      {offlineShown ? <IconChevronDown className="w-3 h-3" /> : <IconChevronRight className="w-3 h-3" />}
                     </button>
                     {offlineShown &&
                       offlineGroups.map((sec) => (
                         <div key={sec.key}>
                           <p
-                            className="px-2 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]"
+                            className="px-2 pt-5 pb-1 text-xs font-semibold text-[var(--muted)]"
                             style={sec.colorHex ? { color: sec.colorHex } : undefined}
                           >
-                            {sec.title} — {sec.members.length}
+                            {sec.title} ({sec.members.length})
                           </p>
                           {sec.members.map((m) => renderMemberRow(m, false))}
                         </div>
@@ -14445,7 +13869,6 @@ export function App() {
             </aside>
           )}
         </main>
-      )}
 
       </div>
 
@@ -14574,10 +13997,11 @@ export function App() {
       )}
 
       {modal === "room" && (
-        <Modal title={editingRoomId ? "Editar Sala (Texto + Voz)" : "Criar Nova Sala (Texto + Voz)"} onClose={() => setModal(null)}>
+        <Modal title={editingRoomId ? "Editar canal" : "Criar canal"} onClose={() => setModal(null)}>
           <RoomForm
             key={editingRoomId ?? "new"}
             group={group}
+            initialType={newRoomType}
             room={editingRoomId ? group.rooms.find((r) => r.id === editingRoomId) ?? null : null}
             canDelete={group.rooms.length > 1}
             onCancel={() => setModal(null)}
@@ -14587,22 +14011,20 @@ export function App() {
         </Modal>
       )}
 
-      {/* PiP flutuante (1.0.12, mockup Clean): ancorado no canto
-          inferior direito da janela por padrão e arrastável pelo
-          cabeçalho — nunca sobre o texto do chat. Fechar para de
-          assistir; ⤢ volta ao palco; ⛶ tela cheia. Na view de voz em
-          grade, o PiP também aparece enquanto transmito (imagem de
-          referência do Allef) — não só quando minimizado. */}
-      {stageActive && allowed && (stageMinimized || (view === "voice" && voiceViewMode === "grid" && voice.sharing && !voicePipClosed)) && (
+      {/* Mini-player da transmissão: aparece em qualquer tela que não seja a
+          da chamada. Arrastável; os botões aparecem com o mouse. */}
+      {stageActive && stageMinimized && !(voicePipClosed && voice.sharing && !displayedRemoteScreen) && (
         <div
           ref={pipBoxRef}
-          className={`pip-box fixed z-50 w-[320px] max-w-[calc(100vw-32px)] rounded-lg overflow-hidden bg-black shadow-[0_8px_24px_rgba(0,0,0,0.6)]${theaterMode === "pip" ? " pip-theater" : ""}`}
-          style={pipPos ? { left: pipPos.x, top: pipPos.y } : { right: membersOpen ? membersWidth + 16 : 16, bottom: view === "voice" && voiceViewMode === "grid" ? 76 : 16 }}
+          data-pip=""
+          className={`pip-box group/pip fixed z-40 w-[360px] max-w-[calc(100vw-32px)] rounded-lg overflow-hidden bg-black shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}
+          style={pipPos ? { left: pipPos.x, top: pipPos.y } : { right: navMode === "group" && membersOpen ? membersWidth + 16 : 16, top: 100 }}
         >
           <div
-            className="flex items-center gap-1 px-2.5 h-9 bg-black text-xs cursor-grab active:cursor-grabbing touch-none select-none"
-            title="Arrastar para mover o mini-player"
+            className="absolute inset-x-0 top-0 z-10 flex items-center gap-0.5 px-2 py-1.5 text-white bg-gradient-to-b from-black/80 to-transparent cursor-grab active:cursor-grabbing touch-none select-none"
+            title="Arraste para mover"
             onPointerDown={(e) => {
+              if ((e.target as HTMLElement).closest("button")) return;
               const box = pipBoxRef.current;
               if (!box) return;
               const rect = box.getBoundingClientRect();
@@ -14622,99 +14044,71 @@ export function App() {
               window.addEventListener("pointerup", up);
             }}
           >
-            <span className="px-1.5 py-px rounded bg-[#f23f43] text-white text-[10px] font-bold uppercase tracking-wide shrink-0">AO VIVO</span>
-            {(() => {
-              const viewers = displayedRemoteScreen
-                ? (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.viewers ?? 0)
-                : voice.sharing
-                  ? voice.shareViewers
-                  : remoteSharer
-                    ? (voice.remoteStreamMeta[remoteSharer.peerId]?.viewers ?? 0)
-                    : 0;
-              return viewers > 0 ? (
-                <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[var(--dim)] shrink-0" title={`${viewers} espectador${viewers === 1 ? "" : "es"} assistindo (limite: 50)`}>
-                  👁 {viewers}
-                </span>
-              ) : null;
-            })()}
-            <span className="font-semibold truncate flex-1 min-w-0">
-              {/* Layout da tela de voz (1.0.20, imagem de referência):
-                  o PiP mostra "AO VIVO · Sua transmissão" quando sou eu
-                  quem transmite. */}
-              {displayedRemoteScreen ? `${sharerName(displayedRemoteScreen.peerId)} · ao vivo` : voice.sharing ? "Sua transmissão" : remoteSharer ? `${remoteSharer.displayName} · ao vivo` : "Transmissão de tela"}
+            <span className="text-sm font-semibold truncate flex-1 min-w-0">
+              {displayedRemoteScreen ? sharerName(displayedRemoteScreen.peerId) : voice.sharing ? "Sua transmissão" : (remoteSharer?.displayName ?? "Transmissão")}
             </span>
-            {voice.sharing && (
-              <div>
-                <button ref={pipGearBtnRef} type="button" onClick={() => setPipMenuOpen((v) => !v)} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Qualidade da transmissão, alterar janela ou encerrar" aria-label="Opções da transmissão">
-                  ⚙️
+            <span className="flex items-center gap-0.5 opacity-0 group-hover/pip:opacity-100 group-focus-within/pip:opacity-100 transition-opacity">
+              {voice.sharing && (
+                <>
+                  <button ref={pipGearBtnRef} type="button" onClick={() => setPipMenuOpen((v) => !v)} className={pipBtn} title="Qualidade da transmissão" aria-label="Opções da transmissão">
+                    <IconGear className="w-4 h-4" />
+                  </button>
+                  {pipMenuOpen && (
+                    <ShareGearMenuPortal
+                      anchorRef={pipGearBtnRef}
+                      quality={voice.shareQualityChoice}
+                      onChangeQuality={(q) => void voice.changeShareQuality(q)}
+                      onSwitchSource={() => void voice.switchShareSource("apps")}
+                      onEnd={() => void voice.toggleShare()}
+                      onClose={() => setPipMenuOpen(false)}
+                    />
+                  )}
+                </>
+              )}
+              {displayedRemoteScreen && (
+                <button type="button" onClick={() => setScreenMuted((m) => !m)} className={pipBtn} title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"} aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}>
+                  {screenMuted || screenVolume === 0 ? <IconSpeakerOff className="w-4 h-4" /> : <IconSpeaker className="w-4 h-4" />}
                 </button>
-                {pipMenuOpen && (
-                  <ShareGearMenuPortal
-                    anchorRef={pipGearBtnRef}
-                    quality={voice.shareQualityChoice}
-                    onChangeQuality={(q) => void voice.changeShareQuality(q)}
-                    onSwitchSource={() => void voice.switchShareSource("apps")}
-                    onEnd={() => void voice.toggleShare()}
-                    onClose={() => setPipMenuOpen(false)}
-                  />
-                )}
-              </div>
-            )}
-            <button type="button" onClick={openScreenPopout} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Abrir a transmissão numa janela separada" aria-label="Abrir transmissão em janela separada">
-              ⧉
-            </button>
-            <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current, "pip")} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
-              ⛶
-            </button>
-            {/* No PiP só cabe o mudo (o slider fica no palco): o
-                volume em si é o mesmo, lembrado. Só quando estou
-                assistindo à tela de alguém — transmitindo sem
-                assistir, a minha prévia é muda. */}
-            {displayedRemoteScreen && (
+              )}
+              <button type="button" onClick={openScreenPopout} className={pipBtn} title="Abrir em outra janela" aria-label="Abrir transmissão em janela separada">
+                <IconPopout className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={() => toggleFullscreen(pipBoxRef.current, "pip")} className={pipBtn} title={stageFullscreen || theaterMode ? "Sair da tela cheia (Esc)" : "Tela cheia"} aria-label="Tela cheia">
+                <IconExpand className="w-4 h-4" />
+              </button>
               <button
                 type="button"
-                onClick={() => setScreenMuted((m) => !m)}
-                className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
-                title={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
-                aria-label={screenMuted ? "Ativar o som da transmissão" : "Silenciar a transmissão"}
+                onClick={() => {
+                  setFocusPeerId(null);
+                  setVoiceViewMode("focused");
+                  if (voiceContextRoomId) openVoiceView(voiceContextRoomId);
+                }}
+                className={pipBtn}
+                title="Voltar para a chamada"
+                aria-label="Voltar para a chamada"
               >
-                {screenMuted || screenVolume === 0 ? "🔇" : "🔊"}
+                <IconReply className="w-4 h-4" />
               </button>
-            )}
-            <button type="button" onClick={() => { if (view === "voice" && voiceViewMode === "grid") { setVoiceViewMode("focused"); setStageMinimized(false); } else setStageMinimized(false); }} className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10" title="Voltar ao palco" aria-label="Voltar ao palco">
-              ⤢
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                // Na grade da view de voz, o ✕ fecha o PiP (a
-                // transmissão continua no tile da grade; reabre na
-                // próxima transmissão). Minimizado fora da grade,
-                // transmitindo, o ✕ volta ao palco (o "Encerrar Tela"
-                // é o que acaba a live). Assistindo, fecha a live só
-                // para mim — a transmissão continua para os outros.
-                if (view === "voice" && voiceViewMode === "grid") {
-                  setVoicePipClosed(true);
-                  setStageMinimized(false);
-                  return;
-                }
-                if (voice.sharing) {
-                  setStageMinimized(false);
-                  return;
-                }
-                closeScreenForMe();
-              }}
-              className="px-1 py-0.5 rounded bg-white/5 hover:bg-white/10"
-              title={voice.sharing ? "Voltar ao palco" : "Fechar só para mim — a transmissão continua para os outros"}
-              aria-label={voice.sharing ? "Voltar ao palco" : "Fechar transmissão só para mim"}
-            >
-              ✕
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  // A minha transmissão continua no ar: some só a prévia.
+                  if (voice.sharing) setVoicePipClosed(true);
+                  else closeScreenForMe();
+                }}
+                className={pipBtn}
+                title={voice.sharing ? "Esconder a prévia (a transmissão continua)" : "Parar de assistir (a transmissão continua para os outros)"}
+                aria-label={voice.sharing ? "Esconder a prévia" : "Fechar transmissão só para mim"}
+              >
+                <IconClose className="w-4 h-4" />
+              </button>
+            </span>
+            {displayedSharerPeerId && <span className="ml-1 group-hover/pip:hidden">{renderLiveBadges(displayedSharerPeerId)}</span>}
           </div>
           {/* Go Live — quadro segurado no PiP (mesmo aviso do palco). */}
           {voice.sharing && voice.shareHeld && (
-            <div className="px-2.5 py-1.5 bg-amber-500/15 border-b border-amber-500/30 text-[11px] text-amber-200 flex items-center justify-center gap-2 flex-wrap">
-              <span>⏸ Último quadro segurado — janela minimizada</span>
+            <div className="px-2.5 pt-9 pb-1.5 bg-amber-500/15  text-[11px] text-amber-200 flex items-center justify-center gap-2 flex-wrap">
+              <span>Janela minimizada: quem assiste vê o último quadro</span>
               <button type="button" onClick={() => void voice.switchShareSource("apps")} className="px-1.5 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold">
                 Trocar janela
               </button>
@@ -14726,8 +14120,8 @@ export function App() {
           {displayedRemoteScreen &&
             (voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.held ||
               voice.remoteStreamMeta[displayedRemoteScreen.peerId]?.heldLocal) && (
-              <div className="px-2.5 py-1.5 bg-amber-500/15 border-b border-amber-500/30 text-[11px] text-amber-200 text-center">
-                ⏸ Transmissão pausada — aguardando a janela voltar.
+              <div className="px-2.5 pt-9 pb-1.5 bg-amber-500/15  text-[11px] text-amber-200 text-center">
+                Transmissão pausada, esperando a janela voltar
               </div>
             )}
           {voice.sharing || displayedRemoteScreen ? (
@@ -14742,12 +14136,12 @@ export function App() {
                 aria-label="Transmissão de tela minimizada"
               />
               {pipPreviewPaused && voice.sharing && !displayedRemoteScreen && (
-                <div className="absolute inset-x-0 bottom-0 bg-black/70 text-center text-[11px] py-1 text-amber-200">⏸ Prévia pausada — o jogo está em foco</div>
+                <div className="absolute inset-x-0 bottom-0 bg-black/70 text-center text-[11px] py-1 text-amber-200">Prévia pausada, o jogo está em foco</div>
               )}
             </div>
           ) : (
             <div className="aspect-video bg-black flex flex-col items-center justify-center p-3 text-center">
-              <p className="text-xs font-semibold">{voice.spectating ? "Conectando à transmissão…" : "Aguardando transmissão…"}</p>
+              <p className="text-xs font-semibold">{voice.spectating ? "Conectando à transmissão" : "Aguardando transmissão…"}</p>
               {voice.spectating && (
                 <button type="button" onClick={() => voice.stopWatching()} className="mt-2 px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-[var(--border)] text-[11px]">
                   Parar de assistir
@@ -14789,8 +14183,7 @@ export function App() {
           voiceRoomLabel={voice.voiceRoomId && voicePanelRoom ? `${voicePanelRoom.roomName} / ${voicePanelRoom.groupName}` : null}
           onOpenVoice={() => {
             setProfileMember(null);
-            setNavMode("group");
-            setView("voice");
+            if (voice.voiceRoomId) openVoiceView(voice.voiceRoomId);
           }}
         />
       )}
@@ -15353,7 +14746,7 @@ export function App() {
           <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
           <span className="text-xs font-bold">📞 Chamada com {callState.targetName}</span>
           <span className="text-[11px] text-[var(--dim)]">{voice.participants.length} na chamada</span>
-          <button type="button" onClick={() => void endCall(callState.callId)} className="px-3 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
+          <button type="button" onClick={() => void endCall(callState.callId)} className="px-3 py-1.5 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-xs font-semibold">
             Encerrar chamada
           </button>
         </div>
@@ -15363,7 +14756,7 @@ export function App() {
         <Modal title={`📞 Chamando ${callState.targetName}…`} onClose={() => void endCall(callState.callId)}>
           <p className="text-sm text-[var(--dim)]">Aguardando {callState.targetName} atender a chamada…</p>
           <div className="flex justify-end">
-            <button type="button" onClick={() => void endCall(callState.callId)} className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold">
+            <button type="button" onClick={() => void endCall(callState.callId)} className="px-4 py-2 rounded-xl bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold">
               Cancelar chamada
             </button>
           </div>
@@ -15501,7 +14894,7 @@ export function App() {
                 if (confirmUnfriend.userId) removeFriendMut.mutate(confirmUnfriend.userId);
                 setConfirmUnfriend(null);
               }}
-              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold"
             >
               Desfazer amizade
             </button>
@@ -15977,7 +15370,7 @@ export function App() {
                                 <button
                                   type="button"
                                   onClick={() => resolveServerReportMut.mutate({ groupId: g.id, reportId: r.id, status: "resolved" })}
-                                  className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[#c9cdfb] text-[11px] font-semibold"
+                                  className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[var(--accent-soft)] text-[11px] font-semibold"
                                 >
                                   Resolver
                                 </button>
@@ -16094,7 +15487,7 @@ export function App() {
                               setServerSettingsGroup(null);
                             }}
                             disabled={deleteGroupForMut.isPending}
-                            className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
+                            className="px-3 py-2 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold disabled:opacity-50"
                           >
                             {deleteGroupForMut.isPending ? "Excluindo…" : "Sim, excluir"}
                           </button>
@@ -16239,7 +15632,7 @@ export function App() {
                   if (!banTarget.member.userId) return;
                   banMemberMut.mutate({ groupId: banTarget.groupId, targetUserId: banTarget.member.userId, reason: banReason.trim() });
                 }}
-                className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
+                className="px-3 py-2 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold disabled:opacity-50"
               >
                 {banMemberMut.isPending ? "Banindo…" : "Banir"}
               </button>
@@ -16489,10 +15882,10 @@ export function App() {
                       <p className="text-[11px] text-[var(--dim)] mt-1">👥 Interessados: {ev.interestedNames.join(", ")}</p>
                     )}
                     <div className="flex gap-1 mt-2">
-                      <button type="button" onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "interested" })} className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-[var(--accent)]/15 text-[#c9cdfb] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}>
+                      <button type="button" onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "interested" })} className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "interested" ? "bg-[var(--accent)]/15 text-[var(--accent-soft)] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}>
                         Tenho interesse
                       </button>
-                      <button type="button" onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "going" })} className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-[var(--accent)]/20 text-[#c9cdfb] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}>
+                      <button type="button" onClick={() => rsvpEventMut.mutate({ eventId: ev.id, status: "going" })} className={`px-2 py-1 rounded-lg text-[11px] font-semibold ${ev.myRsvp === "going" ? "bg-[var(--accent)]/20 text-[var(--accent-soft)] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}>
                         Vou
                       </button>
                       {ev.myRsvp !== "none" && (
@@ -16629,7 +16022,7 @@ export function App() {
                 deleteCategoryMut.mutate({ groupId: confirmDeleteCategory.groupId, categoryId: confirmDeleteCategory.categoryId });
                 setConfirmDeleteCategory(null);
               }}
-              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold"
             >
               Excluir categoria
             </button>
@@ -16724,7 +16117,7 @@ export function App() {
                 deleteGroupFolderMut.mutate({ folderId: confirmDeleteFolder.id });
                 setConfirmDeleteFolder(null);
               }}
-              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold"
             >
               Excluir pasta
             </button>
@@ -16745,7 +16138,7 @@ export function App() {
                 leaveGroupMut.mutate({ groupId: confirmLeaveGroup.id });
                 setConfirmLeaveGroup(null);
               }}
-              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold"
             >
               Sair do servidor
             </button>
@@ -16766,7 +16159,7 @@ export function App() {
                 deleteRoomMut.mutate();
                 setConfirmDeleteRoom(null);
               }}
-              className="px-4 py-2 rounded-xl bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold"
+              className="px-4 py-2 rounded-xl bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold"
             >
               Excluir sala
             </button>
@@ -17186,6 +16579,7 @@ function InviteForm({ prefill, onCancel, onSubmit }: { prefill: string; onCancel
 function RoomForm({
   group,
   room,
+  initialType,
   canDelete,
   onCancel,
   onSave,
@@ -17193,6 +16587,7 @@ function RoomForm({
 }: {
   group: Group;
   room: Group["rooms"][number] | null;
+  initialType: "text" | "voice";
   canDelete: boolean;
   onCancel: () => void;
   onSave: (args: { name: string; isPrivate: boolean; type: "text" | "announcement" | "forum" | "voice" | "stage" }) => void;
@@ -17202,7 +16597,7 @@ function RoomForm({
   // 1.0.16 (P0-15): tipo do canal. A UI de fórum fica para a 1.1.0 —
   // aqui só a escolha do tipo na criação/edição; o anúncio já nasce
   // com Enviar mensagens negado para @everyone (servidor).
-  const [type, setType] = useState<"text" | "announcement" | "forum" | "voice" | "stage">(room?.type ?? "text");
+  const [type, setType] = useState<"text" | "announcement" | "forum" | "voice" | "stage">(room?.type ?? initialType);
   const [isPrivate, setIsPrivate] = useState(room?.isPrivate ?? false);
   const [error, setError] = useState("");
   return (
@@ -17210,7 +16605,7 @@ function RoomForm({
       onSubmit={(e: FormEvent) => {
         e.preventDefault();
         if (!name.trim()) {
-          setError("Informe o nome da sala.");
+          setError("Informe o nome do canal.");
           return;
         }
         onSave({ name, isPrivate: room ? false : isPrivate, type });
@@ -17218,8 +16613,8 @@ function RoomForm({
       className="space-y-3"
     >
       <div>
-        <label htmlFor="room-name" className="block text-xs text-[var(--dim)] mb-1">Nome da Sala</label>
-        <input id="room-name" {...FIELDS.saveRoom.name} value={name} onChange={(e) => setName(e.target.value)} type="text" placeholder="Ex: Sala Estratégica" className={inputCls} />
+        <label htmlFor="room-name" className="block text-xs text-[var(--dim)] mb-1">Nome do canal</label>
+        <input id="room-name" {...FIELDS.saveRoom.name} value={name} onChange={(e) => setName(e.target.value)} type="text" placeholder="novo-canal" className={inputCls} />
         {error && <p className="text-xs text-rose-300 mt-1">{error}</p>}
       </div>
       <div>
@@ -17230,11 +16625,11 @@ function RoomForm({
           onChange={(e) => setType(e.target.value as "text" | "announcement" | "forum" | "voice" | "stage")}
           className={inputCls}
         >
-          <option value="text">💬 Texto</option>
-          <option value="announcement">📣 Anúncios (só quem tem permissão posta)</option>
-          <option value="forum">🗂️ Fórum (posts e tags — em breve)</option>
-          <option value="voice">🔊 Voz</option>
-          <option value="stage">🎤 Palco</option>
+          <option value="text">Texto</option>
+          <option value="announcement">Anúncios (só quem tem permissão posta)</option>
+          <option value="forum">Fórum (em breve)</option>
+          <option value="voice">Voz</option>
+          <option value="stage">Palco</option>
         </select>
       </div>
       <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 space-y-2.5">
@@ -17249,14 +16644,14 @@ function RoomForm({
       <div className="flex items-center justify-between pt-2">
         {room && canDelete ? (
           <button type="button" onClick={onDelete} className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs hover:bg-rose-500/25">
-            Excluir Sala
+            Excluir canal
           </button>
         ) : (
           <span />
         )}
         <div className="flex items-center gap-2">
           <button type="button" onClick={onCancel} className={btnGhost}>Cancelar</button>
-          <button type="submit" className={btnPrimary}>Salvar Sala</button>
+          <button type="submit" className={btnPrimary}>Salvar canal</button>
         </div>
       </div>
     </form>
@@ -18661,7 +18056,7 @@ function ChannelIntegrationsTab({ notify }: { notify: (m: string) => void }) {
           <span className="block text-xs font-bold">Webhooks — 0 webhooks</span>
           <span className="block text-[11px] text-[var(--dim)]">Nenhum webhook neste grupo ainda.</span>
         </span>
-        <button type="button" onClick={() => notify("A aba Integrações (webhooks) chega no Pacote 9 — aqui ficam só as contagens por enquanto.")} className="text-xs text-[var(--accent)] hover:underline shrink-0">
+        <button type="button" onClick={() => notify("A aba Integrações (webhooks) chega no Pacote 9 — aqui ficam só as contagens por enquanto.")} className="text-xs text-[var(--link)] hover:underline shrink-0">
           Abrir Integrações →
         </button>
       </div>
@@ -18670,7 +18065,7 @@ function ChannelIntegrationsTab({ notify }: { notify: (m: string) => void }) {
           <span className="block text-xs font-bold">Canais Seguidos — 0 canais</span>
           <span className="block text-[11px] text-[var(--dim)]">O FinFo não tem servidores públicos para seguir canais.</span>
         </span>
-        <button type="button" onClick={() => notify("A aba Integrações (webhooks) chega no Pacote 9 — aqui ficam só as contagens por enquanto.")} className="text-xs text-[var(--accent)] hover:underline shrink-0">
+        <button type="button" onClick={() => notify("A aba Integrações (webhooks) chega no Pacote 9 — aqui ficam só as contagens por enquanto.")} className="text-xs text-[var(--link)] hover:underline shrink-0">
           Abrir Integrações →
         </button>
       </div>
@@ -19349,7 +18744,7 @@ function MemberProfileCard({
               <StyledStatus raw={statusText} />
             </p>
           ) : member.presence ? (
-            <p className="text-xs text-[#c9cdfb]/90 truncate mt-0.5">
+            <p className="text-xs text-[var(--accent-soft)]/90 truncate mt-0.5">
               🎮 Jogando {member.presence.name}
               {member.presence.details ? ` — ${member.presence.details}` : ""}
             </p>
@@ -19446,7 +18841,7 @@ function MemberProfileCard({
                 {addFriendPending ? "Enviando…" : "➕ Adicionar amigo"}
               </button>
             ) : friendState === "friends" ? (
-              <p className="text-xs text-center text-[#c9cdfb] font-semibold py-2 rounded-lg bg-[var(--accent)]/10 border border-[var(--accent)]/30">✓ Vocês já são amigos</p>
+              <p className="text-xs text-center text-[var(--accent-soft)] font-semibold py-2 rounded-lg bg-[var(--accent)]/10 border border-[var(--accent)]/30">✓ Vocês já são amigos</p>
             ) : friendState === "outgoing" ? (
               <p className="text-xs text-center text-[var(--dim)] py-2 rounded-lg bg-white/5 border border-[var(--border)]">✓ Pedido de amizade enviado — aguardando resposta</p>
             ) : (
@@ -19582,7 +18977,7 @@ function MemberHoverCard({
               <StyledStatus raw={statusText} />
             </p>
           ) : member.presence ? (
-            <p className="text-[11px] text-[#c9cdfb]/90 truncate mt-0.5">🎮 Jogando {member.presence.name}</p>
+            <p className="text-[11px] text-[var(--accent-soft)]/90 truncate mt-0.5">🎮 Jogando {member.presence.name}</p>
           ) : null}
         </div>
         {memberAbout && (
@@ -19714,11 +19109,11 @@ function LgpdConsentFields({
           type="checkbox"
           checked={acceptedPrivacy}
           onChange={(e) => onAcceptedPrivacy(e.target.checked)}
-          className="mt-0.5 accent-[#5865f2]"
+          className="mt-0.5 accent-[var(--accent)]"
         />
         <span>
           Li e aceito a{" "}
-          <a href="/privacidade" target="_blank" rel="noreferrer" className="text-[var(--accent)] font-semibold hover:underline">
+          <a href="/privacidade" target="_blank" rel="noreferrer" className="text-[var(--link)] font-semibold hover:underline">
             Política de Privacidade
           </a>
         </span>
@@ -19728,11 +19123,11 @@ function LgpdConsentFields({
           type="checkbox"
           checked={acceptedTerms}
           onChange={(e) => onAcceptedTerms(e.target.checked)}
-          className="mt-0.5 accent-[#5865f2]"
+          className="mt-0.5 accent-[var(--accent)]"
         />
         <span>
           Li e aceito os{" "}
-          <a href="/termos" target="_blank" rel="noreferrer" className="text-[var(--accent)] font-semibold hover:underline">
+          <a href="/termos" target="_blank" rel="noreferrer" className="text-[var(--link)] font-semibold hover:underline">
             Termos de Uso
           </a>
         </span>
@@ -19960,7 +19355,7 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
             </div>
           ) : null}
           {notice ? (
-            <div role="status" className="flex items-start gap-2 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-2 text-sm text-[#c9cdfb]">
+            <div role="status" className="flex items-start gap-2 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-2 text-sm text-[var(--accent-soft)]">
               <span className="flex-1">{notice}</span>
             </div>
           ) : null}
@@ -20071,7 +19466,7 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
                   </button>
                   <p className="text-[11px] text-[var(--dim)] text-center">
                     Ainda não tem conta?{" "}
-                    <button type="button" onClick={() => setTab("register")} className="text-[var(--accent)] font-semibold hover:underline">
+                    <button type="button" onClick={() => setTab("register")} className="text-[var(--link)] font-semibold hover:underline">
                       Criar conta grátis
                     </button>
                   </p>
@@ -20127,7 +19522,7 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
         </p>
         <p className="text-center text-[11px] text-[var(--dim)] mt-2">
           Seus dados ficam no FinFo — sem venda de dados e sem rastreamento de terceiros. Leia a{" "}
-          <a href="/privacidade" target="_blank" rel="noreferrer" className="text-[var(--accent)] font-semibold hover:underline">
+          <a href="/privacidade" target="_blank" rel="noreferrer" className="text-[var(--link)] font-semibold hover:underline">
             Política de Privacidade
           </a>
           .
@@ -20230,7 +19625,7 @@ function ScreenPopout() {
   return (
     <div data-theme="dark" className="h-screen w-screen bg-zinc-950 text-white flex flex-col overflow-hidden">
       <div className="px-3 py-2 border-b border-white/10 bg-zinc-900 flex items-center gap-2 text-xs shrink-0">
-        <span className="px-2 py-0.5 rounded bg-[#E5484D] text-white font-bold shrink-0">AO VIVO</span>
+        <span className="px-2 py-0.5 rounded bg-[var(--danger)] text-white font-bold shrink-0">AO VIVO</span>
         <span className="font-semibold truncate flex-1">{title} está transmitindo</span>
         <span className="flex items-center gap-1.5 shrink-0">
           <button
@@ -20254,13 +19649,13 @@ function ScreenPopout() {
               if (v > 0) setMuted(false);
             }}
             aria-label="Volume da transmissão"
-            className="w-20 accent-[#5865f2]"
+            className="w-20 accent-[var(--accent)]"
           />
           {isDesktopApp() && (
             <button
               type="button"
               onClick={() => void toggleTop()}
-              className={`px-2 py-1 rounded ${onTop ? "bg-[var(--accent)]/20 text-[#c9cdfb] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
+              className={`px-2 py-1 rounded ${onTop ? "bg-[var(--accent)]/20 text-[var(--accent-soft)] border border-[var(--accent)]/40" : "bg-white/5 hover:bg-white/10"}`}
               title={onTop ? "Remover do topo" : "Ficar no topo — a janela fica acima das outras"}
               aria-label={onTop ? "Remover do topo" : "Ficar no topo"}
             >
@@ -20300,7 +19695,7 @@ function ScreenPopout() {
         ) : stream ? (
           <video ref={videoRef} autoPlay playsInline muted={muted} className="w-full h-full object-contain" aria-label={`Transmissão de ${title}`} />
         ) : (
-          <p className="text-sm text-zinc-400">{connecting ? "Conectando à transmissão…" : "Aguardando a transmissão…"}</p>
+          <p className="text-sm text-zinc-400">{connecting ? "Conectando à transmissão" : "Aguardando a transmissão…"}</p>
         )}
       </div>
     </div>
@@ -20421,7 +19816,7 @@ function CaptureSourceModal({
               role="tab"
               aria-selected={shareTab === "apps"}
               onClick={() => pickTab("apps")}
-              className={`flex-1 px-3 py-2 rounded-lg text-sm font-bold transition ${shareTab === "apps" ? "bg-[var(--accent)]/20 text-[#c9cdfb] ring-1 ring-[var(--accent)]/40" : "text-[var(--dim)] hover:text-white"}`}
+              className={`flex-1 px-3 py-2 rounded-lg text-sm font-bold transition ${shareTab === "apps" ? "bg-[var(--accent)]/20 text-[var(--accent-soft)] ring-1 ring-[var(--accent)]/40" : "text-[var(--dim)] hover:text-white"}`}
             >
               📱 Aplicativos
             </button>
@@ -20430,7 +19825,7 @@ function CaptureSourceModal({
               role="tab"
               aria-selected={shareTab === "screens"}
               onClick={() => pickTab("screens")}
-              className={`flex-1 px-3 py-2 rounded-lg text-sm font-bold transition ${shareTab === "screens" ? "bg-[var(--accent)]/20 text-[#c9cdfb] ring-1 ring-[var(--accent)]/40" : "text-[var(--dim)] hover:text-white"}`}
+              className={`flex-1 px-3 py-2 rounded-lg text-sm font-bold transition ${shareTab === "screens" ? "bg-[var(--accent)]/20 text-[var(--accent-soft)] ring-1 ring-[var(--accent)]/40" : "text-[var(--dim)] hover:text-white"}`}
             >
               🖥️ Telas
             </button>
@@ -20467,7 +19862,7 @@ function CaptureSourceModal({
                   type="button"
                   onClick={() => setResolution(r.id)}
                   aria-pressed={resolution === r.id}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold transition ${resolution === r.id ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#c9cdfb]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold transition ${resolution === r.id ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent-soft)]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
                 >
                   {r.label}
                 </button>
@@ -20480,7 +19875,7 @@ function CaptureSourceModal({
                   type="button"
                   onClick={() => setFps(f)}
                   aria-pressed={fps === f}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold transition ${fps === f ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[#c9cdfb]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold transition ${fps === f ? "border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent-soft)]" : "border-[var(--border)] bg-black/30 hover:border-white/30"}`}
                 >
                   {f} fps
                 </button>
@@ -20511,7 +19906,7 @@ function CaptureSourceModal({
                 checked={includeAudio}
                 disabled={!selectedIsScreen}
                 onChange={(e) => setIncludeAudio(e.target.checked)}
-                className="accent-[#5865f2]"
+                className="accent-[var(--accent)]"
               />
               🔊 Compartilhar áudio
               {!selectedIsScreen ? <span className="text-[var(--dim)]">(só para tela inteira)</span> : <span className="text-[var(--dim)]">— só a fonte compartilhada, sem a voz do canal</span>}
@@ -20521,7 +19916,7 @@ function CaptureSourceModal({
                 type="checkbox"
                 checked={hidePreview}
                 onChange={(e) => setHidePreview(e.target.checked)}
-                className="accent-[#5865f2]"
+                className="accent-[var(--accent)]"
               />
               🙈 Ocultar visualização da transmissão
             </label>
@@ -22448,7 +21843,7 @@ function TemplateTab({ group, token, notify }: { group: Group; token: string; no
                 )}
                 {confirmDeleteId === t.id ? (
                   <>
-                    <button type="button" onClick={() => deleteMut.mutate(t.id)} disabled={deleteMut.isPending} className="px-3 py-1.5 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold disabled:opacity-50">
+                    <button type="button" onClick={() => deleteMut.mutate(t.id)} disabled={deleteMut.isPending} className="px-3 py-1.5 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-xs font-semibold disabled:opacity-50">
                       Confirmar exclusão
                     </button>
                     <button type="button" onClick={() => setConfirmDeleteId(null)} className={btnGhost + " text-xs"}>
@@ -22891,7 +22286,7 @@ function MembersAdminTab({
         <div className="p-3 rounded-lg bg-black/30 border border-rose-400/30 space-y-2">
           <p className="text-xs font-bold text-rose-200">{selected.length} membro(s) selecionado(s) para banimento em massa.</p>
           {!massBanOpen ? (
-            <button type="button" onClick={() => setMassBanOpen(true)} className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold">
+            <button type="button" onClick={() => setMassBanOpen(true)} className="px-3 py-2 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold">
               🔨 Banir selecionados…
             </button>
           ) : (
@@ -22921,7 +22316,7 @@ function MembersAdminTab({
                   type="button"
                   disabled={massBanName.trim() !== group.name || !massBanReason.trim() || massBanning}
                   onClick={() => void massBan()}
-                  className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
+                  className="px-3 py-2 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold disabled:opacity-50"
                 >
                   {massBanning ? "Banindo…" : `Banir ${selected.length} membro(s)`}
                 </button>
@@ -22988,7 +22383,7 @@ function MembersAdminTab({
                 type="button"
                 onClick={() => pruneMut.mutate({ confirm: true })}
                 disabled={pruneMut.isPending}
-                className="px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-sm font-semibold disabled:opacity-50"
+                className="px-3 py-2 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-sm font-semibold disabled:opacity-50"
               >
                 {pruneMut.isPending ? "Removendo…" : `Remover ${pruneResult.count} membro(s)`}
               </button>
@@ -23618,7 +23013,7 @@ function SecurityTab({ group, token, notify, canEditRules, onOpenAutomod }: { gr
                       type="button"
                       disabled={verifyMut.isPending}
                       onClick={() => m.userId && verifyMut.mutate(m.userId)}
-                      className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[#c9cdfb] text-[11px] font-semibold shrink-0 disabled:opacity-40"
+                      className="px-2 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[var(--accent-soft)] text-[11px] font-semibold shrink-0 disabled:opacity-40"
                     >
                       ✓ Verificar manualmente
                     </button>
@@ -24132,7 +23527,7 @@ function AppsDirectoryModal({
                   <button
                     type="button"
                     onClick={() => onUseCommand(c.name)}
-                    className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[#c9cdfb] text-xs font-semibold shrink-0"
+                    className="px-2.5 py-1 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 text-[var(--accent-soft)] text-xs font-semibold shrink-0"
                   >
                     Usar
                   </button>
@@ -24319,19 +23714,19 @@ function SystemSettings({
   const tabs: { id: SettingsTab; label: string }[] = [
     // "Geral" só existe no app instalado — no web não há inicialização
     // com o Windows nem login persistente do app para configurar aqui.
-    ...(isDesktop ? [{ id: "general" as const, label: "⚙️ Geral" }] : []),
-    { id: "account", label: "👤 Conta / Perfil 🖼️✨" },
-    { id: "privacy", label: "🔒 Dados e privacidade" },
-    { id: "messages", label: "💬 Permissões de mensagens" },
-    { id: "notifications", label: "🔔 Notificações" },
-    { id: "voice", label: "🎙️ Voz e Vídeo" },
-    { id: "appearance", label: "🎨 Aparência" },
-    { id: "accessibility", label: "♿ Acessibilidade" },
-    { id: "system", label: "⌨️ Sistema" },
-    { id: "language", label: "🌐 Idioma e Horário" },
-    { id: "activity", label: "🎮 Privacidade nas atividades" },
-    { id: "connections", label: "🔗 Apps conectados" },
-    { id: "updates", label: "🔄 Atualizações" },
+    ...(isDesktop ? [{ id: "general" as const, label: "Geral" }] : []),
+    { id: "account", label: "Conta e perfil" },
+    { id: "privacy", label: "Dados e privacidade" },
+    { id: "messages", label: "Permissões de mensagens" },
+    { id: "notifications", label: "Notificações" },
+    { id: "voice", label: "Voz e Vídeo" },
+    { id: "appearance", label: "Aparência" },
+    { id: "accessibility", label: "Acessibilidade" },
+    { id: "system", label: "Sistema" },
+    { id: "language", label: "Idioma e Horário" },
+    { id: "activity", label: "Privacidade nas atividades" },
+    { id: "connections", label: "Apps conectados" },
+    { id: "updates", label: "Atualizações" },
   ];
   // "Sair" com confirmação em dois passos (Pacote 7).
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -24514,39 +23909,38 @@ function SystemSettings({
   // Clean (correção 1.0.9): só o tema escuro existe — Grafite (azul) e
   // Nebula (roxo) contrariavam a proposta ("verde como único destaque").
   const themes: { id: "dark" | "graphite" | "nebula"; label: string; desc: string }[] = [
-    { id: "dark", label: "🌑 Dark (Padrão)", desc: "O tema escuro clássico do FinFo." },
+    { id: "dark", label: "Dark (Padrão)", desc: "O tema escuro clássico do FinFo." },
   ];
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="Configurações do sistema">
-      <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-2xl w-full max-w-3xl h-[80vh] flex overflow-hidden shadow-2xl">
-        <aside className="w-56 shrink-0 bg-black/30 border-r border-[var(--border)] p-3 flex flex-col gap-1 overflow-y-auto custom-scroll">
-          <h3 className="font-bold text-sm px-2 pt-1 pb-3">⚙️ Configurações do sistema</h3>
+    <div className="fixed inset-0 z-50 bg-[var(--surface)] flex" role="dialog" aria-modal="true" aria-label="Configurações do sistema">
+        {/* Tela cheia: menu encostado no conteúdo, os dois centralizados. */}
+        <aside className="flex-[0_0_300px] xl:flex-[1_0_300px] bg-[var(--surface-2)] flex justify-end overflow-y-auto custom-scroll">
+          <div className="w-[256px] px-3 py-14 flex flex-col gap-0.5">
+          <h3 className="font-semibold text-xs px-2.5 pb-1.5 text-[var(--muted)]">Configurações de usuário</h3>
           {tabs.map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => onTab(t.id)}
               aria-current={tab === t.id ? "true" : undefined}
-              className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition ${
-                tab === t.id ? "bg-white/10 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"
-              }`}
+              className={`w-full min-h-0 h-8 text-left px-2.5 rounded text-[15px] font-medium truncate ${tab === t.id ? "bg-[var(--selected)] text-white" : "text-[var(--dim)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}
             >
               {t.label}
             </button>
           ))}
-          <div className="flex-1" />
+          <div className="h-px mx-2.5 my-2 bg-[var(--border)]" aria-hidden="true" />
           <button
             type="button"
             onClick={() => { onClose(); onOpenDevPortal(); }}
-            className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--dim)] hover:bg-white/5 hover:text-white"
+            className="w-full min-h-0 h-8 text-left px-2.5 rounded text-[15px] font-medium text-[var(--dim)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
           >
-            🧑‍💻 Desenvolvedor
+            Desenvolvedor
           </button>
           {confirmLogout ? (
             <div className="space-y-1.5 px-1 py-1">
               <p className="text-xs text-rose-300 font-semibold px-2">Sair da conta?</p>
               <div className="flex gap-1.5">
-                <button type="button" onClick={onLogout} className="flex-1 px-3 py-2 rounded-lg bg-[#3A2326] hover:bg-[#4A2C30] text-[#FF9A9E] text-xs font-semibold">
+                <button type="button" onClick={onLogout} className="flex-1 px-3 py-2 rounded-lg bg-[var(--danger)] hover:bg-[var(--danger-hover)] text-white text-xs font-semibold">
                   Sim, sair
                 </button>
                 <button type="button" onClick={() => setConfirmLogout(false)} className="flex-1 px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 text-xs">
@@ -24555,27 +23949,25 @@ function SystemSettings({
               </div>
             </div>
           ) : (
-            <button type="button" onClick={() => setConfirmLogout(true)} className="w-full text-left px-3 py-2 rounded-lg text-sm text-rose-300 hover:bg-rose-500/10">
-              🚪 Sair
+            <button type="button" onClick={() => setConfirmLogout(true)} className="w-full min-h-0 h-8 text-left px-2.5 rounded text-[15px] font-medium text-[var(--danger-soft)] hover:bg-[var(--hover)]">
+              Sair
             </button>
           )}
-          <button type="button" onClick={onClose} className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--dim)] hover:bg-white/5 hover:text-white">
-            ✕ Fechar <span className="text-[11px]">(Esc)</span>
-          </button>
-          <div className="px-3 pt-2 pb-1 text-[11px] text-[var(--dim)] space-y-1 border-t border-[var(--border)]">
+          <div className="px-2.5 pt-3 mt-2 text-xs text-[var(--muted)] space-y-1 border-t border-[var(--border)]">
             <p>FinFo v{appVersion ?? "…"}</p>
-            <p className="flex gap-2">
+            <p className="flex gap-3">
               <a href="/privacidade" target="_blank" rel="noreferrer" className="hover:underline">Política de privacidade</a>
-              <span>·</span>
               <a href="/termos" target="_blank" rel="noreferrer" className="hover:underline">Termos</a>
             </p>
           </div>
+          </div>
         </aside>
-        <div className="flex-1 min-w-0 overflow-y-auto custom-scroll p-5">
+        <div className="flex-[1_1_800px] min-w-0 overflow-y-auto custom-scroll flex">
+          <div className="w-full max-w-[740px] min-w-0 px-10 py-14">
           {tab === "general" && (
             <div className="space-y-6">
               <div>
-                <h4 className="font-bold text-base">⚙️ Geral</h4>
+                <h4 className="font-bold text-xl text-[var(--heading)]">Geral</h4>
                 <p className="text-xs text-[var(--dim)] mt-0.5">
                   Opções do app instalado no Windows.
                 </p>
@@ -24686,10 +24078,10 @@ function SystemSettings({
           {tab === "voice" && (
             <div className="space-y-6">
               <div>
-                <h4 className="font-bold text-base">🎙️ Voz e Vídeo</h4>
+                <h4 className="font-bold text-xl text-[var(--heading)]">Voz e Vídeo</h4>
                 <p className="text-xs text-[var(--dim)] mt-0.5">Microfone, fone de ouvido e sons da chamada. As escolhas ficam salvas neste navegador.</p>
                 {voice.isDesktop && (
-                  <p className="mt-2 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--accent)]/10 border border-[var(--accent)]/30 text-[11px] text-[#c9cdfb] font-semibold">
+                  <p className="mt-2 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[var(--accent)]/10 border border-[var(--accent)]/30 text-[11px] text-[var(--accent-soft)] font-semibold">
                     🖥️ Áudio nativo (Electron) — microfone e fone usam o caminho nativo do app de desktop.
                   </p>
                 )}
@@ -24787,7 +24179,7 @@ function SystemSettings({
                         onClick={() => voice.setNoiseMode(opt.id)}
                         className={`px-2 py-1.5 rounded-lg text-xs font-bold border ${
                           voice.noiseMode === opt.id
-                            ? "bg-[var(--accent)]/15 text-[#c9cdfb] border-[var(--accent)]/40"
+                            ? "bg-[var(--accent)]/15 text-[var(--accent-soft)] border-[var(--accent)]/40"
                             : "bg-white/5 hover:bg-white/10 border-[var(--border)]"
                         }`}
                       >
@@ -24850,7 +24242,7 @@ function SystemSettings({
                   )}
                   {micTestState === "recorded" && micTestUrl && (
                     <div className="mt-2 flex items-center gap-2 flex-wrap">
-                      <button type="button" onClick={playMicTest} className="px-3 py-1.5 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 border border-[var(--accent)]/40 text-[#c9cdfb] text-xs font-bold">
+                      <button type="button" onClick={playMicTest} className="px-3 py-1.5 rounded-lg bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 border border-[var(--accent)]/40 text-[var(--accent-soft)] text-xs font-bold">
                         ▶ Ouvir gravação
                       </button>
                       <span className="text-[11px] text-[var(--dim)]">Se a sua voz saiu baixa ou cortada, troque o microfone acima.</span>
@@ -24883,7 +24275,7 @@ function SystemSettings({
                     <span className="block text-sm font-semibold">👁️ Pré-visualizações de transmissão</span>
                     <span className="block text-[11px] text-[var(--dim)] mt-0.5">Quando alguém começa a transmitir, a tela abre sozinha no palco. Desligada, você entra pelo botão “Assistir transmissão”.</span>
                   </span>
-                  <span className={`text-xs font-bold shrink-0 ${voice.streamPreviewsEnabled ? "text-[#c9cdfb]" : "text-[var(--dim)]"}`}>
+                  <span className={`text-xs font-bold shrink-0 ${voice.streamPreviewsEnabled ? "text-[var(--accent-soft)]" : "text-[var(--dim)]"}`}>
                     {voice.streamPreviewsEnabled ? "Ligadas" : "Desligadas"}
                   </span>
                 </button>
@@ -24899,7 +24291,7 @@ function SystemSettings({
                     <span className="block text-sm font-semibold">⚡ Aceleração de hardware</span>
                     <span className="block text-[11px] text-[var(--dim)] mt-0.5">Usa a placa de vídeo para codificar a transmissão. Se a transmissão estiver atrasada ou travando, desligue — pode resolver. (Nesta versão o interruptor é só o ajuste salvo; a aplicação no pipeline de captura vem na próxima leva.)</span>
                   </span>
-                  <span className={`text-xs font-bold shrink-0 ${voice.hardwareAcceleration ? "text-[#c9cdfb]" : "text-[var(--dim)]"}`}>
+                  <span className={`text-xs font-bold shrink-0 ${voice.hardwareAcceleration ? "text-[var(--accent-soft)]" : "text-[var(--dim)]"}`}>
                     {voice.hardwareAcceleration ? "Ligada" : "Desligada"}
                   </span>
                 </button>
@@ -24919,7 +24311,7 @@ function SystemSettings({
                     <span className="block text-sm font-semibold">🔔 Sons de entrada/saída da voz</span>
                     <span className="block text-[11px] text-[var(--dim)] mt-0.5">Toca um som quando alguém entra ou sai da voz. Não toca quando você está ensurdecido.</span>
                   </span>
-                  <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-[#c9cdfb]" : "text-[var(--dim)]"}`}>
+                  <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-[var(--accent-soft)]" : "text-[var(--dim)]"}`}>
                     {voice.voiceSounds ? "Ligados" : "Desligados"}
                   </span>
                 </button>
@@ -24991,7 +24383,7 @@ function SystemSettings({
           {tab === "appearance" && (
             <div className="space-y-6">
               <div>
-                <h4 className="font-bold text-base">🎨 Aparência</h4>
+                <h4 className="font-bold text-xl text-[var(--heading)]">Aparência</h4>
                 <p className="text-xs text-[var(--dim)] mt-0.5">O tema vale para todo o FinFo e fica salvo na sua conta.</p>
               </div>
               <div className="space-y-2">
@@ -25010,7 +24402,7 @@ function SystemSettings({
                       <span className="block text-sm font-semibold">{t.label}</span>
                       <span className="block text-[11px] text-[var(--dim)] mt-0.5">{t.desc}</span>
                     </span>
-                    {theme === t.id && <span className="text-[var(--accent)] font-bold shrink-0">✓ Ativo</span>}
+                    {theme === t.id && <span className="text-[var(--link)] font-bold shrink-0">✓ Ativo</span>}
                   </button>
                 ))}
               </div>
@@ -25047,7 +24439,7 @@ function SystemSettings({
           {tab === "updates" && (
             <div className="space-y-6">
               <div>
-                <h4 className="font-bold text-base">🔄 Atualizações</h4>
+                <h4 className="font-bold text-xl text-[var(--heading)]">Atualizações</h4>
                 <p className="text-xs text-[var(--dim)] mt-0.5">
                   O app verifica se há versão nova sozinho alguns segundos depois de abrir. Você também pode verificar, baixar e instalar por aqui — o app nunca reinicia sozinho.
                 </p>
@@ -25089,7 +24481,7 @@ function SystemSettings({
                       <button
                         type="button"
                         onClick={onDownloadUpdate}
-                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 border border-[var(--accent)]/40 text-[#c9cdfb]"
+                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-[var(--accent)]/15 hover:bg-[var(--accent)]/25 border border-[var(--accent)]/40 text-[var(--accent-soft)]"
                       >
                         ⬇️ Baixar atualização (v{updateVersion})
                       </button>
@@ -25098,7 +24490,7 @@ function SystemSettings({
                       <button
                         type="button"
                         onClick={onQuitAndInstall}
-                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 border border-[var(--accent)]/40 text-[#c9cdfb]"
+                        className="text-sm font-semibold px-4 py-2 rounded-xl bg-[var(--accent)]/20 hover:bg-[var(--accent)]/30 border border-[var(--accent)]/40 text-[var(--accent-soft)]"
                       >
                         ↻ Reiniciar e instalar{updateVersion ? ` (v${updateVersion})` : ""}
                       </button>
@@ -25113,8 +24505,14 @@ function SystemSettings({
               )}
             </div>
           )}
+          </div>
+          <div className="w-[76px] shrink-0 pt-14">
+            <button type="button" onClick={onClose} aria-label="Fechar" className="group/esc sticky top-14 flex flex-col items-center gap-1.5 text-[var(--dim)] hover:text-white">
+              <span className="w-9 h-9 rounded-full border-2 border-current flex items-center justify-center"><IconClose className="w-4 h-4" /></span>
+              <span className="text-[13px] font-semibold">ESC</span>
+            </button>
+          </div>
         </div>
-      </div>
     </div>
   );
 }
@@ -25143,7 +24541,7 @@ function MessagesPermissionsPanel({ token, notify }: { token: string; notify: (m
   return (
     <div className="space-y-6">
       <div>
-        <h4 className="font-bold text-base">💬 Permissões de mensagens</h4>
+        <h4 className="font-bold text-xl text-[var(--heading)]">Permissões de mensagens</h4>
         <p className="text-xs text-[var(--dim)] mt-0.5">Quem pode falar com você e o que é filtrado.</p>
       </div>
       <section className="space-y-3">
@@ -25224,7 +24622,7 @@ function NotificationsPanel({ voice }: { voice: VoiceApi }) {
             <span className="block text-sm font-semibold">🔔 Sons de entrada/saída da voz</span>
             <span className="block text-[11px] text-[var(--dim)] mt-0.5">Toca um som quando alguém entra ou sai da voz. Não toca quando você está ensurdecido.</span>
           </span>
-          <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-[#c9cdfb]" : "text-[var(--dim)]"}`}>
+          <span className={`text-xs font-bold shrink-0 ${voice.voiceSounds ? "text-[var(--accent-soft)]" : "text-[var(--dim)]"}`}>
             {voice.voiceSounds ? "Ligados" : "Desligados"}
           </span>
         </button>
@@ -25564,7 +24962,7 @@ function ConnectionsPanel({
                 : "Não conectado — esta conta entra por usuário e senha."}
             </p>
           </div>
-          <span className={`text-xs font-bold shrink-0 ${account.provider === "google" ? "text-[#c9cdfb]" : "text-[var(--dim)]"}`}>
+          <span className={`text-xs font-bold shrink-0 ${account.provider === "google" ? "text-[var(--accent-soft)]" : "text-[var(--dim)]"}`}>
             {account.provider === "google" ? "✓ Conectado" : "—"}
           </span>
         </div>
@@ -25693,7 +25091,7 @@ function PrivacyPanel({
           <p>
             <span className="text-[var(--dim)]">Encarregado de dados (DPO): </span>
             <span className="font-semibold">{lgpd?.dpoName ?? "Allef Oliveira"}</span>{" — "}
-            <a href={`mailto:${lgpd?.dpoEmail ?? "allef.oliveira.silva@gmail.com"}`} className="text-[var(--accent)] font-semibold hover:underline">
+            <a href={`mailto:${lgpd?.dpoEmail ?? "allef.oliveira.silva@gmail.com"}`} className="text-[var(--link)] font-semibold hover:underline">
               {lgpd?.dpoEmail ?? "allef.oliveira.silva@gmail.com"}
             </a>
           </p>
