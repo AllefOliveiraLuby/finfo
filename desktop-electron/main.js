@@ -883,6 +883,36 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    // Zoom da interface (Ctrl +/−/0) é do cliente (client/src/zoom.ts,
+    // CSS zoom persistido) — o menu padrão do Electron tem os mesmos
+    // atalhos nos roles zoomIn/zoomOut/resetZoom e aplicaria o zoom
+    // nativo POR CIMA do do cliente. Menu próprio sem esses roles,
+    // mantendo edição/recarregar/devtools/tela cheia.
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        {
+          label: "Editar",
+          submenu: [
+            { role: "undo", label: "Desfazer" },
+            { role: "redo", label: "Refazer" },
+            { type: "separator" },
+            { role: "cut", label: "Recortar" },
+            { role: "copy", label: "Copiar" },
+            { role: "paste", label: "Colar" },
+            { role: "selectAll", label: "Selecionar tudo" },
+          ],
+        },
+        {
+          label: "Exibir",
+          submenu: [
+            { role: "reload", label: "Recarregar" },
+            { role: "toggleDevTools", label: "Ferramentas do desenvolvedor" },
+            { type: "separator" },
+            { role: "togglefullscreen", label: "Tela cheia" },
+          ],
+        },
+      ]),
+    );
     setupDesktopCapture();
     // Registra o protocolo finfo:// só no app empacotado: em dev o registro
     // apontaria para o binário do Electron de desenvolvimento. O instalador
