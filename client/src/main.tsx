@@ -3,6 +3,12 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
+import { installZoom } from "./zoom";
+
+// Zoom da interface (Ctrl +/−/0, persistido) — antes do render para
+// aplicar o nível salvo sem piscar. Vale no site e no app de desktop
+// (que carrega este mesmo cliente). Ver zoom.ts.
+installZoom();
 
 // Convite por LINK: o código pode vir no caminho (/invite/FNF-...) ou
 // na query (?invite=FNF-...). Guarda antes de qualquer limpeza da URL —
@@ -24,7 +30,7 @@ try {
   const token = params.get("token");
   if (token) {
     localStorage.setItem("tracfe_session_token", token);
-    window.history.replaceState({}, "", window.location.pathname);
+    window.history.replaceState({}, "", window.location.pathname + window.location.hash);
   }
 } catch {
   /* armazenamento indisponível: o login por senha continua funcionando */

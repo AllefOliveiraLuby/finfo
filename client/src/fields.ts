@@ -18,17 +18,16 @@ type FieldProps = {
 export const FIELDS = {
   sendMessage: { text: { name: "text", maxLength: 2000 } },
   sendPv: { text: { name: "text", minLength: 1, maxLength: 2000, required: true } },
-  updateNickStyle: {
+  setCustomStatus: {
     statusText: { name: "statusText", maxLength: 110 },
-    avatarUrl: { name: "avatarUrl", type: "url", maxLength: 450000 },
   },
   setAvatar: {
-    avatarUrl: { name: "avatarUrl", type: "url", maxLength: 450000 },
+    // 1.1.2: foto de até 10 MB viaja como data URL (~13,98M chars).
+    avatarUrl: { name: "avatarUrl", type: "url", maxLength: 16000000 },
   },
   createGroup: { name: { name: "name", minLength: 1, maxLength: 60, required: true } },
   joinByInvite: { code: { name: "code", minLength: 1, maxLength: 40, required: true } },
   saveRoom: { name: { name: "name", minLength: 1, maxLength: 60, required: true } },
-  createTag: { name: { name: "name", minLength: 1, maxLength: 30, required: true } },
   createRole: { name: { name: "name", minLength: 1, maxLength: 30, required: true } },
   loginAccount: {
     identifier: { name: "identifier", minLength: 1, maxLength: 120, required: true },

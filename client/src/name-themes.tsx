@@ -1,203 +1,173 @@
-// Temas de nome na lista de membros e no cartão de perfil (FinFo 1.0.9).
-//
-// O QUE É ISTO
-// O chat já renderizava o nome com os powers de nome (Nameglow, Namecolor,
-// Namegrad, Namewave, Nameflag, Ruby/Jewel) através de `StyledName` em
-// App.tsx. Este módulo expõe o MESMO efeito para os outros lugares onde o
-// nome aparece — lista de membros e cartão de perfil — sem duplicar a
-// lógica: o parsing do código de nick e o CSS vêm de `./nick-style`
-// (parseNickCode/nickCss), que é o código exato que o chat usa.
-//
-// COMO USAR
-//   import { MemberName } from "./name-themes";
-//   <MemberName
-//     user={{
-//       name: displayName,
-//       nickCode: isSelf ? profile.nickCode : null,
-//       magic: member.magic,
-//       highestRoleColor: member.highestRoleColor ?? null,
-//       tagColor: highestRole?.color ?? null,
-//       isSupreme: group.isSupreme,
-//       lifetimeActive: true,
-//     }}
-//     className="block text-xs font-bold truncate"
-//   />
-//
-// PRECEDÊNCIA DO NOME (a mesma do chat, do mais forte ao mais fraco):
-//   1. Código de nick (nickCode) com efeito — glow/cor/gradiente/onda/
-//      bandeira/gema. Desde a migração 0035 o servidor manda o nickCode
-//      de cada membro no loadState (users.nick_code, por usuário).
-//   2. Power equipado (magic) — classe magic-neon/magic-gold/etc.
-//   3. Cor do cargo mais alto (highestRoleColor do servidor, ou a cor da
-//      primeira tag do membro) — aplicada como cor do texto.
-//   4. Sem nada: cor padrão do tema.
-//
-// O trabalhador do redesign aplica este mesmo helper no chat (em vez de
-// StyledName) — a API é só `MemberName({ user, className })`.
+// Cor do nome: cargo mais alto (estilo Discord) + nameglow restaurado
+// (1.1.4, grátis para todos, sem powers/loja): brilho colorido no nome,
+// com combinações básicas — cor sólida, gradiente e onda animada.
+// Estilo salvo por usuário como JSON em users.name_style:
+//   { glow:"#hex"|null, color:"#hex"|null, grad:["#hex",...]|null, wave:bool }
+// Sem estilo salvo, vale a cor do cargo, como antes.
+import { useState } from "react";
 import type { CSSProperties } from "react";
-import { nickCss, parseNickCode } from "./nick-style";
-import { NameplateFrame } from "./banner-shop";
 
-// Hex das cores de cargo. O servidor manda a cor da tag como NOME
-// ("sky", "rose"... — o mesmo vocabulário de TAG_STYLES em App.tsx);
-// quando o servidor passar a mandar hex direto (highestRoleColor), o hex
-// é usado como está (ver roleColorHex).
-export const TAG_COLOR_HEX: Record<string, string> = {
-  emerald: "#34d399",
-  sky: "#38bdf8",
-  amber: "#fbbf24",
-  rose: "#fb7185",
-  purple: "#c084fc",
-};
-
-/** Normaliza cor de cargo para hex: aceita "#rrggbb" ou nome ("sky"). */
 export function roleColorHex(color: string | null | undefined): string | null {
   if (!color) return null;
   const c = color.trim();
   if (!c) return null;
   if (/^#[0-9a-f]{3,6}$/i.test(c)) return c;
-  return TAG_COLOR_HEX[c.toLowerCase()] ?? null;
-}
-
-export type RoleTag = {
-  id: string;
-  name: string;
-  color: string;
-  /** Separar por cargo na lista (Discord: "hoist"). Vem do servidor em
-      group.roles[].hoist; nas tags legadas o campo não existe. */
-  hoist?: boolean | null;
-};
-
-export type MemberWithTags = {
-  tagIds: string[];
-  /** Cor hex do cargo mais alto, quando o servidor mandar. */
-  highestRoleColor?: string | null;
-  roleColor?: string | null;
-};
-
-/** Cargo mais alto do membro: a primeira tag dele na ordem de group.tags.
-    Para os cargos de verdade (group.roles, já ordenados por position),
-    App.tsx usa o mesmo critério direto em roles — esta função fica para
-    o fallback pelas tags legadas. */
-export function highestRoleOf<T extends { tagIds: string[] }>(member: T, tags: RoleTag[]): RoleTag | null {
-  for (const t of tags) {
-    if (member.tagIds.includes(t.id)) return t;
-  }
   return null;
 }
 
-/** Id do cargo VIP universal (1.0.14, `tag-vip-<grupo>`): todo mundo tem
-    VIP, então ele não pode pintar o nome — senão todos os nomes ficam
-    âmbar. O selo VIP continua aparecendo; só a cor do nome o ignora. */
-export function isVipRoleId(roleId: string | null | undefined): boolean {
-  return !!roleId && roleId.startsWith("tag-vip-");
-}
-
-/** Cor do cargo mais alto do membro, ignorando o VIP: primeiro cargo em
-    `roles` (ordem de posição, o mais alto primeiro) que o membro tem e
-    não é VIP; senão, a primeira tag não-VIP. */
-export function highestNonVipRoleColor(
-  member: { roleIds: string[]; tagIds: string[] },
+export function highestRoleColor(
+  member: { roleIds: string[] },
   roles: { id: string; color: string | null }[] | undefined | null,
-  tags: RoleTag[] | undefined | null,
 ): string | null {
   for (const r of roles ?? []) {
-    if (!isVipRoleId(r.id) && member.roleIds.includes(r.id)) return r.color;
-  }
-  for (const t of tags ?? []) {
-    if (!isVipRoleId(t.id) && member.tagIds.includes(t.id)) return t.color;
+    if (member.roleIds.includes(r.id)) return r.color;
   }
   return null;
 }
 
-/** Cor do nome pelo cargo mais alto: highestRoleColor/roleColor do servidor
-    primeiro; senão, a cor (hex) da primeira tag do membro. */
-export function memberRoleColorHex(member: MemberWithTags, tags: RoleTag[]): string | null {
-  const direct = roleColorHex(member.highestRoleColor ?? member.roleColor ?? null);
-  if (direct) return direct;
-  const role = highestRoleOf(member, tags);
-  return role ? roleColorHex(role.color) : null;
+export interface NameStyle {
+  glow: string | null;
+  color: string | null;
+  grad: string[] | null;
+  wave: boolean;
 }
 
-// Espelho de NAME_CLASSES + MAGICS.previewClass em App.tsx (classe do
-// power equipado). Mantido aqui para MemberName não importar de App.tsx
-// (import circular).
-const MAGIC_NAME_CLASSES: Record<string, string> = {
-  nameglow: "magic-neon",
-  namecolor: "magic-gold",
-  namegrad: "magic-neon",
-  namewave: "magic-neon",
-  statusglow: "magic-gold",
-  red: "magic-crimson",
-  green: "magic-emerald",
-  heart: "magic-crimson",
-  goldpawn: "magic-gold",
-  blastban: "magic-crimson",
-  blastpro: "magic-gold",
-  // IDs de MAGICS (App.tsx): o fallback de magicNameClass.
-  gold: "magic-gold",
-  crimson: "magic-crimson",
-  emerald: "magic-emerald",
-  voicehd: "magic-neon",
-  dragon: "magic-gold",
-};
+const HEX = /^#[0-9a-f]{6}$/i;
 
-/** Mesma regra de magicNameClass em App.tsx: sem power, Grupo Supremo
-    doura o nome; sem lifetime e fora do Supremo, o power não colore. */
-function magicNameClassOf(user: MemberNameUser): string {
-  if (!user.magic) return user.isSupreme ? "magic-gold" : "";
-  if (!user.lifetimeActive && !user.isSupreme) return "";
-  return MAGIC_NAME_CLASSES[user.magic] ?? "";
+export function parseNameStyle(raw: string | null | undefined): NameStyle | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<NameStyle>;
+    const glow = typeof v.glow === "string" && HEX.test(v.glow) ? v.glow : null;
+    const color = typeof v.color === "string" && HEX.test(v.color) ? v.color : null;
+    const grad =
+      Array.isArray(v.grad) && v.grad.length >= 2 && v.grad.every((c) => typeof c === "string" && HEX.test(c))
+        ? v.grad.slice(0, 6)
+        : null;
+    if (!glow && !color && !grad) return null;
+    return { glow, color, grad, wave: !!v.wave };
+  } catch {
+    return null;
+  }
+}
+
+export function nameStyleCss(style: NameStyle | null): CSSProperties {
+  if (!style) return {};
+  const css: CSSProperties = {};
+  if (style.grad) {
+    css.backgroundImage = `linear-gradient(90deg, ${style.grad.join(", ")})`;
+    if (style.wave) {
+      css.backgroundSize = "200% 100%";
+      css.animation = "finfoNameWave 3s linear infinite";
+    }
+    css.WebkitBackgroundClip = "text";
+    css.backgroundClip = "text";
+    css.color = "transparent";
+  } else if (style.color) {
+    css.color = style.color;
+  }
+  if (style.glow) {
+    if (style.grad) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
+    else css.textShadow = `0 0 6px ${style.glow}, 0 0 14px ${style.glow}`;
+  }
+  return css;
 }
 
 export type MemberNameUser = {
   name: string;
-  /** Código de nick "(glow#...)" — por membro desde a migração 0035. */
-  nickCode?: string | null;
-  /** Power equipado (member.magic). */
-  magic?: string | null;
-  /** Cor hex do cargo mais alto (servidor, quando existir). */
   highestRoleColor?: string | null;
   roleColor?: string | null;
-  /** Nome da cor da primeira tag ("sky", "rose"...), fallback. */
   tagColor?: string | null;
-  /** Banner equipado do usuário (Nameplate, 1.0.15): vira a moldura/
-      fundo decorativo ao redor do nome; null sem banner. */
-  bannerUrl?: string | null;
-  isSupreme?: boolean;
-  lifetimeActive?: boolean;
+  nameStyle?: string | null;
 };
 
-/** Nome com tema: glow/cor/gradiente do nick, senão classe do power
-    equipado, senão cor do cargo mais alto. Mesma precedência do chat.
-    Nameplate (1.0.15): o banner equipado envolve o nome nos dois
-    caminhos — sem banner, o nome aparece normal. */
-export function MemberName({ user, className, frameClassName }: { user: MemberNameUser; className?: string; frameClassName?: string }) {
-  const st = parseNickCode(user.nickCode);
-  const hasFx = !!(st.glow || st.textColor || st.grad || st.flag || st.jewel);
-  if (hasFx) {
-    const { style, className: fxCls } = nickCss(st);
-    return (
-      <NameplateFrame banner={user.bannerUrl} className={frameClassName}>
-        <span className={`${fxCls} ${className ?? ""}`} style={style}>
-          {user.name}
-        </span>
-      </NameplateFrame>
-    );
-  }
-  const magicCls = magicNameClassOf(user);
-  // A classe do power já colore o nome; a cor do cargo só entra quando não
-  // há tema de nome. (No Grupo Supremo o magic vale mesmo sem lifetime.)
-  const style: CSSProperties = {};
-  if (!magicCls) {
-    const roleHex = roleColorHex(user.highestRoleColor ?? user.roleColor ?? null) ?? roleColorHex(user.tagColor);
-    if (roleHex) style.color = roleHex;
-  }
+export function MemberName({ user, className }: { user: MemberNameUser; className?: string }) {
+  const roleHex = roleColorHex(user.highestRoleColor ?? user.roleColor ?? null) ?? roleColorHex(user.tagColor);
+  const style: CSSProperties = { ...(roleHex ? { color: roleHex } : {}), ...nameStyleCss(parseNameStyle(user.nameStyle)) };
   return (
-    <NameplateFrame banner={user.bannerUrl} className={frameClassName}>
-      <span className={`${magicCls} ${className ?? ""}`} style={style}>
-        {user.name}
-      </span>
-    </NameplateFrame>
+    <span className={className} style={style}>
+      {user.name}
+    </span>
+  );
+}
+
+export const NAMEGLOW_PRESETS: { name: string; emoji: string; style: NameStyle }[] = [
+  { name: "Neon roxo", emoji: "💜", style: { glow: "#a855f7", color: "#e9d5ff", grad: null, wave: false } },
+  { name: "Ouro real", emoji: "👑", style: { glow: "#b45f04", color: null, grad: ["#fff1df", "#f9d788", "#ffd65a", "#b45f04"], wave: false } },
+  { name: "Arco-íris em onda", emoji: "🌈", style: { glow: null, color: null, grad: ["#ff0000", "#ff9900", "#ffee00", "#33cc33", "#3399ff", "#9933ff"], wave: true } },
+  { name: "Neon cyber", emoji: "💠", style: { glow: "#00ffff", color: null, grad: ["#00f3ff", "#199aaf", "#7b2ff7"], wave: true } },
+  { name: "Rubi carmesim", emoji: "🔥", style: { glow: "#8b0000", color: null, grad: ["#ff4b4b", "#ff9999", "#8b0000"], wave: false } },
+  { name: "Gelo azul", emoji: "❄️", style: { glow: "#045fb4", color: null, grad: ["#0080ff", "#fefefe", "#0080ff"], wave: true } },
+  { name: "Rosa choque", emoji: "🌸", style: { glow: "#ff1c8e", color: null, grad: ["#d791bf", "#e7bdd8", "#ff1c8e"], wave: true } },
+  { name: "Galáxia roxa", emoji: "🟣", style: { glow: "#3b005c", color: null, grad: ["#7464ad", "#589ac9", "#00ffe7"], wave: true } },
+  { name: "Esmeralda", emoji: "💚", style: { glow: "#006400", color: "#00ff7f", grad: null, wave: false } },
+  { name: "Branco luminoso", emoji: "🤍", style: { glow: "#ffffff", color: "#ffffff", grad: null, wave: false } },
+];
+
+/** Editor do nameglow (Configurações > Perfil): presets + cores próprias. */
+export function NameGlowEditor({
+  displayName,
+  value,
+  onSave,
+  saving,
+}: {
+  displayName: string;
+  value: string | null;
+  onSave: (nameStyleJson: string) => void;
+  saving?: boolean;
+}) {
+  const current = parseNameStyle(value);
+  const [glow, setGlow] = useState(current?.glow ?? "#a855f7");
+  const [color, setColor] = useState(current?.color ?? "#ffffff");
+  const [useGlow, setUseGlow] = useState(!!current?.glow);
+  const [useColor, setUseColor] = useState(!!current?.color && !current?.grad);
+  const draft: NameStyle = { glow: useGlow ? glow : null, color: useColor ? color : null, grad: null, wave: false };
+  const save = (s: NameStyle | null) => onSave(s ? JSON.stringify(s) : "");
+  return (
+    <div className="space-y-2" aria-label="Nameglow do nome">
+      <p className="text-xs font-semibold">✨ Nameglow (grátis) — brilho e cor do seu nome</p>
+      <div className="rounded-xl border border-[var(--border)] bg-black/30 px-3 py-2">
+        <span className="font-bold" style={nameStyleCss(current)}>{displayName}</span>
+        <span className="text-[11px] text-[var(--dim)]"> — assim seu nome aparece no chat, membros, perfil e DM</span>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {NAMEGLOW_PRESETS.map((p) => (
+          <button
+            key={p.name}
+            type="button"
+            disabled={saving}
+            onClick={() => save(p.style)}
+            className="rounded-full border border-[var(--border)] bg-white/5 px-2.5 py-1 text-xs hover:bg-white/10"
+            title={`Aplicar ${p.name}`}
+          >
+            {p.emoji} <span className="font-bold" style={nameStyleCss(p.style)}>{p.name}</span>
+          </button>
+        ))}
+      </div>
+      <div className="flex items-center gap-3 flex-wrap text-xs">
+        <label className="flex items-center gap-1.5">
+          <input type="checkbox" checked={useGlow} onChange={(e) => setUseGlow(e.target.checked)} /> Brilho
+          <input type="color" value={glow} onChange={(e) => { setGlow(e.target.value); setUseGlow(true); }} aria-label="Cor do brilho" className="w-8 h-6 rounded cursor-pointer bg-transparent" />
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input type="checkbox" checked={useColor} onChange={(e) => setUseColor(e.target.checked)} /> Cor do nome
+          <input type="color" value={color} onChange={(e) => { setColor(e.target.value); setUseColor(true); }} aria-label="Cor do nome" className="w-8 h-6 rounded cursor-pointer bg-transparent" />
+        </label>
+        <span className="font-bold" style={nameStyleCss(draft)}>{displayName}</span>
+        <button
+          type="button"
+          disabled={saving || (!useGlow && !useColor)}
+          onClick={() => save(draft)}
+          className="rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] font-semibold px-3 py-1.5 text-xs disabled:opacity-40"
+        >
+          {saving ? "Salvando…" : "Aplicar cores"}
+        </button>
+        {current && (
+          <button type="button" disabled={saving} onClick={() => save(null)} className="rounded-xl bg-white/5 border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-white/10">
+            Remover nameglow
+          </button>
+        )}
+      </div>
+    </div>
   );
 }

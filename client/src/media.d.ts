@@ -32,3 +32,9 @@ declare module "*.worklet.js" {
   const url: string;
   export default url;
 }
+// Imagens da página pública (client/src/landing/*.png): screenshots do
+// app importados pelo cliente, viram assets do build.
+declare module "*.png" {
+  const url: string;
+  export default url;
+}

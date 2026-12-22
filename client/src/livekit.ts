@@ -43,9 +43,8 @@ import {
 export type ScreenCodec = "av1" | "vp9" | "h265" | "h264" | "vp8";
 
 /** Qualidade da transmissão Go Live (decisão do Allef, 2026-12-11):
- * 720p/30 para todos; 1080p, 1440p, Fonte e 60 fps só no Turbo. O
- * seletor nunca oferece 4K (o Discord com Nitro vai até 4K/60, mas o
- * teto do FinFo para aqui). "source" = resolução nativa da fonte. */
+ * todas as resoluções e fps liberados para todos, sem plano pago. O
+ * seletor nunca oferece 4K. "source" = resolução nativa da fonte. */
 export type StreamResolution = "480p" | "720p" | "1080p" | "1440p" | "source";
 export type StreamFps = 15 | 30 | 60;
 export type ScreenShareQuality = { resolution: StreamResolution; fps: StreamFps };
@@ -353,12 +352,19 @@ export class ScreenShareSession {
         audio:
           opts?.audio === false
             ? false
-            : {
+            : ({
                 echoCancellation: false,
                 noiseSuppression: false,
                 autoGainControl: false,
                 channelCount: 2,
-              },
+                // Igual ao Discord: exclui da captura loopback o áudio
+                // produzido por esta página/app — a voz do canal (o
+                // microfone de quem assiste tocando no PC de quem
+                // transmite) NÃO entra na stream. Chrome 141+/
+                // Electron 44 (Windows/macOS); onde não há suporte, a
+                // constraint é ignorada sem quebrar a captura.
+                restrictOwnAudio: true,
+              } as MediaTrackConstraints),
         resolution:
           q.resolution === "source"
             ? VideoPresets.h2160
@@ -481,9 +487,19 @@ export class ScreenShareSession {
   async startVideo(): Promise<MediaStream> {
     if (!this.room) throw new Error("Sala LiveKit não conectada.");
     if (!this.publish) throw new Error("Sem permissão de publicação nesta sala.");
-    const pub = await this.room.localParticipant.setCameraEnabled(true, {
-      resolution: VideoPresets.h720,
-    });
+    const pub = await this.room.localParticipant.setCameraEnabled(
+      true,
+      {
+        resolution: VideoPresets.h720,
+        frameRate: 30,
+        facingMode: "user",
+      },
+      {
+        videoCodec: pickScreenCodec(),
+        simulcast: true,
+        videoEncoding: { maxBitrate: 1_700_000, maxFramerate: 30 },
+      },
+    );
     this.cameraPublication = pub ?? null;
     const track = pub?.track;
     if (!track) throw new Error("Não foi possível ligar a câmera no SFU.");

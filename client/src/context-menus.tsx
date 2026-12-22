@@ -528,7 +528,7 @@ export function GroupContextMenu({
   x,
   y,
   group,
-  isAdminOrTagEditor,
+  canOpenServerSettings,
   folders,
   currentFolderId,
   onClose,
@@ -553,7 +553,7 @@ export function GroupContextMenu({
   x: number;
   y: number;
   group: GroupMenuInfo;
-  isAdminOrTagEditor: boolean;
+  canOpenServerSettings: boolean;
   folders: { id: string; name: string }[];
   currentFolderId: string | null;
   onClose: () => void;
@@ -625,10 +625,10 @@ export function GroupContextMenu({
         🙈 Ocultar canais silenciados
       </CtxCheck>
       <CtxSep />
-      {isAdminOrTagEditor && <CtxItem onClick={onServerSettings}>⚙️ Config. do servidor</CtxItem>}
+      {canOpenServerSettings && <CtxItem onClick={onServerSettings}>⚙️ Config. do servidor</CtxItem>}
       <CtxItem onClick={onPrivacySettings}>🔒 Config. de privacidade</CtxItem>
       <CtxItem onClick={onEditServerProfile}>✏️ Editar perfil por servidor</CtxItem>
-      {isAdminOrTagEditor && (
+      {canOpenServerSettings && (
         <>
           <CtxItem onClick={onCreateChannel}>＋ Criar canal</CtxItem>
           <CtxItem onClick={onCreateCategory}>📁 Criar categoria</CtxItem>
