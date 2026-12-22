@@ -37,8 +37,11 @@ class FinfoRnnoiseProcessor extends AudioWorkletProcessor {
     // Acumulador de entrada (128 -> 480) e fila de saída (480 -> 128).
     this.inFrame = new Float32Array(FRAME_SIZE);
     this.inFill = 0;
-    this.outQueue = [];
-    this.outOffset = 0;
+    // Anel fixo: alocar por quadro acorda o coletor de lixo na thread de
+    // áudio, e isso vira estalo.
+    this.ring = new Float32Array(FRAME_SIZE * 4);
+    this.ringRead = 0;
+    this.ringSize = 0;
     // Estatísticas de CPU da janela atual.
     this.statFrames = 0;
     this.statTotalMs = 0;
@@ -111,9 +114,13 @@ class FinfoRnnoiseProcessor extends AudioWorkletProcessor {
     this.statTotalMs += Date.now() - t0;
     this.statFrames += 1;
     const outp = new Float32Array(this.memory.buffer, this.outPtr, FRAME_SIZE);
-    const frame = new Float32Array(FRAME_SIZE);
-    for (let i = 0; i < FRAME_SIZE; i += 1) frame[i] = outp[i] / 32767;
-    this.outQueue.push(frame);
+    const ring = this.ring;
+    let at = (this.ringRead + this.ringSize) % ring.length;
+    for (let i = 0; i < FRAME_SIZE; i += 1) {
+      ring[at] = outp[i] / 32767;
+      at = at + 1 === ring.length ? 0 : at + 1;
+    }
+    this.ringSize += FRAME_SIZE;
 
     if (this.statFrames >= REPORT_EVERY_FRAMES) {
       this.port.postMessage({
@@ -150,18 +157,12 @@ class FinfoRnnoiseProcessor extends AudioWorkletProcessor {
 
     // Emite 128 amostras da fila; sem frame pronto (inicialização do
     // WASM / primeiro buffer), silêncio.
-    let written = 0;
-    while (written < output.length && this.outQueue.length > 0) {
-      const frame = this.outQueue[0];
-      const take = Math.min(output.length - written, FRAME_SIZE - this.outOffset);
-      output.set(frame.subarray(this.outOffset, this.outOffset + take), written);
-      written += take;
-      this.outOffset += take;
-      if (this.outOffset === FRAME_SIZE) {
-        this.outQueue.shift();
-        this.outOffset = 0;
-      }
+    const written = Math.min(output.length, this.ringSize);
+    for (let i = 0; i < written; i += 1) {
+      output[i] = this.ring[this.ringRead];
+      this.ringRead = this.ringRead + 1 === this.ring.length ? 0 : this.ringRead + 1;
     }
+    this.ringSize -= written;
     if (written < output.length) output.fill(0, written);
     return true;
   }

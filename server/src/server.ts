@@ -55,6 +55,7 @@ import {
   recordGatewayOpen,
 } from "./observability";
 import { randomHex } from "./dev-platform";
+import { mediaResponse, restoreMedia, wantsWire, wireResponse } from "./wire";
 import { and, eq, gt, lt } from "drizzle-orm";
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -123,10 +124,11 @@ async function handleAction(req: Request): Promise<Response> {
     handler: (ctx: unknown, args: never) => Promise<unknown>;
   };
   try {
-    const parsedArgs = def.request.parse(args ?? {});
+    const wire = wantsWire(req);
+    const parsedArgs = def.request.parse((wire ? await restoreMedia(args) : args) ?? {});
     handledArgs = parsedArgs;
     const data = await def.handler(ctx, parsedArgs as never);
-    return done(action, true, json({ data }));
+    return done(action, true, wire ? await wireResponse(req, action, data) : json({ data }));
   } catch (err) {
     const msg = (err as { name?: string }).name === "ZodError" ? zodMessage(err) : err instanceof Error ? err.message : "Erro interno.";
     return done(action, false, json({ error: msg }, 400));
@@ -305,6 +307,8 @@ const server = Bun.serve<{ connId: string }>({
     if (req.method === "GET" && (url.pathname === "/privacidade" || url.pathname === "/termos")) {
       return lgpdDocResponse(url.pathname === "/privacidade" ? "privacidade" : "termos");
     }
+
+    if (req.method === "GET" && url.pathname.startsWith("/media/")) return mediaResponse(url.pathname);
 
     if (req.method === "GET" && url.pathname === "/health") {      try {
         await db.select().from(schema.profile).limit(1);

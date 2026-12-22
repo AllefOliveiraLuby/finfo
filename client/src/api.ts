@@ -14,13 +14,24 @@ type Actions = typeof ServerActions.Actions;
 type Req<K extends keyof Actions> = z.infer<Actions[K]["request"]>;
 type Res<K extends keyof Actions> = z.infer<Actions[K]["response"]>;
 
+// Última resposta das consultas que se repetem. O pedido leva a versão que
+// já temos; se nada mudou, o servidor responde 204 sem corpo e o mesmo
+// objeto volta daqui: nada para baixar, ler ou redesenhar.
+const REPEATED = /^(get|list|voiceParticipants|roomShareSessions)/;
+const KEEP_RESPONSES = 40;
+const lastResponses = new Map<string, { etag: string; data: unknown }>();
+
 async function callAction(name: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
+  const request = JSON.stringify({ action: name, args: args ?? {} });
+  const known = REPEATED.test(name) ? lastResponses.get(request) : undefined;
   const res = await fetch("/actions", {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ action: name, args: args ?? {} }),
+    // x-finfo-wire: fotos vêm como endereço, não em base64 (server/src/wire.ts).
+    headers: { "content-type": "application/json", "x-finfo-wire": "1", ...(known ? { "x-finfo-have": known.etag } : {}) },
+    body: request,
     signal,
   });
+  if (res.status === 204 && known) return known.data;
   const body: unknown = await res.json().catch(() => ({}));
   const err =
     body && typeof body === "object" && "error" in body
@@ -29,7 +40,14 @@ async function callAction(name: string, args: unknown, signal?: AbortSignal): Pr
   if (!res.ok || typeof err === "string") {
     throw new Error(typeof err === "string" && err ? err : `Falha na ação ${name} (HTTP ${res.status}).`);
   }
-  return (body as { data: unknown }).data;
+  const data = (body as { data: unknown }).data;
+  const etag = res.headers.get("x-finfo-etag");
+  if (etag && REPEATED.test(name)) {
+    lastResponses.delete(request);
+    lastResponses.set(request, { etag, data });
+    if (lastResponses.size > KEEP_RESPONSES) lastResponses.delete(lastResponses.keys().next().value!);
+  }
+  return data;
 }
 
 /** Uma action que pode ser cancelada no meio (consultas que esperam). */

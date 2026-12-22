@@ -8,7 +8,7 @@
 
 - **Controlador / operador:** Allef Oliveira.
 - **Encarregado (DPO):** Allef Oliveira — allef.oliveira.silva@gmail.com.
-- **Onde os dados vivem:** SQLite (`DB_PATH`, padrão `./data/finfo.db`) na RTCloud (Brasil, app `finfo.rtsystems.app`, PORT 80). Não há rotina de backup automático documentada no código.
+- **Onde os dados vivem:** SQLite (`DB_PATH`, padrão `./data/finfo.db`) na RTCloud (Brasil, app `finfo.rtsystems.app`, PORT 80). Não há rotina de backup automático documentada no código. Ao lado do banco, a pasta `media-cache` guarda cópias das fotos e prints para o app baixar uma vez só; cada cópia é apagada depois de 24 h sem uso, e a pasta pode ser removida a qualquer momento.
 - **O que NÃO existe no banco:** endereço IP, localização, CPF, endereço, dados de pagamento, data de nascimento, dados de saúde. Não há coluna de IP em nenhuma tabela do schema.
 - **Voz e tela:** não são gravadas. Áudio/vídeo passam pelo LiveKit (SFU, VPS Hostinger São Paulo) ou P2P direto quando o LiveKit não está configurado. O servidor FinFo só assina tokens JWT do LiveKit (válidos por 6 h, sala `finfo-tela-<roomId>`, identidade = peerId da voz).
 - **Senhas:** hash com sal — `SHA-256(sal:senha)`, formato `sal$hash`, sal aleatório de 16 bytes hex (`hashPassword` / `verifyPassword` em `actions.ts`). Não é bcrypt/argon2. Senha nunca em texto claro; contas Google têm `passwordHash = NULL`.

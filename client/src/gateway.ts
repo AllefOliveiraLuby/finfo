@@ -13,6 +13,11 @@ import { useEffect, useRef } from "react";
 
 export type GatewayEvent = { t: string; s: number | null; d: Record<string, unknown> };
 
+// Com o gateway no ar, as consultas repetidas só servem de garantia e
+// podem esperar mais.
+let live = false;
+export const gatewayLive = (): boolean => live;
+
 export function useGateway(token: string | null, onEvent: (ev: GatewayEvent) => void): void {
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
@@ -58,9 +63,9 @@ export function useGateway(token: string | null, onEvent: (ev: GatewayEvent) => 
             ws?.send(JSON.stringify({ op: 1, d: seq }));
           }, Math.max(5000, interval));
           if (sessionId) {
-            ws?.send(JSON.stringify({ op: 6, d: { token, session_id: sessionId, seq } }));
+            ws?.send(JSON.stringify({ op: 6, d: { token, session_id: sessionId, seq, compact: true } }));
           } else {
-            ws?.send(JSON.stringify({ op: 2, d: { token } }));
+            ws?.send(JSON.stringify({ op: 2, d: { token, compact: true } }));
           }
           return;
         }
@@ -70,6 +75,7 @@ export function useGateway(token: string | null, onEvent: (ev: GatewayEvent) => 
         }
         if (payload.op === 0 && payload.t) {
           if (typeof payload.s === "number") seq = payload.s;
+          if (payload.t === "READY" || payload.t === "RESUMED") live = true;
           if (payload.t === "READY") {
             sessionId = typeof payload.d?.session_id === "string" ? payload.d.session_id : null;
             attempt = 0;
@@ -82,6 +88,7 @@ export function useGateway(token: string | null, onEvent: (ev: GatewayEvent) => 
       ws.onclose = (ev) => {
         stopHeartbeat();
         ws = null;
+        live = false;
         if (closed) return;
         // 4004/4009 = sessão inválida/expirada: reidentifica do zero.
         if (ev.code === 4004 || ev.code === 4009) {

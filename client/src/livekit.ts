@@ -133,23 +133,6 @@ export async function pickScreenCodec(
   return mimes.includes("video/h264") ? "h264" : "vp8";
 }
 
-export type LiveKitHealth = { configured: boolean; url: string | null };
-
-/** Lê de GET /health se o servidor tem o SFU configurado. */
-export async function fetchLiveKitHealth(): Promise<LiveKitHealth> {
-  try {
-    const res = await fetch("/health");
-    if (!res.ok) return { configured: false, url: null };
-    const data = (await res.json()) as { liveKitConfigured?: unknown; liveKitUrl?: unknown };
-    return {
-      configured: data.liveKitConfigured === true,
-      url: typeof data.liveKitUrl === "string" ? data.liveKitUrl : null,
-    };
-  } catch {
-    return { configured: false, url: null };
-  }
-}
-
 export type ScreenEvents = {
   /** Uma tela remota começou a chegar (peerId = peerId da voz). */
   onRemoteScreen: (peerId: string, stream: MediaStream) => void;
@@ -505,9 +488,9 @@ export class ScreenShareSession {
         // Áudio da tela em estéreo com bitrate alto (1.0.13): o preset
         // padrão do LiveKit é `music` (Opus 48 kbps, mono, com DTX —
         // feito para voz, corta música/efeitos e soa abafado). O
-        // musicHighQualityStereo sobe para Opus 128 kbps em estéreo; sem
+        // musicHighQualityStereo é estéreo, aqui a 192 kbps; sem
         // DTX/RED a transmissão é contínua, sem cortes entre sons.
-        audioPreset: AudioPresets.musicHighQualityStereo,
+        audioPreset: { ...AudioPresets.musicHighQualityStereo, maxBitrate: 192_000 },
         dtx: false,
         red: false,
       },
