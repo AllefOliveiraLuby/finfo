@@ -59,4 +59,23 @@ for (const output of result.outputs) {
   if (changed) await Bun.write(output.path, text);
 }
 
+// O script de entrada importa outros arquivos: anuncia todos no HTML para o
+// navegador baixar de uma vez, e não um depois do outro.
+const jsOutputs = new Map(result.outputs.filter((o) => o.path.endsWith(".js")).map((o) => [`/assets/${basename(o.path)}`, o.path]));
+const html = result.outputs.find((o) => o.path.endsWith("index.html"));
+if (html) {
+  const page = await Bun.file(html.path).text();
+  const entry = page.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
+  const needed = new Set(entry ? [entry] : []);
+  for (const url of needed) {
+    const code = await Bun.file(jsOutputs.get(url)).text();
+    for (const [, dep] of code.matchAll(/(?:from|import)\s*"(?:\.\/|\/assets\/)([^"]+\.js)"/g)) {
+      if (jsOutputs.has(`/assets/${dep}`)) needed.add(`/assets/${dep}`);
+    }
+  }
+  needed.delete(entry);
+  const links = [...needed].map((url) => `<link rel="modulepreload" crossorigin href="${url}">`).join("");
+  await Bun.write(html.path, page.replace('<script type="module"', `${links}<script type="module"`));
+}
+
 console.log("Cliente FinFo compilado em client/dist/");

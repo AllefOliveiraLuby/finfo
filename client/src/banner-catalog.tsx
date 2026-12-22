@@ -234,7 +234,7 @@ export function bannerUrlFor(bannerId: string | null | undefined): string | null
   if (!bannerId) return null;
   const v = bannerId.trim();
   if (!v) return null;
-  if (/^(https?:\/\/|data:image\/|blob:)/i.test(v)) return v;
+  if (/^(https?:\/\/|data:image\/|blob:|\/media\/)/i.test(v)) return v;
   const id = v.startsWith("banner:") ? v.slice("banner:".length) : v;
   return BANNER_URLS[id] ?? null;
 }
@@ -245,7 +245,7 @@ export function bannerIdFromValue(value: string | null | undefined): string | nu
   if (!value) return null;
   const v = value.trim();
   if (!v) return null;
-  if (/^(https?:\/\/|data:image\/|blob:)/i.test(v)) return null;
+  if (/^(https?:\/\/|data:image\/|blob:|\/media\/)/i.test(v)) return null;
   const id = v.startsWith("banner:") ? v.slice("banner:".length) : v;
   return BANNER_URLS[id] ? id : null;
 }

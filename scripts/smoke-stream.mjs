@@ -80,7 +80,18 @@ const html = await fetch(`${BASE}/`).then((r) => r.text());
 const jsPath = html.match(/src="([^"]+\.js)"/)?.[1];
 check("bundle referenciado", Boolean(jsPath), jsPath ?? "");
 if (jsPath) {
-  const js = await fetch(new URL(jsPath, BASE)).then((r) => r.text());
+  // O app é dividido em vários arquivos: junta todos os que ele carrega,
+  // inclusive os que só entram sob demanda.
+  const files = new Map();
+  const queue = [new URL(jsPath, BASE).pathname];
+  while (queue.length > 0) {
+    const path = queue.pop();
+    if (files.has(path)) continue;
+    const code = await fetch(new URL(path, BASE)).then((r) => (r.ok ? r.text() : ""));
+    files.set(path, code);
+    for (const [, name] of code.matchAll(/["'](?:\.\/|\/assets\/)([\w.-]+\.js)["']/g)) queue.push(`/assets/${name}`);
+  }
+  const js = [...files.values()].join("\n");
   check("restrictOwnAudio no bundle (voz do canal fora da stream)", js.includes("restrictOwnAudio"));
   check("sem aba Voz & Tela", !js.includes("Voz & Tela"));
   check("marcador finfoSpectator (P2P recvonly)", js.includes("finfoSpectator"));

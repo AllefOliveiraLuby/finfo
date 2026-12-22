@@ -217,6 +217,8 @@ async function createNotification(userId: string, kind: string, payload: Record<
     createdAt: Date.now(),
     readAt: null,
   });
+  // Aviso na hora: chamada recebida não pode esperar o ciclo de 15 s.
+  broadcastToUser(userId, "NOTIFICATION_CREATE", { id, kind });
   return id;
 }
 
@@ -1527,6 +1529,7 @@ async function createFriendRequest(
   if (row?.status === "accepted") throw new Error("Vocês já são amigos.");
   if (row) throw new Error("Já existe um pedido de amizade entre vocês.");
   await db.insert(schema.friendships).values({ requesterId: me.id, addresseeId: target.id, status: "pending", createdAt: Date.now() });
+  broadcastToUser(target.id, "FRIEND_UPDATE", {});
   return { ok: true as const, toDisplayName: target.displayName };
 }
 
@@ -1672,7 +1675,7 @@ async function requireRoomMemberOrGhost(
 
 // Acesso à voz (1.0.6): salas de chamada 1:1 têm id "call-<callId>" e
 // não pertencem a nenhum grupo — o acesso é pela chamada (status
-// "accepted", caller ou callee). Qualquer outra sala segue a regra de
+// "accepted", caller ou callee; "ringing", só o caller). Qualquer outra sala segue a regra de
 // membro do grupo. Usado por voiceJoin/heartbeat/leave/participants e
 // signalSend/signalPoll.
 async function requireVoiceAccess(userId: string, roomId: string): Promise<{ groupId: string | null }> {
@@ -1680,7 +1683,9 @@ async function requireVoiceAccess(userId: string, roomId: string): Promise<{ gro
     const callId = roomId.slice("call-".length);
     const call = (await db.select().from(schema.calls).where(eq(schema.calls.id, callId)))[0];
     if (!call) throw new Error("Chamada não encontrada.");
-    if (call.status !== "accepted") throw new Error("A chamada ainda não foi aceita.");
+    // Quem ligou entra antes e espera; o outro lado só depois de aceitar.
+    const waiting = call.status === "ringing" && call.callerId === userId;
+    if (call.status !== "accepted" && !waiting) throw new Error("A chamada ainda não foi aceita.");
     if (call.callerId !== userId && call.calleeId !== userId) {
       throw new Error("Você não participa desta chamada.");
     }
@@ -4281,15 +4286,23 @@ async function expireStaleRinging(callId: string): Promise<void> {
   if (!call || call.status !== "ringing") return;
   if (Date.now() - call.createdAt <= 60_000) return;
   await db.update(schema.calls).set({ status: "ended", endedAt: Date.now() }).where(eq(schema.calls.id, callId));
+  await dismissCallInvite(callId, call.calleeId);
+}
+
+/** O convite deixa de tocar no outro lado. */
+async function dismissCallInvite(callId: string, calleeId: string): Promise<void> {
   await db
     .update(schema.notifications)
     .set({ status: "dismissed", readAt: Date.now() })
     .where(
       and(
+        eq(schema.notifications.userId, calleeId),
+        eq(schema.notifications.status, "pending"),
         eq(schema.notifications.kind, "call-invite"),
         like(schema.notifications.payload, `%"callId":"${callId}"%`),
       ),
     );
+  broadcastToUser(calleeId, "NOTIFICATION_CREATE", { id: callId, kind: "call-ended" });
 }
 
 // ---------------------------------------------------------------------------
@@ -5249,7 +5262,7 @@ export const Actions = {
 
   listMessages: defineAction({
     description: "Lists the persisted chat messages of one room, oldest first (with reply quotes, pins and grouped reactions). Only group members can read a room.",
-    request: z.object({ roomId: z.string().min(1), limit: z.number().int().positive().max(300).default(200), token: z.string().min(1).max(200) }),
+    request: z.object({ roomId: z.string().min(1), limit: z.number().int().positive().max(2000).default(200), token: z.string().min(1).max(200) }),
     response: z.object({ messages: z.array(messageShape) }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
@@ -5273,8 +5286,11 @@ export const Actions = {
             or(isNull(schema.messages.ephemeralTo), eq(schema.messages.ephemeralTo, me.id)),
           ),
         )
-        .orderBy(asc(schema.messages.id))
+        // As mais recentes: com a ordem crescente aqui, o canal que passava
+        // do limite parava de mostrar mensagem nova.
+        .orderBy(desc(schema.messages.id))
         .limit(args.limit);
+      rows.reverse();
       const ids = rows.map((r) => r.id);
       const reactions = await reactionsFor("room", ids, me?.id ?? null);
       const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
@@ -6123,7 +6139,7 @@ export const Actions = {
 
   listThreadMessages: defineAction({
     description: "Lists the messages inside a channel thread, oldest first (with reply quotes, pins and reactions). Only group members with access to the thread can read it.",
-    request: z.object({ threadId: z.string().min(1), limit: z.number().int().positive().max(300).default(200), token: z.string().min(1).max(200) }),
+    request: z.object({ threadId: z.string().min(1), limit: z.number().int().positive().max(2000).default(200), token: z.string().min(1).max(200) }),
     response: z.object({ messages: z.array(messageShape) }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
@@ -6148,8 +6164,11 @@ export const Actions = {
             or(isNull(schema.messages.ephemeralTo), eq(schema.messages.ephemeralTo, me.id)),
           ),
         )
-        .orderBy(asc(schema.messages.id))
+        // As mais recentes: com a ordem crescente aqui, o canal que passava
+        // do limite parava de mostrar mensagem nova.
+        .orderBy(desc(schema.messages.id))
         .limit(args.limit);
+      rows.reverse();
       const ids = rows.map((r) => r.id);
       const reactions = await reactionsFor("room", ids, me.id);
       const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
@@ -9171,7 +9190,7 @@ export const Actions = {
 
   listPv: defineAction({
     description: "Lists MY private chat history with one user. Session required; only the two participants of the conversation can read it.",
-    request: z.object({ peerId: z.string().min(1), token: z.string().min(1).max(200) }),
+    request: z.object({ peerId: z.string().min(1), limit: z.number().int().positive().max(2000).default(2000), token: z.string().min(1).max(200) }),
     response: z.object({ messages: z.array(pvMessageShape) }),
     async handler(ctx, args) {
       const me = await requireUser(ctx, args.token);
@@ -9188,7 +9207,9 @@ export const Actions = {
             and(eq(schema.pvMessages.authorId, otherId), eq(schema.pvMessages.recipientId, me.id)),
           ),
         )
-        .orderBy(asc(schema.pvMessages.id));
+        .orderBy(desc(schema.pvMessages.id))
+        .limit(args.limit);
+      rows.reverse();
       const ids = rows.map((r) => r.id);
       const reactions = await reactionsFor("pv", ids, me.id);
       const replyIds = rows.map((r) => r.replyTo).filter((n): n is number => n !== null);
@@ -9561,6 +9582,7 @@ export const Actions = {
             and(eq(schema.friendships.requesterId, args.fromUserId), eq(schema.friendships.addresseeId, me.id)),
           );
       }
+      broadcastToUser(args.fromUserId, "FRIEND_UPDATE", {});
       return { ok: true as const };
     },
   }),
@@ -9851,6 +9873,7 @@ export const Actions = {
         id: sessionId, roomId: args.roomId, userId: user.id, peerId: args.peerId,
         kind: args.kind, displayName: args.displayName, createdAt: now, lastSeen: now,
       });
+      bumpPresence(args.roomId);
       return { sessionId, sessions: await freshShareSessions(args.roomId) };
     },
   }),
@@ -9879,6 +9902,7 @@ export const Actions = {
       const row = rows[0];
       if (row && row.userId !== user.id) throw new Error("Só o dono da sessão pode encerrá-la.");
       await db.delete(schema.shareSessions).where(eq(schema.shareSessions.id, args.sessionId));
+      if (row) bumpPresence(row.roomId);
       return { ok: true as const };
     },
   }),
@@ -12927,6 +12951,7 @@ export const Actions = {
         .update(schema.calls)
         .set({ status, endedAt: args.accept ? null : Date.now() })
         .where(eq(schema.calls.id, args.callId));
+      broadcastToUser(call.callerId, "CALL_UPDATE", { call_id: call.id, status });
       return { ok: true as const, status };
     },
   }),
@@ -12946,6 +12971,7 @@ export const Actions = {
         .update(schema.calls)
         .set({ status: "ended", endedAt: Date.now() })
         .where(eq(schema.calls.id, args.callId));
+      await dismissCallInvite(call.id, call.calleeId);
       // Sinal de fim para o outro lado (best-effort: só quando os dois
       // peers estão na sala da chamada com user_id gravado).
       const roomId = `call-${args.callId}`;
@@ -12972,6 +12998,7 @@ export const Actions = {
         notifySignal(roomId, otherPeer.peerId);
       }
       bumpPresence(roomId);
+      broadcastToUser(otherId, "CALL_UPDATE", { call_id: call.id, status: "ended" });
       return { ok: true as const };
     },
   }),

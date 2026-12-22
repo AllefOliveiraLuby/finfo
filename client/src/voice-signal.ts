@@ -107,6 +107,11 @@ export function listenSignals(opts: {
   return () => abort.abort();
 }
 
+// A espera por mudanças está respondendo: a lista da voz não precisa ser
+// perguntada a cada 3 s.
+let activityLive = false;
+export const voiceActivityLive = (): boolean => activityLive;
+
 /** Avisa quando alguém entra, sai ou muda de estado em qualquer canal de voz
  * do grupo. Devolve a função que para. */
 export function listenVoiceActivity(groupId: string, token: string, onChange: () => void): () => void {
@@ -120,16 +125,21 @@ export function listenVoiceActivity(groupId: string, token: string, onChange: ()
         const res = await callWithAbort("voiceActivity", { groupId, token, waitMs: WAIT_MS, ...(seq === undefined ? {} : { seq }) }, abort.signal);
         if (abort.signal.aborted) return;
         failures = 0;
+        activityLive = true;
         if (seq !== undefined && res.seq !== seq) onChange();
         else if (seq !== undefined && performance.now() - startedAt < 500) await pause(1000);
         seq = res.seq;
       } catch {
         if (abort.signal.aborted) return;
         failures += 1;
+        activityLive = false;
         await pause(Math.min(30_000, 1000 * 2 ** failures));
       }
     }
   };
   void run();
-  return () => abort.abort();
+  return () => {
+    activityLive = false;
+    abort.abort();
+  };
 }

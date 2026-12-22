@@ -46,6 +46,9 @@ interface GatewayConnection {
   /** Último seq enviado a esta conexão (para o resume). */
   lastSeq: number;
   sessionId: string;
+  /** O app do FinFo usa os eventos só como aviso: não precisa das imagens
+   * em base64 que os bots recebem dentro deles. */
+  compact: boolean;
 }
 
 interface StoredSession {
@@ -236,6 +239,7 @@ export async function handleGatewayMessage(ws: GatewaySocket, raw: string | Buff
       groupIds: new Set(groupIds),
       lastSeq: globalSeq,
       sessionId,
+      compact: data.compact === true,
     };
     connections.set(conn.connId, conn);
     sessions.set(sessionId, { identity, groupIds, lastSeq: globalSeq, disconnectedAt: 0, connId: conn.connId });
@@ -294,6 +298,7 @@ export async function handleGatewayMessage(ws: GatewaySocket, raw: string | Buff
       groupIds: new Set(groupIds),
       lastSeq: globalSeq,
       sessionId,
+      compact: data.compact === true,
     };
     connections.set(conn.connId, conn);
     stored.connId = conn.connId;
@@ -310,7 +315,7 @@ export async function handleGatewayMessage(ws: GatewaySocket, raw: string | Buff
       )) continue;
       if (entry.groupId && !conn.groupIds.has(entry.groupId)) continue;
       if (entry.appId && !(conn.identity.kind === "bot" && conn.identity.appId === entry.appId)) continue;
-      send(ws, { op: 0, t: entry.t, s: entry.s, d: entry.d });
+      send(ws, { op: 0, t: entry.t, s: entry.s, d: conn.compact ? withoutImage(entry.d) : entry.d });
       conn.lastSeq = entry.s;
     }
     send(ws, { op: 0, t: "RESUMED", s: globalSeq, d: { session_id: sessionId } });
@@ -332,6 +337,10 @@ interface EmitOptions {
   onlyUserId?: string;
   onlyUserIds?: string[];
   onlyAppIds?: string[];
+}
+
+function withoutImage(d: unknown): unknown {
+  return d && typeof d === "object" && typeof (d as { image?: unknown }).image === "string" ? { ...d, image: null } : d;
 }
 
 function emit(t: string, d: unknown, opts: EmitOptions): void {
@@ -356,7 +365,7 @@ function emit(t: string, d: unknown, opts: EmitOptions): void {
       continue;
     }
     conn.lastSeq = globalSeq;
-    send(conn.ws, envelope);
+    send(conn.ws, conn.compact ? { ...envelope, d: withoutImage(d) } : envelope);
   }
 }
 
