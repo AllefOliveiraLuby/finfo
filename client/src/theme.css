@@ -21,53 +21,183 @@
 }
 
 :root {
-  color-scheme: dark;
-  /* Paleta do tema escuro do Discord. Trilho e campos no tom mais escuro,
-     barras laterais no do meio, conversa no mais claro. O blurple é a
-     ação principal; o verde só marca voz, quem fala e quem está online. */
-  --rail: #1e1f22;
-  --bg: #1e1f22;
-  --panel: #232428;
-  --surface: #313338;
-  --surface-2: #2b2d31;
-  --surface-3: #383a40;
-  --hover: #35373c;
-  --selected: #404249;
-  --text: #dbdee1;
-  --heading: #f2f3f5;
-  --dim: #b5bac1;
-  --muted: #949ba4;
-  --border: #3f4147;
-  --border-strong: #4e5058;
-  --accent: #5865f2;
-  --accent-hover: #4752c4;
-  --accent-ink: #ffffff;
-  --accent-soft: #c9cdfb;
-  --accent-subtle: rgba(88, 101, 242, 0.16);
-  --link: #00a8fc;
-  --ok: #23a55a;
-  --live: #f23f43;
-  --danger: #f23f43;
-  --danger-hover: #da373c;
-  --danger-soft: #fa777c;
   --radius: 8px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-2);
   --space-muted: var(--dim);
   --space-border: var(--border);
   --space-accent: var(--accent);
+  /* A cor de destaque escolhida entra por theme.ts; o resto sai dela. */
+  --accent: #5865f2;
+  --accent-ink: #ffffff;
 }
 
-/* Só existe o tema escuro. Contas com um tema antigo salvo caem no
-   :root acima. */
+/* Temas. O <html> diz qual vale (theme.ts); data-tema="escuro" também marca
+   as áreas que ficam escuras em qualquer tema: chamada, transmissão e a
+   página inicial. O blurple é a ação principal; o verde só marca voz, quem
+   fala e quem está online. */
+:root, [data-tema] {
+  color-scheme: dark;
+  --rail: #1e1f22;
+  --bg: #1e1f22;
+  --panel: #232428;
+  --surface: #313338;
+  --surface-2: #2b2d31;
+  --surface-3: #383a40;
+  --float: #111214;
+  --field: #1e1f22;
+  --line: #1e1f22;
+  --hover: #35373c;
+  --selected: #404249;
+  --row-hover: rgb(0 0 0 / 0.06);
+  --scroll: #1a1b1e;
+  --text: #dbdee1;
+  --heading: #f2f3f5;
+  --dim: #b5bac1;
+  --muted: #949ba4;
+  --border: #3f4147;
+  --border-strong: #4e5058;
+  --accent-hover: color-mix(in srgb, var(--accent), black 18%);
+  --accent-soft: color-mix(in srgb, var(--accent), white 66%);
+  --accent-subtle: color-mix(in srgb, var(--accent) 16%, transparent);
+  --link: #00a8fc;
+  --name-mix: 100%;
+  --ok: #23a55a;
+  --live: #f23f43;
+  --danger: #f23f43;
+  --danger-hover: #da373c;
+  --danger-soft: #fa777c;
+  /* Tinta das classes bg-white/10, bg-black/30, text-white e das cores de
+     aviso: cada tema troca a tinta e as classes seguem as mesmas. */
+  --color-white: #fff;
+  --color-black: #000;
+  --color-amber-100: oklch(96.2% .059 95.617);
+  --color-amber-200: oklch(92.4% .12 95.746);
+  --color-amber-300: oklch(87.9% .169 91.605);
+  --color-emerald-200: oklch(90.5% .093 164.15);
+  --color-emerald-300: oklch(84.5% .143 164.978);
+  --color-red-200: oklch(88.5% .062 18.334);
+  --color-red-300: oklch(80.8% .114 19.571);
+  --color-rose-100: oklch(94.1% .03 12.58);
+  --color-rose-200: oklch(89.2% .058 10.001);
+  --color-rose-300: oklch(81% .117 11.638);
+  --color-zinc-200: oklch(92% .004 286.32);
+  --color-zinc-300: oklch(87.1% .006 286.286);
+  --color-zinc-400: oklch(70.5% .015 286.067);
+}
+[data-tema="meia-noite"] {
+  --rail: #000000;
+  --bg: #000000;
+  --panel: #0d0d10;
+  --surface: #000000;
+  --surface-2: #0a0a0c;
+  --surface-3: #17181b;
+  --float: #101114;
+  --field: #17181b;
+  --line: #222327;
+  --hover: #131417;
+  --selected: #1f2024;
+  --row-hover: rgb(255 255 255 / 0.03);
+  --scroll: #2a2b30;
+  --border: #222327;
+  --border-strong: #3a3b42;
+  --color-black: rgb(255 255 255 / 0.16);
+}
+[data-tema="claro"] {
+  color-scheme: light;
+  --rail: #e3e5e8;
+  --bg: #e3e5e8;
+  --panel: #ebedef;
+  --surface: #ffffff;
+  --surface-2: #f2f3f5;
+  --surface-3: #e6e8eb;
+  --float: #ffffff;
+  --field: #ebedef;
+  --line: #d9dbdf;
+  --hover: #e6e8eb;
+  --selected: #d7d9dd;
+  --row-hover: rgb(6 6 7 / 0.03);
+  --scroll: #c4c9ce;
+  --text: #313338;
+  --heading: #060607;
+  --dim: #4e5058;
+  --muted: #5c5e66;
+  --border: #d9dbdf;
+  --border-strong: #c4c9ce;
+  --accent-soft: color-mix(in srgb, var(--accent), black 30%);
+  --accent-subtle: color-mix(in srgb, var(--accent) 12%, transparent);
+  --link: #006ce7;
+  --name-mix: 62%;
+  --ok: #1a7f43;
+  --danger: #d22d39;
+  --danger-hover: #b3242f;
+  --danger-soft: #b3242f;
+  --color-white: #060607;
+  --color-black: rgb(6 6 7 / 0.16);
+  --color-amber-100: #6b4400;
+  --color-amber-200: #7a4d00;
+  --color-amber-300: #855400;
+  --color-emerald-200: #0b5c38;
+  --color-emerald-300: #0f6b42;
+  --color-red-200: #9c1c26;
+  --color-red-300: #b3242f;
+  --color-rose-100: #8c1330;
+  --color-rose-200: #9c1636;
+  --color-rose-300: #b41e42;
+  --color-zinc-200: #313338;
+  --color-zinc-300: #41434a;
+  --color-zinc-400: #5c5e66;
+}
+@layer base {
+  [data-tema="escuro"] { color: var(--text); }
+}
+
+/* Em cima de cor forte o branco é branco em qualquer tema. */
+.bg-white,
+.bg-\[\#5865f2\],
+.bg-\[\#23A55A\],
+.bg-\[\#248046\],
+.bg-rose-500,
+.bg-red-500,
+.bg-red-600,
+.bg-emerald-500,
+.bg-zinc-500,
+.bg-\[var\(--ok\)\],
+.bg-\[var\(--danger\)\],
+.bg-\[var\(--danger-hover\)\],
+.hover\:bg-\[var\(--ok\)\]:hover {
+  --color-white: #fff;
+}
+.bg-\[var\(--accent\)\],
+.hover\:bg-\[var\(--accent\)\]:hover {
+  --color-white: var(--accent-ink);
+}
+/* Preto por cima de vídeo e foto, e a cortina atrás das janelas. */
+.bg-black,
+.bg-black\/60,
+.bg-black\/70,
+.bg-black\/75,
+.bg-black\/80,
+.bg-black\/85 {
+  --color-black: #000;
+  --color-white: #fff;
+}
+/* A janela em cima da cortina volta às tintas do tema. */
+[data-tema="meia-noite"] .fixed.inset-0[class*="bg-black/"]:not(.bg-black\/85) > * {
+  --color-black: rgb(255 255 255 / 0.16);
+}
+[data-tema="claro"] .fixed.inset-0[class*="bg-black/"]:not(.bg-black\/85) > * {
+  --color-white: #060607;
+  --color-black: rgb(6 6 7 / 0.16);
+}
 
 .mono {
   font-family: "JetBrains Mono", ui-monospace, monospace;
 }
 
-/* Logo na tela de login: texto branco simples, sem glow. */
+/* Logo na tela de login: texto simples, sem glow. */
 .finfo-logo-glow {
-  color: #ffffff;
+  color: var(--heading);
   font-weight: 800;
   letter-spacing: 0.01em;
 }
@@ -98,7 +228,7 @@
 
 .custom-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
 .custom-scroll::-webkit-scrollbar-track { background: transparent; }
-.custom-scroll::-webkit-scrollbar-thumb { background: #1a1b1e; border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
+.custom-scroll::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
 .no-scrollbar { scrollbar-width: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 
@@ -210,6 +340,22 @@
   --muted: #b5bac1;
   --border: #4e5058;
   --border-strong: #6d6f78;
+}
+[data-tema="claro"] .high-contrast {
+  --text: #060607;
+  --dim: #313338;
+  --muted: #41434a;
+  --border: #a9adb5;
+  --border-strong: #80848e;
+}
+/* Tentar sair com alterações por salvar sacode a barra. */
+@keyframes unsavedShake {
+  20%, 60% { transform: translateX(-6px); }
+  40%, 80% { transform: translateX(6px); }
+}
+.unsaved-shake { animation: unsavedShake 0.35s ease-in-out; }
+@media (prefers-reduced-motion: reduce) {
+  .unsaved-shake { animation: none; }
 }
 
 /* Nameglow (1.1.4): gradiente do nome deslizando (onda). */

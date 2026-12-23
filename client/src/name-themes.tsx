@@ -15,6 +15,9 @@ export function roleColorHex(color: string | null | undefined): string | null {
   return null;
 }
 
+/** Cor de nome como texto: no tema claro escurece até dar para ler. */
+export const nameInk = (hex: string): string => `color-mix(in srgb, ${hex} var(--name-mix), var(--heading))`;
+
 export function highestRoleColor(
   member: { roleIds: string[] },
   roles: { id: string; color: string | null }[] | undefined | null,
@@ -64,7 +67,7 @@ export function nameStyleCss(style: NameStyle | null): CSSProperties {
     css.backgroundClip = "text";
     css.color = "transparent";
   } else if (style.color) {
-    css.color = style.color;
+    css.color = nameInk(style.color);
   }
   if (style.glow) {
     if (style.grad) css.filter = `drop-shadow(0 0 5px ${style.glow}) drop-shadow(0 0 12px ${style.glow})`;
@@ -83,7 +86,7 @@ export type MemberNameUser = {
 
 export function MemberName({ user, className }: { user: MemberNameUser; className?: string }) {
   const roleHex = roleColorHex(user.highestRoleColor ?? user.roleColor ?? null) ?? roleColorHex(user.tagColor);
-  const style: CSSProperties = { ...(roleHex ? { color: roleHex } : {}), ...nameStyleCss(parseNameStyle(user.nameStyle)) };
+  const style: CSSProperties = { ...(roleHex ? { color: nameInk(roleHex) } : {}), ...nameStyleCss(parseNameStyle(user.nameStyle)) };
   return (
     <span className={className} style={style}>
       {user.name}
