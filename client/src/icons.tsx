@@ -26,7 +26,7 @@ function Line({ className = "w-5 h-5", children }: IconProps & { children: React
 function Slash() {
   return (
     <>
-      <path d="M4.6 2.2 22 19.6" stroke="var(--icon-cut, #232428)" strokeWidth={2.4} strokeLinecap="round" />
+      <path d="M4.6 2.2 22 19.6" stroke="var(--icon-cut, var(--panel))" strokeWidth={2.4} strokeLinecap="round" />
       <path d="M2.8 3.4 20.6 21.2" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" />
     </>
   );

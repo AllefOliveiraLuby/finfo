@@ -11,7 +11,8 @@ import { DEFAULT_AVATARS, defaultAvatarLabel, defaultAvatarUrlForUser, resolveAv
 import { NameGlowEditor } from "./name-themes";
 import { BannerPicker, ProfileBanner } from "./profile-banner";
 import { IconClose } from "./icons";
-import { loadLiveKit, MAX_USER_PHOTO_BYTES, userPhotoTooBigError, readFileAsDataURL, downscalePhoto, inputCls, btnPrimary, Modal, btnGhost, copyText, isImageIcon, ROLE_PERMISSION_LABELS, ROLE_PERMISSION_LABEL_BY_KEY, copyToClipboard, SESSION_KEY, readStoredStreamQuality, STREAM_RESOLUTIONS, STREAM_FPS_OPTIONS, STREAM_FOCUS_OPTIONS, GroupIcon, AvatarBadge, baseMemberName, formatMessageTime, VOICE_CUE_SOUNDS, CopyId, type Group, type ChannelOverrideDraft, type CapturePickerState, type StreamQuality, type VoiceApi, type SettingsTab, type AccountInfo, type UpdateStatus, type State } from "./App";
+import { AppearancePanel } from "./appearance";
+import { loadLiveKit, MAX_USER_PHOTO_BYTES, userPhotoTooBigError, readFileAsDataURL, downscalePhoto, inputCls, btnPrimary, Modal, btnGhost, copyText, isImageIcon, ROLE_PERMISSION_LABEL_BY_KEY, copyToClipboard, SESSION_KEY, readStoredStreamQuality, STREAM_RESOLUTIONS, STREAM_FPS_OPTIONS, STREAM_FOCUS_OPTIONS, GroupIcon, AvatarBadge, baseMemberName, formatMessageTime, VOICE_CUE_SOUNDS, CopyId, type Group, type ChannelOverrideDraft, type CapturePickerState, type StreamQuality, type VoiceApi, type SettingsTab, type AccountInfo, type UpdateStatus, type State } from "./App";
 
 
 // ---------------------------------------------------------------------------
@@ -742,30 +743,6 @@ export function RoomForm({
   );
 }
 
-// Os 7 grupos de permissões do Discord (inspecao §12 — tela de
-// criação/edição de cargo), com as chaves do modelo do Pacote 1
-// mapeadas. Chave que não estiver em nenhum grupo cai em "Outras
-// permissões" (nada some da tela). Mapeamento honesto, sem inventar:
-// - "Alterar/Gerenciar apelidos" do Discord não existe no FinFo
-//   (apelido por servidor é livre) — fora da lista.
-// - "Usar atividades" / "Utilize Aplicativos Externos" (canal) não
-//   existem no FinFo — só useApplicationCommands.
-// - "Gerenciar permissões" do canal vive dentro de manageChannels.
-const ROLE_PERMISSION_GROUPS: { title: string; keys: string[]; note?: string }[] = [
-  { title: "Permissões gerais do servidor", keys: ["viewChannel", "manageChannels", "manageRoles", "manageExpressions", "viewAuditLog", "manageWebhooks", "manageGroup", "viewAnalytics"] },
-  { title: "Permissões da assinatura", keys: ["createInvite", "kick", "ban", "timeout"] },
-  {
-    title: "Permissões de canal de texto",
-    keys: ["sendMessages", "sendMessagesInThreads", "createPublicThreads", "createPrivateThreads", "embedLinks", "attachFiles", "addReactions", "useExternalEmojis", "useExternalStickers", "mentionEveryone", "mentionRoles", "manageMessages", "pinMessages", "bypassSlowmode", "manageThreads", "readMessageHistory", "sendTTSMessages", "sendVoiceMessages", "createPolls"],
-  },
-  { title: "Permissões de canal de voz", keys: ["connect", "speak", "video", "useSoundboard", "useVoiceActivity", "prioritySpeaker", "muteMembers", "deafenMembers", "moveMembers"] },
-  { title: "Permissões de Aplicativos", keys: ["useApplicationCommands"] },
-  { title: "Permissões de eventos", keys: ["manageEvents"] },
-  { title: "Permissões avançadas", keys: ["administrator"], note: "Com Administrador, o cargo tem todas as permissões e ignora qualquer restrição de canal — igual ao dono do grupo." },
-];
-const ROLE_PERMISSION_GROUPED_KEYS = new Set(ROLE_PERMISSION_GROUPS.flatMap((g) => g.keys));
-const ROLE_PERMISSION_OTHER_KEYS = ROLE_PERMISSION_LABELS.map((p) => p.key).filter((k) => !ROLE_PERMISSION_GROUPED_KEYS.has(k));
-
 // Grupos de permissões do modal de edição do canal (inspecao §14 —
 // "Editar canal" > Permissões): só as chaves que valem por canal.
 // Texto/anúncio/fórum usam os 4 primeiros grupos; voz/palco, o de voz.
@@ -780,705 +757,7 @@ const CHANNEL_PERMISSION_GROUPS: { title: string; keys: string[] }[] = [
   { title: "Permissões de Aplicativos", keys: ["useApplicationCommands"] },
 ];
 
-type RoleRow = Group["roles"][number];
-
-// Cores padrão do Discord para cargos (20 amostras da tela de edição).
-const ROLE_COLOR_SWATCHES = [
-  "#1ABC9C", "#2ECC71", "#3498DB", "#9B59B6", "#E91E63",
-  "#F1C40F", "#E67E22", "#E74C3C", "#95A5A6", "#607D8B",
-  "#11806A", "#1F8B4C", "#206694", "#71368A", "#AD1457",
-  "#C27C0E", "#A84300", "#992D22", "#979C9F", "#546E7A",
-];
-const ROLE_DEFAULT_COLOR = "#99aab5";
-type RoleEditorTab = "display" | "permissions" | "links" | "members";
-
-export function RoleManager({
-  group,
-  canManage,
-  onCreate,
-  onUpdate,
-  onDelete,
-  onReorder,
-  onSetPermissions,
-  onSetEveryonePermissions,
-  onAssign,
-  onViewAsRoles,
-}: {
-  group: Group;
-  canManage: boolean;
-  onCreate: (args: { name: string; color: string; hoist: boolean; mentionable: boolean; permissions: Record<string, boolean> }) => void;
-  onUpdate: (args: { roleId: string; name?: string; color?: string; hoist?: boolean; mentionable?: boolean }) => void;
-  onDelete: (roleId: string) => void;
-  onReorder: (roleIds: string[]) => void;
-  onSetPermissions: (roleId: string, permissions: Record<string, boolean>) => void;
-  onSetEveryonePermissions: (permissions: string[]) => void;
-  onAssign: (args: { memberId: string; roleId: string; assign: boolean }) => void;
-  onViewAsRoles: (roleIds: string[]) => void;
-}) {
-  const [search, setSearch] = useState("");
-  const [everyoneDraft, setEveryoneDraft] = useState<string[] | null>(null);
-  const [editor, setEditor] = useState<null | { mode: "create" } | { mode: "edit"; role: RoleRow }>(null);
-  const [menuRoleId, setMenuRoleId] = useState<string | null>(null);
-  // Arrastar (reordenação): os ids vivem em refs, não em state — os
-  // handlers de drag precisam do valor ATUAL mesmo quando os eventos
-  // chegam em rajada (sem re-render entre eles); o state só alimenta
-  // o estilo (opacidade/borda) da linha arrastada.
-  const dragIdRef = useRef<string | null>(null);
-  const dropIndexRef = useRef<number | null>(null);
-  const [dragId, setDragId] = useState<string | null>(null);
-  const [dropIndex, setDropIndex] = useState<number | null>(null);
-  const [everyoneOpen, setEveryoneOpen] = useState(false);
-  const [previewPickerOpen, setPreviewPickerOpen] = useState(false);
-  const [previewPicked, setPreviewPicked] = useState<string[]>([]);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const sorted = [...group.roles].sort((a, b) => a.position - b.position);
-  const memberCount = (roleId: string) => group.members.filter((m) => m.roleIds.includes(roleId)).length;
-  // Hierarquia (1.0.14, regra do Discord): meu cargo mais alto (menor
-  // position). Cargos no nível ou acima dele são travados para mim — o
-  // servidor reforça; aqui só somem os botões. null = sem linha de
-  // membro (admin do app, fantasma): sem trava. O dono tem o Admin na
-  // posição 0, então só o próprio Admin trava para ele (e o Admin já é
-  // intocável por outras regras). Cargos sem permissão nenhuma (o VIP)
-  // não contam para a hierarquia — mesmo critério do servidor.
-  const me = group.members.find((m) => m.isSelf);
-  const myRolePositions = (group.roles ?? [])
-    .filter((r) => me?.roleIds.includes(r.id) && (r.name === "Admin" || Object.keys(r.permissions ?? {}).length > 0))
-    .map((r) => r.position);
-  const myHighestPosition = myRolePositions.length > 0 ? Math.min(...myRolePositions) : null;
-  const iAmAdmin =
-    group.isAdmin === true ||
-    (me === undefined && myHighestPosition === null) ||
-    (group.roles ?? []).some((r) => me?.roleIds.includes(r.id) && r.permissions["administrator"] === true);
-  // Admin/dono edita qualquer cargo (inclusive a cor/hoist do Admin).
-  const locked = (r: RoleRow) => !iAmAdmin && myHighestPosition !== null && r.position <= myHighestPosition;
-  const filtered = sorted.filter((r) => r.name.toLowerCase().includes(search.trim().toLowerCase()));
-  const applyDrop = (targetIndex: number) => {
-    const dragId = dragIdRef.current;
-    if (!dragId) return;
-    const from = sorted.findIndex((r) => r.id === dragId);
-    if (from === -1) return;
-    const next = [...sorted];
-    const [moved] = next.splice(from, 1);
-    const to = targetIndex > from ? targetIndex - 1 : targetIndex;
-    next.splice(Math.max(0, Math.min(next.length, to)), 0, moved!);
-    // Não move um cargo travado nem atravessa a trava (o servidor
-    // rejeita a reordenação que mexer no topo da hierarquia).
-    const lockedCount = sorted.filter((r) => locked(r)).length;
-    const atTop = next.slice(0, lockedCount).map((r) => r.id);
-    const beforeTop = sorted.slice(0, lockedCount).map((r) => r.id);
-    if (JSON.stringify(atTop) !== JSON.stringify(beforeTop)) return;
-    onReorder(next.map((r) => r.id));
-  };
-  if (editor) {
-    return (
-      <RoleEditor
-        group={group}
-        role={editor.mode === "edit" ? editor.role : null}
-        canManage={canManage}
-        iAmAdmin={iAmAdmin}
-        locked={editor.mode === "edit" ? locked(editor.role) : false}
-        onClose={() => setEditor(null)}
-        onCreate={onCreate}
-        onUpdate={onUpdate}
-        onDelete={(roleId) => {
-          onDelete(roleId);
-          setEditor(null);
-        }}
-        onSetPermissions={onSetPermissions}
-        onAssign={onAssign}
-        onViewAsRoles={onViewAsRoles}
-      />
-    );
-  }
-  return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex-1 min-w-[180px]">
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            type="text"
-            placeholder="Buscar cargos"
-            aria-label="Buscar cargos"
-            className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
-          />
-        </div>
-        {canManage && (
-          <>
-            <button type="button" onClick={() => setPreviewPickerOpen((v) => !v)} aria-expanded={previewPickerOpen} className={btnGhost + " text-xs px-3 py-1.5"} title="Ver o servidor como se você só tivesse os cargos escolhidos">
-              👁 Ver como…
-            </button>
-            <button type="button" onClick={() => setEditor({ mode: "create" })} className="bg-[#5865F2] hover:bg-[#4752C4] text-white font-semibold rounded-xl px-4 py-1.5 text-xs transition">
-              Criar cargo
-            </button>
-          </>
-        )}
-      </div>
-      {previewPickerOpen && canManage && (
-        <div className="p-3 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
-          <p className="text-xs font-bold">Ver servidor como um cargo</p>
-          <p className="text-[11px] text-[var(--dim)]">Escolha um ou mais cargos para pré-visualizar o servidor como se você só tivesse eles. Só visualização — nada muda no servidor.</p>
-          <div className="flex flex-wrap gap-x-4 gap-y-1">
-            {sorted.map((r) => (
-              <label key={r.id} className="flex items-center gap-1.5 text-xs text-[var(--dim)] cursor-pointer">
-                <input type="checkbox" checked={previewPicked.includes(r.id)} onChange={(e) => setPreviewPicked((v) => (e.target.checked ? [...v, r.id] : v.filter((x) => x !== r.id)))} />
-                <span className="w-2.5 h-2.5 rounded-full" style={{ background: r.color }} aria-hidden="true" />
-                {r.name}
-              </label>
-            ))}
-          </div>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onViewAsRoles(previewPicked);
-                setPreviewPickerOpen(false);
-              }}
-              className={btnPrimary + " text-xs px-3 py-1.5"}
-            >
-              Ativar visualização
-            </button>
-            <button type="button" onClick={() => setPreviewPickerOpen(false)} className={btnGhost + " text-xs px-3 py-1.5"}>Cancelar</button>
-          </div>
-        </div>
-      )}
-      {!canManage && (
-        <p className="text-xs text-[var(--dim)] p-3 rounded-xl bg-black/30 border border-[var(--border)]">
-          Só o admin ou quem tem a permissão de gerenciar cargos pode criar ou editar cargos — você pode ver os cargos do grupo abaixo.
-        </p>
-      )}
-      <p className="text-[11px] text-[var(--dim)]">Os membros usam a cor do cargo mais alto que eles possuem nesta lista. Arraste os cargos para reordenar.</p>
-
-      {/* @everyone — "Permissões padrão" editável, igual ao Discord:
-          base de todo membro; cargos somam (OR) e o canal pode
-          negar/permitir por cima. Administrador nunca entra aqui. */}
-      <div className="p-2.5 rounded-xl bg-black/30 border border-[var(--border)] space-y-2">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-base" style={{ color: ROLE_DEFAULT_COLOR }} aria-hidden="true">🛡️</span>
-          <span className="text-sm font-bold" style={{ color: ROLE_DEFAULT_COLOR }}>Permissões padrão</span>
-          <span className="text-[11px] text-[var(--dim)]">@everyone · {group.members.length} {group.members.length === 1 ? "membro" : "membros"}</span>
-          <span className="flex-1" />
-          <button type="button" onClick={() => { setEveryoneOpen((v) => !v); setEveryoneDraft(null); }} aria-expanded={everyoneOpen} className="px-2 py-0.5 rounded text-xs hover:bg-white/10">
-            {everyoneOpen ? "Fechar" : "Editar"}
-          </button>
-        </div>
-        {everyoneOpen && (
-          <div className="pt-2 border-t border-[var(--border)] space-y-3">
-            <p className="text-[11px] text-[var(--dim)]">Permissões que todo membro tem antes dos cargos. Desligar “Ver canal” aqui esconde os canais de quem não tiver um cargo que permita.</p>
-            {ROLE_PERMISSION_GROUPS.map((grp) => (
-              <div key={grp.title} className="space-y-1">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">{grp.title}</p>
-                {grp.keys.filter((k) => k !== "administrator").map((k) => {
-                  const draft = everyoneDraft ?? group.everyonePermissions ?? [];
-                  const checked = draft.includes(k);
-                  return (
-                    <label key={k} className="flex items-center justify-between gap-3 text-xs py-0.5 cursor-pointer">
-                      <span>{ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}</span>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={!canManage}
-                        aria-label={`@everyone: ${ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}`}
-                        onChange={(e) => setEveryoneDraft(e.target.checked ? [...draft, k] : draft.filter((x) => x !== k))}
-                        className="w-4 h-4 shrink-0"
-                      />
-                    </label>
-                  );
-                })}
-              </div>
-            ))}
-            {canManage && everyoneDraft !== null && (
-              <div className="flex gap-2">
-                <button type="button" className={btnPrimary + " text-xs px-3 py-1.5"} onClick={() => { onSetEveryonePermissions(everyoneDraft); setEveryoneDraft(null); }}>
-                  Salvar permissões padrão
-                </button>
-                <button type="button" className={btnGhost + " text-xs px-3 py-1.5"} onClick={() => setEveryoneDraft(null)}>Cancelar</button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      <div
-        className="space-y-1.5"
-        onDragOver={(e) => {
-          if (dragIdRef.current) e.preventDefault();
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          if (dragIdRef.current) {
-            applyDrop(dropIndexRef.current ?? sorted.length);
-            dragIdRef.current = null;
-            dropIndexRef.current = null;
-            setDragId(null);
-            setDropIndex(null);
-          }
-        }}
-      >
-        <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Cargos do grupo (o de cima é o mais alto)</p>
-        {filtered.map((r, idx) => {
-          const isAdminRole = r.name === "Admin";
-          const isLocked = locked(r);
-          // Com busca ativa a lista é filtrada e os índices não batem
-          // com a ordem real — o arrastar só vale na lista completa.
-          const draggable = canManage && !isLocked && search.trim() === "";
-          return (
-            <div
-              key={r.id}
-              draggable={draggable}
-              onDragStart={(e) => {
-                if (!draggable) return;
-                dragIdRef.current = r.id;
-                setDragId(r.id);
-                e.dataTransfer.effectAllowed = "move";
-              }}
-              onDragEnd={() => {
-                dragIdRef.current = null;
-                dropIndexRef.current = null;
-                setDragId(null);
-                setDropIndex(null);
-              }}
-              onDragOver={(e) => {
-                if (!dragIdRef.current || dragIdRef.current === r.id) return;
-                e.preventDefault();
-                e.stopPropagation();
-                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                const idx2 = e.clientY < rect.top + rect.height / 2 ? idx : idx + 1;
-                dropIndexRef.current = idx2;
-                setDropIndex(idx2);
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (dragIdRef.current) {
-                  applyDrop(dropIndexRef.current ?? idx);
-                  dragIdRef.current = null;
-                  dropIndexRef.current = null;
-                  setDragId(null);
-                  setDropIndex(null);
-                }
-              }}
-              className={`p-2.5 rounded-xl bg-black/30 border space-y-2 ${dragId === r.id ? "opacity-40" : ""} ${dropIndex === idx ? "border-[var(--accent)]" : "border-[var(--border)]"} ${draggable ? "cursor-grab active:cursor-grabbing" : ""}`}
-              title={draggable ? "Arraste para reordenar" : undefined}
-            >
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-base" style={{ color: r.color }} aria-hidden="true">🛡️</span>
-                <span className="text-sm font-bold" style={{ color: r.color }}>{r.name}</span>
-                {r.hoist && <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 border border-[var(--border)] text-[var(--dim)]">exibido separadamente</span>}
-                <span className="text-[11px] text-[var(--dim)]">
-                  {memberCount(r.id)} {memberCount(r.id) === 1 ? "membro" : "membros"}
-                </span>
-                {isLocked && <span className="text-[11px] text-[var(--dim)]">🔒 acima do seu cargo</span>}
-                <span className="flex-1" />
-                {canManage && (
-                  <span className="flex items-center gap-1 relative">
-                    <button type="button" onClick={() => setEditor({ mode: "edit", role: r })} disabled={isLocked} title={isLocked ? "Você só pode gerenciar cargos abaixo do seu cargo mais alto." : "Editar cargo"} aria-label={`Editar o cargo ${r.name}`} className="px-2 py-0.5 rounded text-xs hover:bg-white/10 disabled:opacity-30">
-                      ✏️ Editar
-                    </button>
-                    <button type="button" onClick={() => setMenuRoleId(menuRoleId === r.id ? null : r.id)} aria-label={`Mais opções do cargo ${r.name}`} aria-expanded={menuRoleId === r.id} className="px-2 py-0.5 rounded text-xs hover:bg-white/10">
-                      …
-                    </button>
-                    {menuRoleId === r.id && (
-                      <>
-                        <button type="button" aria-label="Fechar menu do cargo" className="fixed inset-0 z-40 cursor-default" onClick={() => setMenuRoleId(null)} />
-                        <div className="absolute right-0 top-full mt-1 z-50 w-56 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5 space-y-0.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuRoleId(null);
-                              onViewAsRoles([r.id]);
-                            }}
-                            className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-white/10"
-                          >
-                            👁 Ver servidor como este cargo
-                          </button>
-                          {!isAdminRole && !isLocked &&
-                            (confirmDeleteId === r.id ? (
-                              <span className="flex items-center gap-2 px-2.5 py-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setConfirmDeleteId(null);
-                                    setMenuRoleId(null);
-                                    onDelete(r.id);
-                                  }}
-                                  aria-label={`Confirmar apagar o cargo ${r.name}`}
-                                  className="text-rose-300 font-bold text-xs hover:text-rose-200"
-                                >
-                                  Apagar?
-                                </button>
-                                <button type="button" onClick={() => setConfirmDeleteId(null)} aria-label="Cancelar apagar cargo" className="text-xs hover:text-white">
-                                  ✕
-                                </button>
-                              </span>
-                            ) : (
-                              <button type="button" onClick={() => setConfirmDeleteId(r.id)} aria-label={`Apagar o cargo ${r.name}`} className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-rose-300 hover:bg-rose-500/15">
-                                🗑️ Excluir cargo
-                              </button>
-                            ))}
-                        </div>
-                      </>
-                    )}
-                  </span>
-                )}
-              </div>
-            </div>
-          );
-        })}
-        {filtered.length === 0 && <p className="text-xs text-[var(--dim)]">Nenhum cargo com esse nome.</p>}
-      </div>
-    </div>
-  );
-}
-
-// Tela de criação/edição de cargo (inspecao §12): abas Exibição,
-// Permissões, Links e Gerenciar membros. Diferente do Discord, o
-// FinFo NÃO cria o cargo na hora do clique em "Criar cargo" — o fluxo
-// aqui é explícito com salvar (decisão documentada no TEST-REPORT):
-// no Discord, o clique cria o cargo na hora sem confirmação, e foi
-// assim que nasceu o "novo cargo" no Servidor QA do Allef.
-function RoleEditor({
-  group,
-  role,
-  canManage,
-  iAmAdmin,
-  locked,
-  onClose,
-  onCreate,
-  onUpdate,
-  onDelete,
-  onSetPermissions,
-  onAssign,
-  onViewAsRoles,
-}: {
-  group: Group;
-  role: RoleRow | null;
-  canManage: boolean;
-  iAmAdmin: boolean;
-  locked: boolean;
-  onClose: () => void;
-  onCreate: (args: { name: string; color: string; hoist: boolean; mentionable: boolean; permissions: Record<string, boolean> }) => void;
-  onUpdate: (args: { roleId: string; name?: string; color?: string; hoist?: boolean; mentionable?: boolean }) => void;
-  onDelete: (roleId: string) => void;
-  onSetPermissions: (roleId: string, permissions: Record<string, boolean>) => void;
-  onAssign: (args: { memberId: string; roleId: string; assign: boolean }) => void;
-  onViewAsRoles: (roleIds: string[]) => void;
-}) {
-  const isAdminRole = role?.name === "Admin";
-  const [tab, setTab] = useState<RoleEditorTab>("display");
-  const [name, setName] = useState(role?.name ?? "");
-  const [color, setColor] = useState(role?.color ?? ROLE_DEFAULT_COLOR);
-  const [style, setStyle] = useState<"solid" | "gradient" | "holographic">("solid");
-  const [hoist, setHoist] = useState(role?.hoist ?? false);
-  const [mentionable, setMentionable] = useState(role?.mentionable ?? false);
-  const [permissions, setPermissions] = useState<Record<string, boolean>>({ ...(role?.permissions ?? {}) });
-  const [permSearch, setPermSearch] = useState("");
-  const [memberSearch, setMemberSearch] = useState("");
-  const [error, setError] = useState("");
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const readOnly = !canManage || locked;
-  const save = () => {
-    if (!isAdminRole && !name.trim()) {
-      setError("Digite o nome do cargo.");
-      return;
-    }
-    if (!/^#[0-9a-fA-F]{6}$/.test(color)) {
-      setError("A cor precisa ser hex (#rrggbb).");
-      return;
-    }
-    setError("");
-    if (role) {
-      // Uma chamada só com todos os campos: chamadas paralelas
-      // devolviam snapshots de estado fora de ordem e a tela
-      // "desfazia" a edição até o próximo refetch.
-      onUpdate({
-        roleId: role.id,
-        ...(isAdminRole ? {} : { name: name.trim() }),
-        color: color.toLowerCase(),
-        hoist,
-        mentionable,
-      });
-      if (!isAdminRole) onSetPermissions(role.id, permissions);
-    } else {
-      // Cargo novo nasce com tudo desligado (regra do Discord).
-      onCreate({ name: name.trim(), color: color.toLowerCase(), hoist, mentionable, permissions });
-    }
-    onClose();
-  };
-  const togglePerm = (key: string, checked: boolean) =>
-    setPermissions((v) => ({ ...v, [key]: checked }));
-  const permMatches = (key: string, label: string) =>
-    permSearch.trim() === "" || label.toLowerCase().includes(permSearch.trim().toLowerCase()) || key.toLowerCase().includes(permSearch.trim().toLowerCase());
-  const membersFiltered = group.members.filter((m) => m.name.toLowerCase().includes(memberSearch.trim().toLowerCase()));
-  const tabs: { id: RoleEditorTab; label: string }[] = [
-    { id: "display", label: "Exibição" },
-    { id: "permissions", label: "Permissões" },
-    { id: "links", label: "Links" },
-    { id: "members", label: "Gerenciar membros" },
-  ];
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2 flex-wrap">
-        <button type="button" onClick={onClose} className="px-2 py-1 rounded-lg text-xs hover:bg-white/10" aria-label="Voltar para a lista de cargos">
-          ← Cargos
-        </button>
-        <span className="text-base" style={{ color }} aria-hidden="true">🛡️</span>
-        <span className="text-sm font-bold" style={{ color }}>{role ? role.name : "Novo cargo"}</span>
-        {isAdminRole && <span className="text-[11px] text-[var(--dim)]">O cargo Admin já tem todas as permissões e não pode ser renomeado nem apagado.</span>}
-        <span className="flex-1" />
-        {role && canManage && !locked && (
-          <button type="button" onClick={() => onViewAsRoles([role.id])} className={btnGhost + " text-xs px-3 py-1.5"}>
-            👁 Ver servidor como um cargo
-          </button>
-        )}
-      </div>
-      <div className="flex gap-1 flex-wrap border-b border-[var(--border)] pb-2">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            aria-selected={tab === t.id}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${tab === t.id ? "bg-white/10 text-white" : "text-[var(--dim)] hover:bg-white/5 hover:text-white"}`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-
-      {tab === "display" && (
-        <div className="space-y-4">
-          <div>
-            <label htmlFor="role-editor-name" className="block text-xs text-[var(--dim)] mb-1">Nome do cargo</label>
-            <input
-              id="role-editor-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              type="text"
-              maxLength={30}
-              disabled={readOnly || isAdminRole}
-              title={isAdminRole ? "O cargo Admin não pode ser renomeado." : undefined}
-              aria-label="Nome do cargo"
-              placeholder="ex: Moderador"
-              className={inputCls + " disabled:opacity-50"}
-            />
-          </div>
-          <div>
-            <p className="text-xs text-[var(--dim)] mb-1">Estilo do cargo</p>
-            <div className="flex gap-2 flex-wrap">
-              {(
-                [
-                  { id: "solid", label: "Sólido", blocked: false },
-                  { id: "gradient", label: "Gradiente", blocked: true },
-                  { id: "holographic", label: "Holográfico", blocked: true },
-                ] as const
-              ).map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  disabled={s.blocked || readOnly}
-                  onClick={() => setStyle(s.id)}
-                  title={s.blocked ? "Estilo por impulso de servidor — impulsos não existem no FinFo." : undefined}
-                  className={`px-3 py-1.5 rounded-lg text-xs border ${style === s.id ? "border-[var(--accent)] bg-[var(--accent)]/10 text-white" : "border-[var(--border)] text-[var(--dim)]"} disabled:opacity-50`}
-                >
-                  {s.label} {s.blocked && "🔒"}
-                </button>
-              ))}
-            </div>
-            <p className="text-[11px] text-[var(--muted)] mt-1">Gradiente e Holográfico são estilos por impulso de servidor no Discord. O FinFo não tem impulsos, então ficam bloqueados — sem inventar um sistema de impulso.</p>
-          </div>
-          <div>
-            <p className="text-xs text-[var(--dim)] mb-1">Cor do cargo</p>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                disabled={readOnly}
-                onClick={() => setColor(ROLE_DEFAULT_COLOR)}
-                title="Padrão #99aab5"
-                aria-label="Cor padrão #99aab5"
-                className={`w-8 h-8 rounded-lg border-2 ${color.toLowerCase() === ROLE_DEFAULT_COLOR ? "border-white" : "border-transparent"}`}
-                style={{ background: ROLE_DEFAULT_COLOR }}
-              />
-              {ROLE_COLOR_SWATCHES.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  disabled={readOnly}
-                  onClick={() => setColor(c)}
-                  title={c}
-                  aria-label={`Cor ${c}`}
-                  className={`w-8 h-8 rounded-lg border-2 ${color.toLowerCase() === c.toLowerCase() ? "border-white" : "border-transparent"}`}
-                  style={{ background: c }}
-                />
-              ))}
-              <label className="flex items-center gap-1.5 text-xs text-[var(--dim)] ml-1">
-                Cor personalizada
-                <input type="color" value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : ROLE_DEFAULT_COLOR} disabled={readOnly} onChange={(e) => setColor(e.target.value)} aria-label="Cor personalizada do cargo" className="w-8 h-8 rounded cursor-pointer bg-transparent" />
-                <span className="mono text-[11px]">{color}</span>
-              </label>
-            </div>
-          </div>
-          <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 flex items-center justify-between gap-3">
-            <span>
-              <span className="block text-xs font-bold">🔒 Ícone de cargo</span>
-              <span className="block text-[11px] text-[var(--dim)]">Ícone ao lado do nome — precisa de impulso de servidor nível 2 no Discord. Impulsos não existem no FinFo.</span>
-            </span>
-            <span className="text-[11px] text-[var(--muted)] shrink-0">Bloqueado</span>
-          </div>
-          <div className="space-y-2">
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <span>
-                <span className="block text-xs font-bold">Exibir membros do cargo separadamente dos membros conectados</span>
-                <span className="block text-[11px] text-[var(--dim)]">O cargo ganha uma seção própria na lista de membros.</span>
-              </span>
-              <input type="checkbox" checked={hoist} disabled={readOnly} onChange={(e) => setHoist(e.target.checked)} className="w-4 h-4 shrink-0" aria-label="Exibir membros do cargo separadamente" />
-            </label>
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <span>
-                <span className="block text-xs font-bold">Permitir que qualquer um @mencione este cargo</span>
-                <span className="block text-[11px] text-[var(--dim)]">Sem isso, só quem tem a permissão de mencionar cargos pode mencionar este cargo.</span>
-              </span>
-              <input type="checkbox" checked={mentionable} disabled={readOnly} onChange={(e) => setMentionable(e.target.checked)} className="w-4 h-4 shrink-0" aria-label="Permitir que qualquer um mencione este cargo" />
-            </label>
-          </div>
-        </div>
-      )}
-
-      {tab === "permissions" && (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              value={permSearch}
-              onChange={(e) => setPermSearch(e.target.value)}
-              type="text"
-              placeholder="Buscar permissões"
-              aria-label="Buscar permissões"
-              className="flex-1 min-w-[180px] bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
-            />
-            <button type="button" disabled={readOnly || isAdminRole} onClick={() => setPermissions({})} className={btnGhost + " text-xs px-3 py-1.5 disabled:opacity-40"}>
-              Limpar permissões
-            </button>
-          </div>
-          {isAdminRole && <p className="text-[11px] text-[var(--muted)]">O cargo Admin já tem todas as permissões.</p>}
-          {!role && <p className="text-[11px] text-[var(--dim)]">Cargo novo nasce com tudo desligado, como no Discord.</p>}
-          {ROLE_PERMISSION_GROUPS.map((g) => {
-            const visible = g.keys.filter((k) => permMatches(k, ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k));
-            if (visible.length === 0) return null;
-            return (
-              <div key={g.title} className="space-y-1.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">{g.title}</p>
-                {g.note && <p className="text-[11px] text-amber-200/80">{g.note}</p>}
-                {visible.map((k) => (
-                  <label key={k} className={`flex items-center justify-between gap-3 py-1 ${isAdminRole ? "text-[var(--muted)]" : "text-xs cursor-pointer"}`}>
-                    <span className="text-xs">{ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}</span>
-                    <input
-                      type="checkbox"
-                      checked={isAdminRole ? true : permissions[k] === true}
-                      disabled={readOnly || isAdminRole || (k === "administrator" && !iAmAdmin)}
-                      title={k === "administrator" && !iAmAdmin ? "Só quem tem Administrador pode conceder Administrador." : undefined}
-                      onChange={(e) => togglePerm(k, e.target.checked)}
-                      className="w-4 h-4 shrink-0"
-                      aria-label={ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}
-                    />
-                  </label>
-                ))}
-              </div>
-            );
-          })}
-          {ROLE_PERMISSION_OTHER_KEYS.length > 0 && (
-            <div className="space-y-1.5">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Outras permissões</p>
-              {ROLE_PERMISSION_OTHER_KEYS.filter((k) => permMatches(k, ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k)).map((k) => (
-                <label key={k} className={`flex items-center justify-between gap-3 py-1 ${isAdminRole ? "text-[var(--muted)]" : "text-xs cursor-pointer"}`}>
-                  <span className="text-xs">{ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}</span>
-                  <input
-                    type="checkbox"
-                    checked={isAdminRole ? true : permissions[k] === true}
-                    disabled={readOnly || isAdminRole || (k === "administrator" && !iAmAdmin)}
-                    onChange={(e) => togglePerm(k, e.target.checked)}
-                    className="w-4 h-4 shrink-0"
-                    aria-label={ROLE_PERMISSION_LABEL_BY_KEY[k] ?? k}
-                  />
-                </label>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === "links" && (
-        <div className="space-y-3">
-          <p className="text-xs text-[var(--dim)]">Cargos vinculados: no Discord, um cargo pode exigir uma conexão verificada (ex.: conta de jogo ou assinatura) para ser atribuído.</p>
-          <div className="p-3 rounded-xl border border-[var(--border)] bg-black/30 space-y-2">
-            <p className="text-xs font-bold">Adicionar requisito</p>
-            <p className="text-[11px] text-[var(--dim)]">O FinFo não tem nenhuma conexão verificável (conta de jogo, assinatura, plataforma externa) para vincular a um cargo — por isso não há requisito a adicionar. Mostrar um seletor aqui seria inventar um sistema que não existe. Quando o FinFo tiver conexões verificáveis, o requisito entra nesta aba.</p>
-            <button type="button" disabled title="Sem conexões verificáveis no FinFo" className={btnGhost + " text-xs px-3 py-1.5 disabled:opacity-40"}>
-              + Adicionar requisito
-            </button>
-          </div>
-        </div>
-      )}
-
-      {tab === "members" && (
-        <div className="space-y-3">
-          {!role ? (
-            <p className="text-xs text-[var(--dim)]">Salve o cargo primeiro para adicionar membros a ele.</p>
-          ) : (
-            <>
-              <input
-                value={memberSearch}
-                onChange={(e) => setMemberSearch(e.target.value)}
-                type="text"
-                placeholder="Buscar membros"
-                aria-label="Buscar membros"
-                className="w-full bg-[var(--surface-2)] border border-[var(--border)] rounded-lg px-3 py-1.5 text-xs outline-none"
-              />
-              <p className="text-[11px] text-[var(--dim)]">Adicionar membros — marcar atribui o cargo na hora (o servidor valida a hierarquia).</p>
-              <div className="space-y-1 max-h-72 overflow-y-auto custom-scroll">
-                {membersFiltered.map((m) => {
-                  const has = m.roleIds.includes(role.id);
-                  return (
-                    <label key={m.id} className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 text-xs cursor-pointer">
-                      <input type="checkbox" checked={has} disabled={readOnly} onChange={(e) => onAssign({ memberId: m.id, roleId: role.id, assign: e.target.checked })} className="w-4 h-4 shrink-0" aria-label={`Atribuir o cargo ${role.name} a ${m.name}`} />
-                      <span className="truncate">{m.name}</span>
-                      {m.isSelf && <span className="text-[10px] text-[var(--dim)]">(você)</span>}
-                    </label>
-                  );
-                })}
-                {membersFiltered.length === 0 && <p className="text-xs text-[var(--dim)]">Nenhum membro com esse nome.</p>}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {error && <p className="text-xs text-rose-300">{error}</p>}
-      <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
-        <span>
-          {role && !isAdminRole && canManage && !locked &&
-            (confirmDelete ? (
-              <span className="inline-flex items-center gap-2">
-                <button type="button" onClick={() => onDelete(role.id)} className="text-rose-300 font-bold text-xs hover:text-rose-200">Excluir cargo?</button>
-                <button type="button" onClick={() => setConfirmDelete(false)} className="text-xs hover:text-white">✕</button>
-              </span>
-            ) : (
-              <button type="button" onClick={() => setConfirmDelete(true)} className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs hover:bg-rose-500/25">
-                Excluir cargo
-              </button>
-            ))}
-        </span>
-        <span className="flex gap-2">
-          <button type="button" onClick={onClose} className={btnGhost}>Cancelar</button>
-          {!readOnly && (
-            <button type="button" onClick={save} className={btnPrimary}>
-              {role ? "Salvar cargo" : "Criar cargo"}
-            </button>
-          )}
-        </span>
-      </div>
-    </div>
-  );
-}
+export { RoleManager } from "./roles";
 
 // Modal "Configurações do canal" (1.0.16 — Pacote 6; inspecao §14):
 // migalha "nome — categoria", X "Fechar" (ESC), abas Visão geral,
@@ -2334,7 +1613,7 @@ export function ScreenPopout() {
   };
 
   return (
-    <div data-theme="dark" className="h-screen w-screen bg-zinc-950 text-white flex flex-col overflow-hidden">
+    <div data-tema="escuro" className="h-screen w-screen bg-zinc-950 text-white flex flex-col overflow-hidden">
       <div className="px-3 py-2 border-b border-white/10 bg-zinc-900 flex items-center gap-2 text-xs shrink-0">
         <span className="px-2 py-0.5 rounded bg-[var(--danger)] text-white font-bold shrink-0">AO VIVO</span>
         <span className="font-semibold truncate flex-1">{title} está transmitindo</span>
@@ -2507,7 +1786,7 @@ export function CaptureSourceModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="Escolher o que transmitir">
-      <div className="bg-[#313338] rounded-lg w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="bg-[var(--surface)] rounded-lg w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
         <div className="px-5 pt-4 pb-3 border-b border-[var(--border)]">
           <h3 className="font-bold text-base">
             {picker.mode === "switch" ? "⇄ Alterar janela" : "🖥️ Escolha o que transmitir"}
@@ -5952,9 +5231,6 @@ export function SystemSettings({
   onSaveName,
   savingName,
   voice,
-  theme,
-  onTheme,
-  themeSaving,
   isDesktop,
   appVersion,
   updateStatus,
@@ -6004,9 +5280,6 @@ export function SystemSettings({
   onSaveName: (name: string) => void;
   savingName: boolean;
   voice: VoiceApi;
-  theme: string;
-  onTheme: (t: "dark" | "graphite" | "nebula") => void;
-  themeSaving: boolean;
   /** true só no app de desktop (.exe); no web a aba Atualizações é só aviso. */
   isDesktop: boolean;
   /** Versão do app instalado (package.json); null enquanto carrega. */
@@ -6263,9 +5536,6 @@ export function SystemSettings({
   );
   // Clean (correção 1.0.9): só o tema escuro existe — Grafite (azul) e
   // Nebula (roxo) contrariavam a proposta ("verde como único destaque").
-  const themes: { id: "dark" | "graphite" | "nebula"; label: string; desc: string }[] = [
-    { id: "dark", label: "Dark (Padrão)", desc: "O tema escuro clássico do FinFo." },
-  ];
   return (
     <div className="fixed inset-0 z-50 bg-[var(--surface)] flex" role="dialog" aria-modal="true" aria-label="Configurações do sistema">
         {/* Tela cheia: menu encostado no conteúdo, os dois centralizados. */}
@@ -6454,7 +5724,7 @@ export function SystemSettings({
                       aria-label="Selecionar microfone"
                       value={micValue}
                       onChange={(e) => void voice.selectMic(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none"
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--field)] border border-[var(--border)] text-sm text-[var(--text)] outline-none"
                     >
                       {voice.micDevices.map((d) => (
                         <option key={d.deviceId} value={d.deviceId}>
@@ -6482,7 +5752,7 @@ export function SystemSettings({
                         aria-label="Selecionar fone de ouvido ou saída de áudio"
                         value={outValue}
                         onChange={(e) => voice.selectOutput(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none"
+                        className="w-full px-3 py-2 rounded-xl bg-[var(--field)] border border-[var(--border)] text-sm text-[var(--text)] outline-none"
                       >
                         <option value="">Padrão do sistema</option>
                         {voice.outputDevices.map((d) => (
@@ -6682,7 +5952,7 @@ export function SystemSettings({
                         value={voice.joinSound}
                         onChange={(e) => voice.setJoinSound(e.target.value)}
                         disabled={!voice.voiceSounds}
-                        className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+                        className="flex-1 px-3 py-2 rounded-xl bg-[var(--field)] border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
                       >
                         {VOICE_CUE_SOUNDS.map((s) => (
                           <option key={s.id} value={s.id}>
@@ -6712,7 +5982,7 @@ export function SystemSettings({
                         value={voice.leaveSound}
                         onChange={(e) => voice.setLeaveSound(e.target.value)}
                         disabled={!voice.voiceSounds}
-                        className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+                        className="flex-1 px-3 py-2 rounded-xl bg-[var(--field)] border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
                       >
                         {VOICE_CUE_SOUNDS.map((s) => (
                           <option key={s.id} value={s.id}>
@@ -6735,37 +6005,7 @@ export function SystemSettings({
               </section>
             </div>
           )}
-          {tab === "appearance" && (
-            <div className="space-y-6">
-              <div>
-                <h4 className="font-bold text-xl text-[var(--heading)]">Aparência</h4>
-                <p className="text-xs text-[var(--dim)] mt-0.5">O tema vale para todo o FinFo e fica salvo na sua conta.</p>
-              </div>
-              <div className="space-y-2">
-                {themes.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => onTheme(t.id)}
-                    disabled={themeSaving}
-                    aria-pressed={theme === t.id}
-                    className={`w-full flex items-center justify-between gap-3 px-3 py-3 rounded-xl border text-left transition disabled:opacity-50 ${
-                      theme === t.id ? "bg-[var(--accent)]/10 border-[var(--accent)]/40" : "bg-black/30 border-[var(--border)] hover:bg-white/5"
-                    }`}
-                  >
-                    <span>
-                      <span className="block text-sm font-semibold">{t.label}</span>
-                      <span className="block text-[11px] text-[var(--dim)] mt-0.5">{t.desc}</span>
-                    </span>
-                    {theme === t.id && <span className="text-[var(--link)] font-bold shrink-0">✓ Ativo</span>}
-                  </button>
-                ))}
-              </div>
-              <p className="text-[11px] text-[var(--dim)] px-1 leading-relaxed">
-                Só existe o tema escuro no FinFo (proposta Clean, 1.0.9 — o verde é o único destaque). Não há temas Claro, Cinza nem Ônix, e o modo streamer não existe.
-              </p>
-            </div>
-          )}
+          {tab === "appearance" && <AppearancePanel />}
           {tab === "privacy" && (
             <PrivacyPanel
               lgpd={lgpd}
@@ -6991,7 +6231,7 @@ function NotificationsPanel({ voice }: { voice: VoiceApi }) {
                 value={voice.joinSound}
                 onChange={(e) => voice.setJoinSound(e.target.value)}
                 disabled={!voice.voiceSounds}
-                className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+                className="flex-1 px-3 py-2 rounded-xl bg-[var(--field)] border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
               >
                 {VOICE_CUE_SOUNDS.map((s) => (
                   <option key={s.id} value={s.id}>{s.label}</option>
@@ -7017,7 +6257,7 @@ function NotificationsPanel({ voice }: { voice: VoiceApi }) {
                 value={voice.leaveSound}
                 onChange={(e) => voice.setLeaveSound(e.target.value)}
                 disabled={!voice.voiceSounds}
-                className="flex-1 px-3 py-2 rounded-xl bg-[#09090b]/60 border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
+                className="flex-1 px-3 py-2 rounded-xl bg-[var(--field)] border border-[var(--border)] text-sm text-[var(--text)] outline-none disabled:opacity-40"
               >
                 {VOICE_CUE_SOUNDS.map((s) => (
                   <option key={s.id} value={s.id}>{s.label}</option>
@@ -7123,7 +6363,7 @@ function AccessibilityPanel({
       <section className="space-y-3">
         <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Movimento e contraste</h5>
         {toggle("Movimento reduzido", "Desliga as animações do app (gradientes, pulsos e transições).", reduceMotion, onToggleReduceMotion, "Movimento reduzido")}
-        {toggle("Alto contraste", "Clareia os textos e as bordas para facilitar a leitura.", highContrast, onToggleHighContrast, "Alto contraste")}
+        {toggle("Alto contraste", "Reforça os textos e as bordas para facilitar a leitura.", highContrast, onToggleHighContrast, "Alto contraste")}
       </section>
       <section className="space-y-2">
         <h5 className="text-xs font-bold uppercase tracking-wider text-[var(--dim)]">Densidade visual e texto-para-voz</h5>
@@ -7364,7 +6604,6 @@ function ConnectionsPanel({
 // para a política/termos, exportação dos próprios dados e exclusão da
 // conta. O texto do que será excluído lista SÓ o que de fato é apagado
 // ou anonimizado; avatar/banner/status são da conta e saem com ela.
-// O tema é preferência global (profile, linha única).
 // ---------------------------------------------------------------------------
 function PrivacyPanel({
   lgpd,
@@ -7469,7 +6708,7 @@ function PrivacyPanel({
           <p className="text-xs text-[var(--dim)] mt-0.5">
             Baixa um arquivo .json com os seus dados: conta, grupos em que você está, mensagens que você enviou,
             conversas privadas e amigos. Ninguém mais aparece além do necessário (só o nome do outro
-            participante do privado). O tema é uma preferência global nesta versão e não entra na exportação como dado pessoal.
+            participante do privado). O tema fica só no seu aparelho e não entra no arquivo.
           </p>
         </div>
         {exportError && <p className="text-xs text-rose-300">{exportError}</p>}

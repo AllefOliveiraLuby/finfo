@@ -89,7 +89,7 @@ function MockStream() {
 
 export function LandingPage({ onEnter, loggedIn }: { onEnter: () => void; loggedIn?: boolean }) {
   return (
-    <div className="min-h-screen bg-[#313338] text-zinc-100 overflow-y-auto" style={{ fontFamily: "'gg sans','Segoe UI',system-ui,sans-serif" }}>
+    <div data-tema="escuro" className="min-h-screen bg-[#313338] text-zinc-100 overflow-y-auto" style={{ fontFamily: "'gg sans','Segoe UI',system-ui,sans-serif" }}>
       {/* Barra superior */}
       <header className="max-w-7xl mx-auto flex items-center justify-between px-6 py-5">
         <div className="flex items-center gap-3">

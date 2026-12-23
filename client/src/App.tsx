@@ -1,4 +1,4 @@
-import { createContext, lazy, Suspense, type ComponentType, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { createContext, lazy, startTransition, Suspense, type ComponentType, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FIELDS } from "./fields";
@@ -39,7 +39,7 @@ import sinoUrl from "./sounds/sino.wav";
 import popUrl from "./sounds/pop.wav";
 import { DEFAULT_AVATARS, defaultAvatarUrlForUser, resolveAvatarUrl } from "./avatars";
 // Cor do nome pelo cargo (name-themes) e banner de perfil grátis.
-import { MemberName, highestRoleColor, nameStyleCss, parseNameStyle, roleColorHex } from "./name-themes";
+import { MemberName, highestRoleColor, nameInk, nameStyleCss, parseNameStyle, roleColorHex } from "./name-themes";
 import { ProfileBanner } from "./profile-banner";
 import { startKbpsFor, withVideoStartBitrate } from "./sdp";
 import { SpeakingStore, WhileSpeaking } from "./speaking";
@@ -55,18 +55,25 @@ import { DraftStore, Frozen, WithDraft } from "./draft";
 
 // Tela que só entra na memória quando é aberta (ver settings-screens.tsx).
 type Screens = typeof import("./settings-screens");
+let screens: Screens | null = null;
+const loadScreens = () => import("./settings-screens").then((m) => (screens = m));
 function onDemand<K extends keyof Screens>(name: K): Screens[K] {
-  const Screen = lazy(() =>
-    import("./settings-screens").then(
+  const Later = lazy(() =>
+    loadScreens().then(
       (m) => ({ default: m[name] as ComponentType<object> }),
       () => ({ default: StaleAppNotice as ComponentType<object> }),
     ),
   );
-  return ((props: object) => (
-    <Suspense fallback={null}>
-      <Screen {...props} />
-    </Suspense>
-  )) as Screens[K];
+  return ((props: object) => {
+    // Com o arquivo já na memória a tela abre direto: passar pelo lazy de
+    // novo deixava cada aba em branco por uns 300 ms.
+    const [Screen] = useState(() => (screens?.[name] as ComponentType<object> | undefined) ?? Later);
+    return (
+      <Suspense fallback={null}>
+        <Screen {...props} />
+      </Suspense>
+    );
+  }) as Screens[K];
 }
 /** O arquivo da tela não existe mais no servidor: saiu versão nova. */
 function StaleAppNotice() {
@@ -171,6 +178,30 @@ function useStickToEnd(nearEnd: RefObject<boolean>) {
 
 export type State = ApiResponse<typeof api, "getState">;
 export type Group = State["groups"][number];
+
+/** Cargos ainda não salvos, que só quem está editando vê (roles.tsx). */
+export interface RolePreview {
+  groupId: string;
+  roles: Group["roles"];
+  /** membro -> cargos */
+  roleIds: Record<string, string[]>;
+}
+function withRolePreview(groups: Group[], p: RolePreview | null): Group[] {
+  if (!p) return groups;
+  return groups.map((g) =>
+    g.id !== p.groupId
+      ? g
+      : {
+          ...g,
+          // As permissões continuam as salvas: a prévia é só de aparência.
+          roles: p.roles.map((r) => ({ ...r, permissions: g.roles.find((x) => x.id === r.id)?.permissions ?? {} })),
+          members: g.members.map((m) => {
+            const roleIds = p.roleIds[m.id] ?? m.roleIds;
+            return { ...m, roleIds, highestRoleColor: p.roles.find((r) => roleIds.includes(r.id))?.color ?? null };
+          }),
+        },
+  );
+}
 type Member = Group["members"][number];
 // `deafened` não vem do servidor: chega direto do outro peer (ver
 // PeerLiveState) e só existe quando os dois lados estão conectados.
@@ -341,7 +372,7 @@ function StyledName({ name, color, fallbackClass, className, nameStyle }: { name
   const hex = roleColorHex(color);
   const glow = parseNameStyle(nameStyle);
   return (
-    <span className={`${hex || glow ? "" : (fallbackClass ?? "")} ${className ?? ""}`} style={{ ...(hex ? { color: hex } : {}), ...nameStyleCss(glow) }}>
+    <span className={`${hex || glow ? "" : (fallbackClass ?? "")} ${className ?? ""}`} style={{ ...(hex ? { color: nameInk(hex) } : {}), ...nameStyleCss(glow) }}>
       {name}
     </span>
   );
@@ -439,7 +470,7 @@ function renderPlainChat(text: string, memberNames: string[] | undefined, selfBa
       {urlParts.map((part, i) => {
         if (/^https?:\/\//.test(part)) {
           return (
-            <a key={i} href={part} target="_blank" rel="noreferrer" className="text-[#00a8fc] underline break-all">
+            <a key={i} href={part} target="_blank" rel="noreferrer" className="text-[var(--link)] underline break-all">
               {part}
             </a>
           );
@@ -5291,7 +5322,7 @@ function FriendsCenter({
   );
   return (
     <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 flex-1 min-w-0" aria-label="Amigos">
-      <header className="h-12 shrink-0 px-4 border-b border-[var(--rail)] shadow-sm flex items-center gap-2">
+      <header className="h-12 shrink-0 px-4 border-b border-[var(--line)] shadow-sm flex items-center gap-2">
         <IconFriends className="w-6 h-6 text-[var(--muted)]" />
         <h2 className="font-semibold text-base text-[var(--heading)]">Amigos</h2>
         <span className="w-px h-6 bg-[var(--border)] mx-2" aria-hidden="true" />
@@ -5483,10 +5514,10 @@ function FriendsCenter({
 // ---------------------------------------------------------------------------
 // App (desktop-first)
 // ---------------------------------------------------------------------------
-export function Modal({ title, onClose, children, wide, xwide }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean; xwide?: boolean }) {
+export function Modal({ title, onClose, children, wide, xwide, clear }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean; xwide?: boolean; /** Sem escurecer o app atrás, para a prévia aparecer. */ clear?: boolean }) {
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-6" role="dialog" aria-modal="true">
-      <div className={`bg-[var(--surface)] rounded-lg w-full ${xwide ? "max-w-4xl" : wide ? "max-w-2xl" : "max-w-md"} p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl`}>
+    <div className={`fixed inset-0 z-50 ${clear ? "" : "bg-black/75"} flex items-center justify-center p-6`} role="dialog" aria-modal="true">
+      <div className={`bg-[var(--surface)] ${clear ? "border border-[var(--border)]" : ""} rounded-lg w-full ${xwide ? "max-w-4xl" : wide ? "max-w-2xl" : "max-w-md"} p-5 space-y-4 max-h-[90vh] overflow-y-auto custom-scroll shadow-2xl`}>
         <div className="flex items-center justify-between gap-3">
           <h3 className="font-bold text-base text-[var(--text)]">{title}</h3>
           <button type="button" onClick={onClose} aria-label="Fechar" className="text-[var(--dim)] hover:text-white px-2">
@@ -5500,7 +5531,7 @@ export function Modal({ title, onClose, children, wide, xwide }: { title: ReactN
 }
 
 export const inputCls =
-  "w-full bg-[var(--rail)] border border-[var(--rail)] focus:border-[var(--link)] rounded-md px-3 py-2 text-sm text-[var(--text)] placeholder:text-[var(--muted)] outline-none";
+  "w-full bg-[var(--field)] border border-[var(--field)] focus:border-[var(--link)] rounded-md px-3 py-2 text-sm text-[var(--text)] placeholder:text-[var(--muted)] outline-none";
 export const btnPrimary =
   "bg-[var(--accent)] text-[var(--accent-ink)] font-medium rounded-md px-4 py-2 text-sm hover:bg-[var(--accent-hover)] transition-colors disabled:opacity-40";
 export const btnGhost =
@@ -5629,7 +5660,7 @@ function VoicePingMeter({ ping }: { ping: VoicePing | null }) {
           <span
             key={h}
             className="w-[3px] rounded-[1px]"
-            style={{ height: h, background: i < filled ? color : "rgba(255,255,255,0.18)" }}
+            style={{ height: h, background: i < filled ? color : "color-mix(in srgb, var(--color-white) 18%, transparent)" }}
           />
         ))}
       </span>
@@ -6300,6 +6331,7 @@ export function App() {
   const [serverNickEditor, setServerNickEditor] = useState<{ member: Member; groupId: string } | null>(null);
   const [confirmUnfriend, setConfirmUnfriend] = useState<Member | null>(null);
   const [serverSettingsGroup, setServerSettingsGroup] = useState<Group | null>(null);
+  const rolesGuardRef = useRef<(() => boolean) | null>(null);
   // Central do Servidor (1.0.16 — Pacote 10, P1-18): página do grupo.
   const [serverHubGroup, setServerHubGroup] = useState<Group | null>(null);
   // Regras do servidor (1.0.16 — P0-8): tela de aceite das regras.
@@ -6544,7 +6576,9 @@ export function App() {
   const [chatHasNewBelow, setChatHasNewBelow] = useState(false);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
-  const groups = state?.groups ?? [];
+  const [rolePreview, setRolePreview] = useState<RolePreview | null>(null);
+  const previewRoles = useCallback((p: RolePreview | null) => startTransition(() => setRolePreview(p)), []);
+  const groups = useMemo(() => withRolePreview(state?.groups ?? [], rolePreview), [state?.groups, rolePreview]);
   const group: Group | undefined =
     groups.find((g) => g.id === activeGroupId && g.unlocked) ?? groups.find((g) => g.unlocked) ?? groups[0];
   // Colapso de categorias sincronizado (1.0.16 — Pacote 10, P1-17): ao
@@ -7767,16 +7801,14 @@ export function App() {
   });
   // Cargos com groupId explícito (1.0.13, item 8 — gestão de cargos em
   // Config. do servidor; as actions já existiam desde a 1.0.9).
-  const createRoleForMut = makeMut("createRole", {
-    toast: "Cargo criado!",
-  });
+  const createRoleForMut = makeMut("createRole");
   const updateRoleForMut = makeMut("updateRole");
   const deleteRoleForMut = makeMut("deleteRole", {
     toast: "Cargo apagado.",
   });
   const reorderRolesForMut = makeMut("reorderRoles");
   const setRolePermissionsForMut = makeMut("setRolePermissions");
-  const setEveryonePermissionsForMut = makeMut("setEveryonePermissions", { toast: "Permissões padrão (@everyone) salvas!" });
+  const setEveryonePermissionsForMut = makeMut("setEveryonePermissions");
 
   // --- Menu da sala (1.0.6) ---
   const setRoomCategoryMut = makeMut("setRoomCategory");
@@ -8065,12 +8097,6 @@ export function App() {
       applyState(res.state);
       notify("✏️ \"Sobre mim\" salvo! Ele já aparece no seu perfil.");
     },
-    onError: onErr,
-  });
-
-  const themeMut = useMutation({
-    mutationFn: (theme: "dark" | "graphite" | "nebula") => api.setTheme({ theme }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["state"] }),
     onError: onErr,
   });
 
@@ -8635,6 +8661,7 @@ export function App() {
     }
   }, []);
   const openServerSettings = useCallback((g: Group) => {
+    void loadScreens().catch(() => undefined); // as outras abas já abrem prontas
     setServerSettingsGroup(g);
     setServerSettingsTab("overview");
     setServerSettingsName(g.name);
@@ -9499,7 +9526,7 @@ export function App() {
               <AvatarBadge avatarUrl={m.avatarUrl} userId={m.userId} round status={m.status} />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-xs font-bold truncate" style={m.highestRoleColor ? { color: m.highestRoleColor } : undefined}>
+              <span className="block text-xs font-bold truncate" style={m.highestRoleColor ? { color: nameInk(m.highestRoleColor) } : undefined}>
                 {mDisplay}
               </span>
               {/* Presença rica (1.0.16 — Pacote 10, P1-19): jogo e música em
@@ -9640,7 +9667,7 @@ export function App() {
             {group.tag && (
               <span
                 className="text-[9px] px-1.5 py-px rounded-full border shrink-0 font-bold"
-                style={{ color: group.tag.color, borderColor: group.tag.color }}
+                style={{ color: nameInk(group.tag.color), borderColor: group.tag.color }}
                 title={`Tag do servidor ${group.name}`}
               >
                 {group.tag.badge} {group.tag.name}
@@ -9651,7 +9678,7 @@ export function App() {
             {m.roleIds.length > 0 && (
               <span className="flex gap-1 shrink-0 overflow-hidden">
                 {group.roles.filter((r) => m.roleIds.includes(r.id)).map((r) => (
-                  <span key={r.id} className="text-[9px] px-1 py-px rounded border shrink-0" style={{ color: r.color, borderColor: `${r.color}55`, backgroundColor: `${r.color}1a` }}>
+                  <span key={r.id} className="text-[9px] px-1 py-px rounded border shrink-0" style={{ color: nameInk(r.color), borderColor: `${r.color}55`, backgroundColor: `${r.color}1a` }}>
                     {r.name}
                   </span>
                 ))}
@@ -9809,7 +9836,7 @@ export function App() {
           <span className="block text-[15px] font-medium leading-5 truncate" style={nameStyleCss(parseNameStyle(info.nameStyle))}>{info.name}</span>
           <span className="block text-xs leading-4 truncate opacity-80">{t.lastText}</span>
         </span>
-        {unread && <span className="w-2 h-2 rounded-full bg-white shrink-0 group-hover/dm:invisible" title="Mensagem nova" />}
+        {unread && <span className="w-2 h-2 rounded-full bg-[var(--heading)] shrink-0 group-hover/dm:invisible" title="Mensagem nova" />}
       </button>
       <button
         type="button"
@@ -9838,7 +9865,7 @@ export function App() {
     <div key={o.key} className="group/rail relative w-full flex justify-center">
       <span
         aria-hidden="true"
-        className={`absolute left-0 top-1/2 -translate-y-1/2 w-1 rounded-r-full bg-white transition-[height,opacity] duration-150 ${
+        className={`absolute left-0 top-1/2 -translate-y-1/2 w-1 rounded-r-full bg-[var(--heading)] transition-[height,opacity] duration-150 ${
           o.active ? "h-10" : o.unread ? "h-2 group-hover/rail:h-5" : "h-0 opacity-0 group-hover/rail:h-5 group-hover/rail:opacity-100"
         }`}
       />
@@ -9955,7 +9982,7 @@ export function App() {
     const unread = Boolean(r.unread && !r.muted) && !isCurrent;
     return (
       <div key={r.id} className="relative">
-        {unread && <span className="absolute -left-2 top-1/2 -translate-y-1/2 w-1 h-2 rounded-r-full bg-white" title="Mensagens não lidas" />}
+        {unread && <span className="absolute -left-2 top-1/2 -translate-y-1/2 w-1 h-2 rounded-r-full bg-[var(--heading)]" title="Mensagens não lidas" />}
         <button
           type="button"
           onClick={() => {
@@ -10080,7 +10107,7 @@ export function App() {
       {(group.rooms.length > 12 || roomSearch !== "") && (
         <div className="relative mt-2 shrink-0">
           <IconSearch className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--muted)]" />
-          <input type="text" value={roomSearch} onChange={(e) => setRoomSearch(e.target.value)} placeholder="Buscar canal" aria-label="Buscar canal" className="w-full min-h-0 h-7 bg-[var(--rail)] rounded pl-7 pr-2 text-sm placeholder:text-[var(--muted)] outline-none" />
+          <input type="text" value={roomSearch} onChange={(e) => setRoomSearch(e.target.value)} placeholder="Buscar canal" aria-label="Buscar canal" className="w-full min-h-0 h-7 bg-[var(--field)] rounded pl-7 pr-2 text-sm placeholder:text-[var(--muted)] outline-none" />
         </div>
       )}
       {(looseText.length > 0 || canCreateRoom) && renderChannelHeader({ label: "Canais de texto", open: roomsOpen, onToggle: () => setRoomsOpen((v) => !v) })}
@@ -10572,7 +10599,7 @@ export function App() {
       return (pm ? displayNameOf(pm) : pp.displayName).split(" ")[0] ?? "";
     });
     return (
-      <div className="flex-1 min-h-0 flex flex-col bg-black text-white" data-call-view="">
+      <div className="flex-1 min-h-0 flex flex-col bg-black text-white" data-call-view="" data-tema="escuro">
         <header className="h-12 shrink-0 px-4 flex items-center gap-2">
           {vRoom?.type === "stage" ? <IconStage className="w-6 h-6 text-[var(--muted)]" /> : <IconSpeaker className="w-6 h-6 text-[var(--muted)]" />}
           <h2 className="font-semibold text-base truncate min-w-0">{vRoom?.name ?? stageRoomName}</h2>
@@ -10973,7 +11000,7 @@ export function App() {
             ),
           }),
         )}
-        <div className="w-8 h-0.5 rounded-full bg-[var(--surface)]" aria-hidden="true" />
+        <div className="w-8 h-0.5 rounded-full bg-[var(--border-strong)]" aria-hidden="true" />
         {/* Pastas de grupos (1.0.6): blocos recolhíveis com os ícones
             dentro; grupos sem pasta ficam fora dos blocos. Cor da pasta,
             selo de não lidos e arrastar para fora (1.0.16 — Pacote 10,
@@ -11030,7 +11057,7 @@ export function App() {
                 }`}
               >
                 <IconFolder className="w-6 h-6" />
-                {folderUnread && !open && <span className="absolute -left-3 top-1/2 -translate-y-1/2 w-1 h-2 rounded-r-full bg-white" title="Mensagens não lidas na pasta" />}
+                {folderUnread && !open && <span className="absolute -left-3 top-1/2 -translate-y-1/2 w-1 h-2 rounded-r-full bg-[var(--heading)]" title="Mensagens não lidas na pasta" />}
               </button>
               <span className="text-[9px] text-[var(--dim)] max-w-[60px] truncate leading-none">{folder.name}</span>
               {open && folderGroups.map((g) => renderRailGroupButton(g))}
@@ -11110,7 +11137,7 @@ export function App() {
             {inboxOpen && (
               <>
                 <button type="button" aria-label="Fechar caixa de entrada" className="fixed inset-0 z-40 cursor-default" onClick={() => setInboxOpen(false)} />
-                <div className="absolute right-0 top-full mt-2 z-50 w-[480px] rounded-lg bg-[var(--surface-2)] border border-[var(--rail)] shadow-2xl p-2">
+                <div className="absolute right-0 top-full mt-2 z-50 w-[480px] rounded-lg bg-[var(--surface-2)] border border-[var(--line)] shadow-2xl p-2">
                   <div className="flex items-center gap-2 px-1 py-1">
                     <input
                       value={inboxSearch}
@@ -11318,7 +11345,7 @@ export function App() {
       {/* Barra "Vendo como" (1.0.16 — Pacote 6, P0-11): só visualização —
           a lista de canais já foi recalculada; "Desativar" volta ao normal. */}
       {preview && group && preview.groupId === group.id && (
-        <div className="shrink-0 bg-[#5865F2] text-white px-3 py-1.5 flex items-center gap-2 text-xs" role="status" aria-label="Visualização como cargo ativa">
+        <div className="shrink-0 bg-[var(--accent)] text-white px-3 py-1.5 flex items-center gap-2 text-xs" role="status" aria-label="Visualização como cargo ativa">
           <span aria-hidden="true">👁</span>
           <span className="truncate">
             Vendo como: <strong>{preview.roleNames.length > 0 ? preview.roleNames.join(", ") : "@everyone (sem cargos)"}</strong>
@@ -11337,13 +11364,13 @@ export function App() {
           {/* --- Left rail: rooms + group --- */}
           <div className="flex flex-col min-h-0 bg-[var(--surface-2)] rounded-tl-lg overflow-visible shrink-0" style={{ width: channelWidth }} aria-label="Barra de canais">
             {navMode === "friends" ? (
-              <div className="h-12 px-2.5 border-b border-[var(--rail)] flex items-center shrink-0">
-                <button type="button" onClick={() => setQuickSwitchOpen(true)} className="w-full min-h-0 h-7 px-2 rounded bg-[var(--rail)] text-left text-sm text-[var(--muted)] truncate">
+              <div className="h-12 px-2.5 border-b border-[var(--line)] flex items-center shrink-0">
+                <button type="button" onClick={() => setQuickSwitchOpen(true)} className="w-full min-h-0 h-7 px-2 rounded bg-[var(--field)] text-left text-sm text-[var(--muted)] truncate">
                   Buscar conversa ou canal
                 </button>
               </div>
             ) : (
-              <div className="border-b border-[var(--rail)] shadow-sm shrink-0">
+              <div className="border-b border-[var(--line)] shadow-sm shrink-0">
               <div className="relative">
                 <div className="h-12 flex items-center">
                   <button
@@ -11367,7 +11394,7 @@ export function App() {
                 {groupMenuOpen && (
                   <>
                     <button type="button" aria-label="Fechar menu de grupos" className="fixed inset-0 z-10 cursor-default" onClick={() => setGroupMenuOpen(false)} />
-                    <div className="absolute left-2 right-2 min-w-[220px] mt-1 rounded-md bg-[#111214] shadow-2xl p-2 z-20 max-h-[calc(100vh-120px)] overflow-y-auto custom-scroll">
+                    <div className="absolute left-2 right-2 min-w-[220px] mt-1 rounded-md bg-[var(--float)] shadow-2xl p-2 z-20 max-h-[calc(100vh-120px)] overflow-y-auto custom-scroll">
                       {/* Perfil do servidor (1.0.16 — P0-13, Pacote 4):
                           cartão do grupo ao clicar no nome dele — faixa,
                           descrição e tags. Só aparece quando o grupo tem
@@ -11604,7 +11631,7 @@ export function App() {
           {navMode === "friends" && pvTarget ? (
         <div className="flex flex-1 min-w-0 min-h-0">
         <section className="bg-[var(--surface)] overflow-hidden flex flex-col min-h-0 relative flex-1 min-w-0" aria-label={`Conversa privada com ${baseMemberName(pvTarget.name)}`}>
-          <div className="h-12 px-4 shrink-0 border-b border-[var(--rail)] shadow-sm flex items-center gap-2">
+          <div className="h-12 px-4 shrink-0 border-b border-[var(--line)] shadow-sm flex items-center gap-2">
             <img src={pvAvatar(false)} alt="" className="w-6 h-6 rounded-full object-cover" />
             <span className="min-w-0 flex-1 truncate font-semibold text-base text-[var(--heading)]" style={nameStyleCss(parseNameStyle(pvTarget.nameStyle))}>{baseMemberName(pvTarget.name)}</span>
             {pvTarget.userId && (
@@ -11925,7 +11952,7 @@ export function App() {
               </span>
               <h3 className="text-xl font-bold mt-2 text-[var(--heading)]" style={nameStyleCss(parseNameStyle(pvTarget.nameStyle))}>{baseMemberName(pvTarget.name)}</h3>
               {pvTarget.statusText && <p className="text-sm text-[var(--dim)] mt-0.5">{pvTarget.statusText}</p>}
-              <div className="mt-4 p-3 rounded-lg bg-[var(--rail)] space-y-3">
+              <div className="mt-4 p-3 rounded-lg bg-[var(--field)] space-y-3">
                 {pvTarget.about && (
                   <div>
                     <p className="text-xs font-bold text-[var(--heading)]">Sobre mim</p>
@@ -12025,7 +12052,7 @@ export function App() {
               <>
             {/* Cabeçalho do canal: nome, tópico e os painéis (tópicos,
                 notificações, fixadas, membros, busca). */}
-            <div className="px-4 border-b border-[var(--rail)] shadow-sm shrink-0 relative [&>*:not(:first-child)]:mb-2.5">
+            <div className="px-4 border-b border-[var(--line)] shadow-sm shrink-0 relative [&>*:not(:first-child)]:mb-2.5">
               <div className="h-12 flex items-center gap-2">
                 {room.type === "stage" ? <IconStage className="w-6 h-6 text-[var(--muted)]" /> : room.type === "voice" ? <IconSpeaker className="w-6 h-6 text-[var(--muted)]" /> : <IconHash className="w-6 h-6 text-[var(--muted)]" />}
                 <h2 className="font-semibold text-base text-[var(--heading)] truncate min-w-0 shrink-0 max-w-[45%]">{room.name}</h2>
@@ -12222,7 +12249,7 @@ export function App() {
                       onKeyDown={(e) => { if (e.key === "Enter") void doChatSearch(); }}
                       placeholder={`Buscar ${group.name}`}
                       aria-label={`Buscar em ${group.name}`}
-                      className="w-36 focus:w-56 transition-[width] h-7 min-h-0 bg-[var(--rail)] rounded pl-2 pr-7 text-sm outline-none placeholder:text-[var(--muted)]"
+                      className="w-36 focus:w-56 transition-[width] h-7 min-h-0 bg-[var(--field)] rounded pl-2 pr-7 text-sm outline-none placeholder:text-[var(--muted)]"
                     />
                   </div>
                   <button
@@ -12865,7 +12892,7 @@ export function App() {
                         )}
                         <div
                           id={`msg-${msg.id}`}
-                          className={`${msg.id < 0 ? "pointer-events-none opacity-60" : "group"} relative flex items-start gap-4 px-4 py-0.5 hover:bg-black/[0.06] ${highlightId === msg.id ? "bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : ""} ${mentionsMe ? "bg-[#f0b232]/10 hover:bg-[#f0b232]/[0.08] shadow-[inset_2px_0_0_#f0b232]" : ""}`}
+                          className={`${msg.id < 0 ? "pointer-events-none opacity-60" : "group"} relative flex items-start gap-4 px-4 py-0.5 hover:bg-[var(--row-hover)] ${highlightId === msg.id ? "bg-[var(--accent)]/15 ring-1 ring-[var(--accent)]/40" : ""} ${mentionsMe ? "bg-[#f0b232]/10 hover:bg-[#f0b232]/[0.08] shadow-[inset_2px_0_0_#f0b232]" : ""}`}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             setContextMenu({ x: e.clientX, y: e.clientY, msgId: msg.id });
@@ -13030,7 +13057,7 @@ export function App() {
                               </div>
                             )}
                           </div>
-                          <div className="absolute right-4 -top-4 z-10 h-8 px-0.5 flex items-center rounded-md bg-[var(--surface)] border border-[var(--rail)] shadow-md opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto" aria-label="Ações rápidas da mensagem">
+                          <div className="absolute right-4 -top-4 z-10 h-8 px-0.5 flex items-center rounded-md bg-[var(--surface)] border border-[var(--line)] shadow-md opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto" aria-label="Ações rápidas da mensagem">
                             {(["✅", "❤️", "🚀"] as const).map((emoji) => (
                               <button
                                 key={emoji}
@@ -13390,7 +13417,7 @@ export function App() {
                       placeholder={spoilerBlocked ? "Entre no canal para poder falar…" : rulesPending ? "Aceite as regras do servidor para poder falar…" : !room.myPermissions.includes("sendMessages") ? "Você não tem permissão para enviar mensagens neste canal." : `Conversar em #${room.name}`}
                       disabled={spoilerBlocked || !room.myPermissions.includes("sendMessages")}
                       aria-label="Mensagem da sala"
-                      className="flex-1 bg-transparent border-0 px-2 py-2 text-base placeholder:text-[#6d6f78] outline-none min-w-0 resize-none max-h-32 [field-sizing:content]"
+                      className="flex-1 bg-transparent border-0 px-2 py-2 text-base placeholder:text-[var(--muted)] outline-none min-w-0 resize-none max-h-32 [field-sizing:content]"
                     />
                     )}
                     </WithDraft>
@@ -13449,7 +13476,7 @@ export function App() {
                   <div key={sec.key}>
                     <p
                       className="px-2 pt-5 pb-1 text-xs font-semibold text-[var(--muted)]"
-                      style={sec.colorHex ? { color: sec.colorHex } : undefined}
+                      style={sec.colorHex ? { color: nameInk(sec.colorHex) } : undefined}
                     >
                       {sec.title} ({sec.members.length})
                     </p>
@@ -13478,7 +13505,7 @@ export function App() {
                         <div key={sec.key}>
                           <p
                             className="px-2 pt-5 pb-1 text-xs font-semibold text-[var(--muted)]"
-                            style={sec.colorHex ? { color: sec.colorHex } : undefined}
+                            style={sec.colorHex ? { color: nameInk(sec.colorHex) } : undefined}
                           >
                             {sec.title} ({sec.members.length})
                           </p>
@@ -13639,6 +13666,7 @@ export function App() {
         <div
           ref={pipBoxRef}
           data-pip=""
+          data-tema="escuro"
           className={`pip-box group/pip fixed z-40 w-[360px] max-w-[calc(100vw-32px)] rounded-lg overflow-hidden bg-black shadow-2xl${theaterMode === "pip" ? " pip-theater" : ""}`}
           style={pipPos ? { left: pipPos.x, top: pipPos.y } : { right: navMode === "group" && membersOpen ? membersWidth + 16 : 16, top: 100 }}
         >
@@ -13859,9 +13887,6 @@ export function App() {
           onSaveName={(name) => updateDisplayNameMut.mutate(name)}
           savingName={updateDisplayNameMut.isPending}
           voice={voice}
-          theme={profile.theme}
-          onTheme={(t) => themeMut.mutate(t)}
-          themeSaving={themeMut.isPending}
           isDesktop={isDesktopApp()}
           appVersion={appVersion}
           updateStatus={updateStatus}
@@ -14569,10 +14594,13 @@ export function App() {
           // 1.0.16 (Pacote 6): o grupo vem do estado VIVO, não do
           // snapshot da abertura — senão um cargo criado na aba Cargos
           // (ou qualquer mudança) só apareceria ao reabrir o modal.
-          const g = groups.find((x) => x.id === serverSettingsGroup.id) ?? serverSettingsGroup;
+          // Direto do estado: `groups` traz a prévia dos cargos por cima.
+          const g = state?.groups.find((x) => x.id === serverSettingsGroup.id) ?? serverSettingsGroup;
           const admin = isAdminOf(g);
+          // Com cargos por salvar, a barra avisa e a janela fica.
+          const canLeave = () => rolesGuardRef.current?.() ?? true;
           return (
-            <Modal title={`⚙️ Config. do servidor — ${g.name}`} onClose={() => setServerSettingsGroup(null)} xwide>
+            <Modal title={`Configurações de ${g.name}`} onClose={() => { if (canLeave()) setServerSettingsGroup(null); }} xwide clear={serverSettingsTab === "roles"}>
               {/* Layout estilo Discord (1.0.14): sidebar esquerda com as
                   seções e o conteúdo à direita. Nenhuma função foi
                   removida — só reorganizada por aba. */}
@@ -14655,6 +14683,7 @@ export function App() {
                             key={item.id}
                             type="button"
                             onClick={() => {
+                              if (!canLeave()) return;
                               setServerSettingsGroup(null);
                               setAppsDirectoryOpen(true);
                             }}
@@ -14668,7 +14697,7 @@ export function App() {
                         <button
                           key={item.id}
                           type="button"
-                          onClick={() => setServerSettingsTab(item.id)}
+                          onClick={() => { if (item.id !== serverSettingsTab && canLeave()) setServerSettingsTab(item.id); }}
                           aria-current={serverSettingsTab === item.id ? "true" : undefined}
                           className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition ${
                             serverSettingsTab === item.id
@@ -14918,27 +14947,27 @@ export function App() {
                 <GroupInvitesSection groupId={g.id} token={sessionToken ?? ""} notify={notify} />
                 </>
                 )}
-                {/* Cargos (1.0.13, item 8): criar, listar, editar,
-                    excluir e reordenar os cargos do servidor. */}
                 {serverSettingsTab === "roles" && (
-                <section className="space-y-2">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Cargos</p>
                   <RoleManager
+                    key={g.id}
                     group={g}
                     canManage={canManageRolesOf(g)}
-                    onCreate={(args) => createRoleForMut.mutate({ groupId: g.id, ...args })}
-                    onUpdate={(args) => updateRoleForMut.mutate({ groupId: g.id, ...args })}
-                    onDelete={(roleId) => deleteRoleForMut.mutate({ groupId: g.id, roleId })}
-                    onReorder={(roleIds) => reorderRolesForMut.mutate({ groupId: g.id, roleIds })}
-                    onSetPermissions={(roleId, permissions) => setRolePermissionsForMut.mutate({ groupId: g.id, roleId, permissions })}
-                    onSetEveryonePermissions={(permissions) => setEveryonePermissionsForMut.mutate({ groupId: g.id, permissions })}
-                    onAssign={(args) => assignRoleMut.mutate({ groupId: g.id, ...args })}
+                    leaveGuard={rolesGuardRef}
+                    onPreview={previewRoles}
+                    actions={{
+                      create: (args) => createRoleForMut.mutateAsync({ groupId: g.id, ...args }),
+                      update: (args) => updateRoleForMut.mutateAsync({ groupId: g.id, ...args }),
+                      remove: (args) => deleteRoleForMut.mutateAsync({ groupId: g.id, ...args }),
+                      reorder: (args) => reorderRolesForMut.mutateAsync({ groupId: g.id, ...args }),
+                      setPermissions: (args) => setRolePermissionsForMut.mutateAsync({ groupId: g.id, ...args }),
+                      setEveryone: (args) => setEveryonePermissionsForMut.mutateAsync({ groupId: g.id, ...args }),
+                      assign: (args) => assignRoleMut.mutateAsync({ groupId: g.id, ...args }),
+                    }}
                     onViewAsRoles={(roleIds) => {
                       setServerSettingsGroup(null);
                       void startPreview(g, roleIds);
                     }}
                   />
-                </section>
                 )}
                 {serverSettingsTab === "transfer" && admin && (
                   <section className="space-y-2">
@@ -16843,7 +16872,7 @@ function MemberProfileCard({
                   <span
                     key={tid}
                     className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full border font-semibold"
-                    style={hex ? { color: hex, borderColor: `${hex}55`, backgroundColor: `${hex}1a` } : undefined}
+                    style={hex ? { color: nameInk(hex), borderColor: `${hex}55`, backgroundColor: `${hex}1a` } : undefined}
                   >
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: hex ?? "#38bdf8" }} aria-hidden="true" />
                     {t.name}
@@ -17037,7 +17066,7 @@ function MemberHoverCard({
                   <span
                     key={tid}
                     className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full border font-semibold"
-                    style={hex ? { color: hex, borderColor: `${hex}55`, backgroundColor: `${hex}1a` } : undefined}
+                    style={hex ? { color: nameInk(hex), borderColor: `${hex}55`, backgroundColor: `${hex}1a` } : undefined}
                   >
                     <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: hex ?? "#38bdf8" }} aria-hidden="true" />
                     {t.name}
@@ -17456,7 +17485,7 @@ function AuthScreen({ onAuthed, googleError, notice }: { onAuthed: (token: strin
               <button
                 type="button"
                 onClick={() => setGoogleOpen(true)}
-                className="w-full flex items-center justify-center gap-3 bg-white text-zinc-900 font-semibold rounded-xl px-4 py-2.5 text-sm hover:bg-zinc-100 active:scale-[0.99] transition"
+                className="w-full flex items-center justify-center gap-3 bg-white border border-[var(--border)] text-zinc-900 font-semibold rounded-xl px-4 py-2.5 text-sm hover:bg-zinc-100 active:scale-[0.99] transition"
               >
                 <GoogleMark />
                 Continuar com o Google
